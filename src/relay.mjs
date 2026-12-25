@@ -3,6 +3,7 @@ import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
 import { Availability } from './availability.mjs'
+import { deliveryError } from './transport.mjs'
 import { readBody, decode, parseJSON, officialHeaders, relayBody, relayHeaders,
   publicHeaders, inspectStream, isInference, observeFrames } from './protocol.mjs'
 
@@ -76,10 +77,19 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const signal = abort.signal
     const raw = await readBody(req)
     const account = req.headers['chatgpt-account-id']
-    const {mode,providers,strictReserve} = settings()
+    const {mode,providers,strictReserve,login} = settings()
+    // An API-key session can outlive a client configuration reload. Do not
+    // submit its token to a ChatGPT backend or a configured intermediary.
+    const modelRequest=req.method==='POST' && (path==='/responses' || path==='/responses/compact')
+    const mismatched=modelRequest && login && req.headers.authorization && !account
+    if(login==='api' || login==='signedOut' || mismatched) {
+      if(mismatched && login==='chatgpt')await active(undefined,true,undefined,path)
+      report('local','login',0)
+      return rejectRelay(res,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
+    }
     const compact = path === '/responses/compact'
     let body
-    if (req.method === 'POST' && (path === '/responses' || compact)) {
+    if (modelRequest) {
       // Failure to parse a new wire format must never route it to a third party.
       try { body = parseJSON(await decode(raw,req.headers['content-encoding'])) } catch {}
     }
@@ -92,6 +102,10 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const model=body?.model
     if (eligible) await active(account,auto && (!!strictReserve || selected.length>0),model,path)
     if(signal.aborted)return
+    if(eligible && ['api','signedOut'].includes(settings().login)) {
+      report('local','login',0)
+      return rejectRelay(res,'ChatGPT sign-in is required. Please reload after signing in.')
+    }
     const decision=quota.decision(account,model)
     if(eligible && auto && decision && strictReserve && !selected.length) {
       report('local','reserve',0)
@@ -148,10 +162,13 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     for (const site of selected) {
       if (signal.aborted) return
       // Re-check the current allowlist before each disclosure.
-      const latest = settings()
-      if (latest.mode !== mode || (auto && decision && !quota.decision(account,model)) ||
-          !latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key))
-        return rejectRelay(res,'Settings changed. Please retry.')
+      const allowed=()=>{
+        const latest=settings()
+        return !['api','signedOut'].includes(latest.login) && latest.mode===mode &&
+          !(auto && decision && !quota.decision(account,model)) &&
+          latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key)
+      }
+      if (!allowed())return rejectRelay(res,'Settings changed. Please retry.')
       const finish=availability.begin(site,model,path,!auto)
       if(!finish) {order.push(site.id+' (cooldown)');continue}
       let remote, first, counted=false,accepted=false,pending
@@ -162,7 +179,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         usage(site,data)
       }
       try {
-        remote = await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key),body:payload,signal})
+        remote = await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key),body:payload,signal,independent:true,allowed})
         if (remote.status >= 300 && remote.status < 400) {
           remote.stream.destroy()
           finish('failed')
@@ -175,12 +192,17 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         })
       } catch (err) {
         remote?.stream.destroy()
-        finish(signal.aborted?'cancel':'failed')
+        if(err.code==='RELAY_ROUTE_CHANGED') {
+          finish('cancel')
+          return rejectRelay(res,'Settings changed. Please retry.')
+        }
+        const {reason,unsent}=deliveryError(err,!!remote)
+        finish(signal.aborted?'cancel':unsent?'failed':'uncertain')
         if (signal.aborted) return
-        report(site.id,'connection',0)
-        order.push(site.id+' (connection error)')
-        // Ambiguous delivery may already have incurred a charge.
-        if (!['ENOTFOUND','ECONNREFUSED','EHOSTUNREACH','ENETUNREACH'].includes(err.code)) break
+        const stage=unsent?'connect':remote?'response':'sent'
+        report(site.id,'connection',0,{reason,stage})
+        order.push(site.id+' ('+stage+': '+reason+')')
+        if(!unsent) return rejectRelay(res,order.join(', ')+'. Delivery uncertain; stopped to avoid duplicate charges.')
         continue
       }
       const status = remote.status
@@ -201,7 +223,19 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report(site.id,'http',status)
       accepted=true
       count(pending??first.json?.usage)
-      return forward(res,remote,false,first.bytes,first.leader)
+      // Capture upstream failure before pipeline closes the client response
+      // and the close handler marks its signal aborted.
+      let upstreamError
+      remote.stream.once('error',err=>{if(!signal.aborted)upstreamError=err})
+      try { return await forward(res,remote,false,first.bytes,first.leader) }
+      catch(err) {
+        if(upstreamError || !signal.aborted) {
+          finish('uncertain')
+          report(site.id,'connection',0,{reason:deliveryError(upstreamError??err,true).reason,stage:'stream'})
+        }
+        if(!res.destroyed)res.destroy()
+        return
+      }
     }
     if(order.length && order.every(item=>item.endsWith('(cooldown)')))report('local','cooldown',0)
     // Never expose upstream error bodies, ChatGPT-like 401s, or quota headers

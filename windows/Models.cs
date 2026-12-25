@@ -49,13 +49,16 @@ namespace CodexRelay {
     }
   }
   public class Settings {
-    public string node,executable,prefix,mode;
+    public string node,executable,prefix,mode,configPath;
     public int port;
     public bool alwaysOn,strictReserve;
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
     public void Validate() {
+      if(!String.IsNullOrEmpty(configPath) && (!Path.IsPathRooted(configPath) ||
+        !String.Equals(Path.GetFileName(configPath),"config.toml",StringComparison.OrdinalIgnoreCase)))
+        throw new InvalidDataException("配置文件路径无效。");
       if(providers==null || port<1025 || port>65535 ||
         fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
         !Regex.IsMatch(prefix??"", @"^/[0-9a-f]{32,64}/codex$") ||
@@ -72,13 +75,15 @@ namespace CodexRelay {
     public bool scoped;
     public int[] triggered;
   }
-  public class Activity { public string site,kind; public int code; public long at; }
+  public class Activity { public string site,kind,stage,reason; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class Usage {public string id; public long input,output,count,requests;}
   public class State {
-    public bool ready,listening,desktop;
+    public bool ready,listening,desktop,external,detached;
     public int pid,controller;
     public string mode,phase;
+    public string login;
+    public Activity[] incidents;
     public Activity last;
     public Quota quota;
     public long connected;
@@ -91,17 +96,18 @@ namespace CodexRelay {
     public bool official,custom;
     public int omitted;
     public const string ProviderHelp="请先将 Codex 默认服务商设为 OpenAI。直接选择第三方会跳过 Relay，已添加的站点可以保留。";
+    public const string LoginHelp="请先在 Codex 中使用 ChatGPT 登录。API Key 登录无法使用订阅，Relay 不会替你切换账号。";
     public string Warning(Settings cfg,string text) {
       if(!official)return ProviderHelp;
       string endpoint="http://127.0.0.1:"+cfg.port+cfg.prefix;
       if(!custom || !Regex.IsMatch(text.TrimStart('\uFEFF'),
           "(?m)^[ \\t]*openai_base_url[ \\t]*=[ \\t]*[\"']"+Regex.Escape(endpoint)+"[\"'][ \\t]*(?:#.*)?\\r?$"))
-        return "本机入口未接入。需要自动切换时，请重新运行安装程序并检查模型入口。";
+        return "本机入口未接入。请确认当前入口后重新接入。";
       return "";
     }
   }
   static class Local {
-    public const string Version="1.1.0";
+    public const string Version="1.2.0";
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");

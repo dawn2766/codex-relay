@@ -58,7 +58,7 @@ namespace CodexRelay {
       Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Relay.lnk")
     };
     public static string Read(string path) {
-      return File.Exists(path)?Utf8.GetString(File.ReadAllBytes(path)):"";
+      return Entry.Read(path);
     }
     public static Settings NewSettings(string root,string codex) {
       var listener=new TcpListener(IPAddress.Loopback,0);
@@ -68,26 +68,8 @@ namespace CodexRelay {
       return new Settings{mode="auto",node=Path.Combine(root,@"bin\node.exe"),executable=codex,
         port=port,prefix="/"+Guid.NewGuid().ToString("N")+"/codex",providers=new List<Site>()};
     }
-    static string Endpoint(Settings cfg) {return "http://127.0.0.1:"+cfg.port+cfg.prefix;}
-    public static string SetRoute(string original,Settings cfg,bool remove) {
-      string bom=original.StartsWith("\uFEFF",StringComparison.Ordinal)?"\uFEFF":"";
-      string text=original.Substring(bom.Length);
-      var matches=Regex.Matches(text,"(?m)^[ \\t]*[\"']?openai_base_url[\"']?[ \\t]*=[^\\n]*(?:\\n|$)");
-      if(matches.Count>0) {
-        if(matches.Count!=1 || !Regex.IsMatch(matches[0].Value.Trim(),
-           "^openai_base_url\\s*=\\s*[\"']"+Regex.Escape(Endpoint(cfg))+"[\"']\\s*(#.*)?$"))
-          throw new IOException("检测到其他 openai_base_url。已保留原配置，请先处理已有模型入口。");
-        return remove?bom+text.Remove(matches[0].Index,matches[0].Length):original;
-      }
-      if(remove)return original;
-      return bom+"openai_base_url = \""+Endpoint(cfg)+"\""+(text.Contains("\r\n")?"\r\n":"\n")+text;
-    }
-    public static void Commit(string path,string original,string next) {
-      if(Read(path)!=original)throw new IOException("Codex 配置已变化，请重试。");
-      if(original==next)return;
-      Directory.CreateDirectory(Path.GetDirectoryName(path));
-      Local.Atomic(path,next);
-    }
+    public static string SetRoute(string original,Settings cfg,bool remove){return Entry.SetRoute(original,cfg,remove);}
+    public static void Commit(string path,string original,string next){Entry.Commit(path,original,next);}
     public static void Shortcut(string file,string root,bool startup,bool remove) {
       string exe=Path.Combine(root,"CodexRelay.exe");
       dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
@@ -98,7 +80,23 @@ namespace CodexRelay {
       }
       if(remove){File.Delete(file);return;}
       link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":"";
-      link.IconLocation=exe+",0";link.Description="Codex Relay";link.Save();
+      link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";link.Description="Codex Relay";link.Save();
+      ShellIcons.Link(file);
+    }
+    const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexRelay";
+    static void RegisterRemoval() {
+      using(var key=Microsoft.Win32.Registry.CurrentUser.CreateSubKey(UninstallKey)) {
+        string ps=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
+        string run="\""+ps+"\" -NoLogo -NoProfile -STA -WindowStyle Hidden -ExecutionPolicy RemoteSigned -File \""+Path.Combine(Root,"Uninstall.ps1")+"\"";
+        key.SetValue("DisplayName","Codex Relay");
+        key.SetValue("DisplayVersion",Local.Version);
+        key.SetValue("Publisher","dawn2766");
+        key.SetValue("DisplayIcon",Path.Combine(Root,ShellIcons.FileName));
+        key.SetValue("InstallLocation",Root);
+        key.SetValue("UninstallString",run);
+        key.SetValue("NoModify",1);
+        key.SetValue("NoRepair",1);
+      }
     }
     static bool IsRunning() {
       foreach(var proc in Process.GetProcessesByName("CodexRelay"))
@@ -130,13 +128,16 @@ namespace CodexRelay {
     }
     public static void Restore() {
       var cfg=Local.Parse<Settings>(Read(SettingsFile));cfg.Validate();
-      string path=Local.CodexConfig,old=Read(path);
-      Commit(path,old,SetRoute(old,cfg,true));
+      Entry.Detach(cfg,Root,false);
       for(int i=0;i<Shortcuts.Length;i++)Shortcut(Shortcuts[i],Root,i==1,true);
-      Local.Signal(".official");
+      Local.Signal(String.IsNullOrEmpty(cfg.configPath)?".official":".retire");
     }
     public static void Install(Payload payload,Settings cfg,string previous) {
       cfg.Validate();
+      if(!String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
+        throw new IOException("Codex 配置目录已变化，请先恢复原入口。");
+      cfg.configPath=Local.CodexConfig;
+      Entry.CheckLogin(cfg.executable);
       string path=Local.CodexConfig,original=Read(path),next=SetRoute(original,cfg,false);
       var scan=Local.Scan(Path.Combine(payload.Folder,@"bin\node.exe"),payload.Folder);
       if(!scan.official)throw new IOException(Discovery.ProviderHelp);
@@ -146,6 +147,15 @@ namespace CodexRelay {
       if(previous!="" && IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
         .Any(t=>t.LocalEndPoint.Port==cfg.port && t.State==TcpState.Established))
         throw new IOException("有正在使用的连接。请等任务结束后稍候几秒再安装。");
+      string priorVersion=null;
+      using(var existing=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(UninstallKey)) {
+        if(existing!=null) {
+          if(!String.Equals(existing.GetValue("InstallLocation") as string,Root,StringComparison.OrdinalIgnoreCase))
+            throw new IOException("已存在其他位置的同名安装项。");
+          priorVersion=existing.GetValue("DisplayVersion","").ToString();
+        }
+      }
+      bool registered=false;
       bool running=IsRunning();
       if(running)Stop();
       var backups=new Dictionary<string,string>();
@@ -165,24 +175,37 @@ namespace CodexRelay {
             } else {File.Move(tmp,target);added.Add(target);}
           }finally {if(File.Exists(tmp))File.Delete(tmp);}
         }
-        using(var tray=Start("--startup")) {
+        using(var tray=Start("--startup --installing")) {
           for(int i=0;i<100 && !tray.HasExited && !Ready(Root,tray.Id,cfg);i++)Thread.Sleep(150);
           if(tray.HasExited || !Ready(Root,tray.Id,cfg))
             throw new IOException("本机入口未就绪，安装已回滚。请检查端口或安全软件。");
         }
         for(int i=0;i<Shortcuts.Length;i++) {
           bool existed=File.Exists(Shortcuts[i]);
+          if(existed) {
+            string backup=Shortcuts[i]+stamp+".old";
+            File.Copy(Shortcuts[i],backup);backups.Add(Shortcuts[i],backup);
+          }
           Shortcut(Shortcuts[i],Root,i==1,false);
           if(!existed)added.Add(Shortcuts[i]);
         }
+        registered=true;
+        RegisterRemoval();
+        ShellIcons.Update(Exe);
         Commit(path,original,next);
       } catch {
         Stop();
         foreach(var file in added)File.Delete(file);
         foreach(var item in backups)File.Replace(item.Value,item.Key,null);
         if(running)Start("--startup").Dispose();
+        if(registered)try {
+          if(priorVersion==null)Microsoft.Win32.Registry.CurrentUser.DeleteSubKey(UninstallKey,false);
+          else using(var k=Microsoft.Win32.Registry.CurrentUser.OpenSubKey(UninstallKey,true))k.SetValue("DisplayVersion",priorVersion);
+        }catch{}
         throw;
       }
+      try {File.Delete(Path.Combine(Root,"resume-on-start"));} catch {}
+      try {Local.Signal(".configure");} catch {}
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
     }
     public static void OpenPanel(){

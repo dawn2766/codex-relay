@@ -23,7 +23,7 @@ export function readLimits(executable) {
         kill.unref()
         proc.once('exit', () => clearTimeout(kill))
       }
-      if (result?.accountId && result?.rateLimits) resolve(result)
+      if (result?.login || result?.accountId && result?.rateLimits) resolve(result)
       else reject(new Error('rate_limits_unavailable'))
     }
     const send = (method, id, params) => proc.stdin.write(JSON.stringify({method,id,params})+'\n')
@@ -36,10 +36,15 @@ export function readLimits(executable) {
       try { msg = JSON.parse(line) } catch { return }
       if (msg.id === 1 && msg.result) {
         send('initialized')
-        send('account/rateLimits/read', 2, {})
-      } else if (msg.id === 2 || msg.error) finish(msg.result)
+        send('account/read', 2, {refreshToken:false})
+      } else if(msg.id===2 && msg.result && Object.hasOwn(msg.result,'account')) {
+        const type=msg.result.account?.type
+        if(type==='chatgpt')send('account/rateLimits/read',3,{})
+        else finish({login:type?'api':'signedOut'})
+      } else if(msg.id===3)finish({...msg.result,login:'chatgpt'})
+      else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.1.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.2.0'}})
   })
 }
 
@@ -104,6 +109,7 @@ export class Quota {
   constructor(now = epoch) {
     this.now = now
     this.account = ''
+    this.login='unknown'
     this.verifiedAccount = ''
     this.verifiedAt = 0
     this.windows = []
@@ -151,10 +157,19 @@ export class Quota {
     return !!account && account===this.verifiedAccount && age>=0 && age<300
   }
   update(result, atVersion = this.version) {
+    if(result.login) {
+      this.login=result.login
+      if(result.login!=='chatgpt') {
+        this.switchAccount('')
+        this.version++
+        return
+      }
+    }
     const r = result.rateLimitsByLimitId?.codex ?? result.rateLimits
     if (!result.accountId || !r || (r.limitId && r.limitId !== 'codex')) return
     if(atVersion!==this.version && result.accountId!==this.account)return
     this.switchAccount(result.accountId)
+    this.login='chatgpt'
     const now = this.now()
     // Only the signed-in Codex RPC verifies identity, never response metadata.
     this.verifiedAccount = result.accountId

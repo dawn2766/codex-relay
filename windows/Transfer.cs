@@ -32,7 +32,7 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Paragraph("仅设置用户级模型入口和登录启动项。本机入口将处理官方请求与认证头。"),0,10));
       action=Btn("安装并启用",Install,Teal,White);
       action.Height=40;action.MinWidth=140;action.IsEnabled=false;
-      restore=Btn("恢复官方直连",Restore);
+      restore=Btn("移除本机入口",Restore);
       restore.Visibility=Visibility.Collapsed;
       Body.Children.Add(Gap(Pair(status,Row(restore,Gap(action,9))),0,15));
       Closing+=(s,e)=>{if(busy)e.Cancel=true;};
@@ -46,8 +46,7 @@ namespace CodexRelay {
           payload=new Payload();
           previous=TransferFiles.Read(TransferFiles.SettingsFile);
           string exe=Local.FindCodex();
-          if(Local.Run(exe,"login status",18).IndexOf("Logged in using ChatGPT",StringComparison.OrdinalIgnoreCase)<0)
-            throw new IOException("请先在 Codex 桌面版中登录 ChatGPT。");
+          Entry.CheckLogin(exe);
           config=previous==""?TransferFiles.NewSettings(TransferFiles.Root,exe):Local.Parse<Settings>(previous);
           config.node=Path.Combine(TransferFiles.Root,@"bin\node.exe");
           config.executable=exe;config.Validate();
@@ -84,14 +83,14 @@ namespace CodexRelay {
       if(choices.Count==0)sites.Children.Add(Gap(Box(Paragraph(previous==""?
         "没有检测到可关联的独立 API。安装后点击「添加」即可配置站点，配置前只走官方。":"未发现新的可关联站点。")),0,9));
       status.Text="Windows x64  ·  当前用户";
-      action.IsEnabled=true;
+      action.IsEnabled=data.official;
     }
     async void Restore() {
-      if(busy || MessageBox.Show(this,"将移除本工具的入口及快捷方式，并保留站点设置。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
+      if(busy || MessageBox.Show(this,"将移除 Relay 入口和启动快捷方式，保留站点设置。Codex 中另选的服务商和登录方式不会改变。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
       busy=true;
       try {
         await Task.Run((Action)TransferFiles.Restore);
-        MessageBox.Show(this,"已恢复官方直连。已加载的旧对话会在重新加载后使用原入口。",Title);
+        MessageBox.Show(this,"已移除 Relay 入口。旧对话重新加载后会使用 Codex 当前的连接设置。",Title);
         busy=false;Close();
       }catch{Warn("无法安全移除该入口，请检查 config.toml 和文件权限。");}
       finally {busy=false;}

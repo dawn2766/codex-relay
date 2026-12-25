@@ -36,12 +36,22 @@ namespace CodexRelay {
       });
     }
     [STAThread] static int Main(string[] args) {
+      if(args.Length>0 && args[0]=="login") {
+        Console.WriteLine(File.Exists(Path.Combine(Local.Root,"api"))?"Logged in using API key":"Logged in using ChatGPT");
+        return 0;
+      }
       if(args.Length>0 && args[0]=="app-server") {
         Console.ReadLine();
         Console.WriteLine(Local.Serialize(new {id=1,result=new {}}));
         Console.ReadLine();
         Console.ReadLine();
-        Console.WriteLine(Local.Serialize(new {id=2,result=new {accountId="test-account",ordinaryUsageAllowed=true,
+        if(File.Exists(Path.Combine(Local.Root,"api"))) {
+          Console.WriteLine(Local.Serialize(new {id=2,result=new {account=new {type="apiKey"}}}));
+          return 0;
+        }
+        Console.WriteLine(Local.Serialize(new {id=2,result=new {account=new {type="chatgpt"}}}));
+        Console.ReadLine();
+        Console.WriteLine(Local.Serialize(new {id=3,result=new {accountId="test-account",ordinaryUsageAllowed=true,
           rateLimits=new {limitId="codex",primary=new {usedPercent=95,windowDurationMins=300,resetsAt=Local.Now+60},
             secondary=new {usedPercent=98,windowDurationMins=10080,resetsAt=Local.Now+600}}}}));
         return 0;
@@ -93,6 +103,46 @@ namespace CodexRelay {
             host.Config.alwaysOn=false;
             Wait(()=>host.Current.pid==0);
             Check(host.Current.phase=="sleep","follow mode restored");
+            var cfg=host.Config;
+            cfg.configPath=Local.CodexConfig;
+            Local.Atomic(Local.Config,Local.Serialize(cfg));
+            string fixture="model_provider = 'openai'\r\n# user setting\r\n";
+            Local.Atomic(Local.CodexConfig,Entry.SetRoute(fixture,cfg,false));
+            desktop=true;
+            host.Refresh();
+            Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
+            Delay(120);
+            host.Suspend(true,true);
+            Check(host.Detached && !host.Drained && Entry.Read(Local.CodexConfig)==fixture,"manual exit restores direct config while keeping old port alive");
+            var cached=Probe();Wait(()=>cached.IsCompleted);
+            Check(cached.Result.Contains("404 Not Found"),"cached endpoint remains reachable until Codex exits");
+            desktop=false;
+            Wait(()=>host.Drained);
+            Check(File.Exists(Path.Combine(Local.Root,"resume-on-start")),"manual exit remembers opt-in");
+          }
+          desktop=true;
+          using(host=new Host(control,()=>desktop,1,0.05)) {
+            Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
+            Check(!host.Detached && Entry.Owned(host.Config),"next launch reattaches after validated login");
+            string api=Path.Combine(Local.Root,"api");
+            File.WriteAllText(api,"");
+            host.Refresh();
+            Wait(()=>host.Detached && host.Current.login=="api");
+            Check(!Entry.Owned(host.Config) && host.Current.quota.updated==0,"API login detaches and clears subscription data");
+            bool refused=false;
+            try {host.Resume();}catch(IOException){refused=true;}
+            Check(refused && !Entry.Owned(host.Config),"unverified login cannot re-enable subscription");
+            File.Delete(api);
+            host.Refresh();
+            Wait(()=>host.Current.login=="chatgpt");
+            host.Resume();
+            Check(Entry.Owned(host.Config),"manual reconnect after ChatGPT sign-in");
+            Local.Atomic(Local.CodexConfig,Entry.Read(Local.CodexConfig).Replace("'openai'","'north'"));
+            host.Reload();
+            Wait(()=>host.Detached);
+            Check(!Entry.Owned(host.Config) && Entry.Read(Local.CodexConfig).Contains("'north'"),"external provider preserved after detachment");
+            host.Suspend(true,false);
+            Check(!File.Exists(Path.Combine(Local.Root,"resume-on-start")),"permanent removal never reattaches");
           }
         }
         return 0;

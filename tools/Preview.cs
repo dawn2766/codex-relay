@@ -10,6 +10,23 @@ using System.Windows.Threading;
 
 namespace CodexRelay {
   class Preview {
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window,uint msg,IntPtr type,IntPtr value);
+    static void CheckIcon(Ui window,int size) {
+      var handle=new System.Windows.Interop.WindowInteropHelper(window).Handle;
+      IntPtr h=SendMessage(handle,0x7f,new IntPtr(size),IntPtr.Zero);
+      if(h==IntPtr.Zero)throw new InvalidDataException("Missing taskbar icon");
+      using(var icon=System.Drawing.Icon.FromHandle(h))
+      using(var image=icon.ToBitmap()) {
+        bool mint=false,orange=false;
+        for(int x=0;x<image.Width;x++)for(int y=0;y<image.Height;y++) {
+          var p=image.GetPixel(x,y);
+          if(p.A>190 && p.G>175 && p.B>140 && p.R<120)mint=true;
+          if(p.A>190 && p.R>220 && p.G>85 && p.B<150)orange=true;
+        }
+        if(!mint || !orange)throw new InvalidDataException("Unexpected taskbar colors");
+      }
+    }
     static void Render(Ui window,string name) {
       window.ShowInTaskbar=false;
       window.WindowStartupLocation=WindowStartupLocation.Manual;
@@ -18,6 +35,7 @@ namespace CodexRelay {
       window.Show();
       window.UpdateLayout();
       window.Dispatcher.Invoke(DispatcherPriority.Render,new Action(()=>{}));
+      if(name=="dashboard"){CheckIcon(window,0);CheckIcon(window,1);}
       var content=(FrameworkElement)window.Content;
       var image=new RenderTargetBitmap((int)content.ActualWidth*2,(int)content.ActualHeight*2,192,192,PixelFormats.Pbgra32);
       image.Render(content);
@@ -33,7 +51,7 @@ namespace CodexRelay {
         new Site{id="Studio",baseUrl="https://studio.example.org/v1",disabled=true}
       }};
       var now=DateTime.Today.AddHours(10).AddMinutes(24);
-      var snapshot=new State{ready=true,phase="running",usable=new[]{"North","Orbit"},
+      var snapshot=new State{ready=true,login="chatgpt",phase="running",usable=new[]{"North","Orbit"},
         last=new Activity{at=new DateTimeOffset(now).ToUnixTimeSeconds(),kind="http",site="official",code=200},
         quota=new Quota {updated=new DateTimeOffset(now).ToUnixTimeSeconds(),windows=new[]{
           new Period{mins=300,used=28,reset=new DateTimeOffset(now.AddDays(1).AddHours(3)).ToUnixTimeSeconds()},

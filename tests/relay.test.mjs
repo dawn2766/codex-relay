@@ -354,3 +354,69 @@ test('large completed frames are forwarded intact and counted once for a paid re
   assert.equal(await (await r.request()).text(),frame('response.created')+big)
   assert.deepEqual(counted,[{input_tokens:100,output_tokens:9}])
 })
+
+test('unsent socket reset falls through to the next approved site and preserves an anonymous incident',async t=>{
+  const r=await setup(t,(req,n)=>{
+    assert.equal(req.independent,true)
+    if(n===1)throw Object.assign(new Error('secret-host/secret-key'),{code:'ECONNRESET',unsent:true})
+    return success()
+  })
+  r.quota.update(rate(100,50))
+  assert.equal((await r.request()).status,200)
+  assert.deepEqual(r.targets(),['a.test','c.test'])
+  assert.deepEqual(r.events[0],['north','connection',0,{reason:'reset',stage:'connect'}])
+  assert.doesNotMatch(JSON.stringify(r.events),/secret-/)
+})
+
+test('ambiguous POST stops this turn, next turn temporarily skips the affected route',async t=>{
+  const r=await setup(t,(req,n)=>{
+    if(n===1)throw Object.assign(new Error('session-private'),{code:'ECONNRESET',unsent:false})
+    return success()
+  })
+  r.quota.update(rate(100,50))
+  const res=await r.request()
+  assert.equal(res.status,400)
+  assert.match(await res.text(),/sent: reset.*Delivery uncertain/)
+  assert.deepEqual(r.targets(),['a.test'])
+  assert.deepEqual(r.events[0],['north','connection',0,{reason:'reset',stage:'sent'}])
+  assert.equal((await r.request()).status,200)
+  assert.deepEqual(r.targets(),['a.test','c.test'])
+})
+
+test('API sign-in, signed out and stale unaffiliated inference cannot switch to the subscription or a paid site',async t=>{
+  const r=await setup(t)
+  r.quota.update(rate(100,40))
+  for(const login of ['api','signedOut']){
+    r.config.login=login
+    r.quota.update({login})
+    assert.equal(r.quota.verified('alice'),false)
+    assert.equal(r.quota.decision('alice'),null)
+    for(const mode of ['auto','official','north']){
+      r.config.mode=mode
+      assert.equal((await r.request()).status,400)
+    }
+  }
+  r.config.login='chatgpt'
+  assert.equal((await r.request('/responses',prompt,{'chatgpt-account-id':''})).status,400)
+  assert.deepEqual(r.targets(),[])
+  assert.equal((await r.request('/audio',prompt,{'chatgpt-account-id':''})).status,200)
+  assert.deepEqual(r.targets(),['chatgpt.com'])
+})
+
+test('a lost upstream stream after output is diagnosed once without replay',async t=>{
+  const r=await setup(t,()=>{
+    const result=success()
+    result.stream=Readable.from((async function*(){
+      yield Buffer.from(frame('response.output_text.delta',{delta:'first'}))
+      await new Promise(resolve=>setTimeout(resolve,50))
+      throw Object.assign(new Error('fixture'),{code:'ECONNRESET'})
+    })())
+    return result
+  })
+  r.quota.update(rate(100,50))
+  await assert.rejects(async()=>await (await r.request()).text())
+  // Pipeline teardown may finish just after the client observes EOF.
+  for(let i=0;i<50 && r.events.length<2;i++)await new Promise(resolve=>setTimeout(resolve,10))
+  assert.deepEqual(r.targets(),['a.test'])
+  assert.deepEqual(r.events.at(-1),['north','connection',0,{reason:'reset',stage:'stream'}])
+})

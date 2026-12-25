@@ -60,7 +60,8 @@ export class Availability {
       }
       track.fails++
       let delay=0
-      if(kind==='unsupported')delay=300
+      if(kind==='uncertain')delay=30
+      else if(kind==='unsupported')delay=300
       else if([401,402,403].includes(status))delay=120
       else if(status===429)delay=60
       else if(track.fails>=2)delay=30*2**Math.min(4,track.fails-2)

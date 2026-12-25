@@ -1,59 +1,48 @@
 $ErrorActionPreference = 'Stop'
-$relayHome = Join-Path $env:LOCALAPPDATA 'CodexRelay'
+$relayHome = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexRelay'
 $exe = Join-Path $relayHome 'CodexRelay.exe'
 $settingsPath = Join-Path $relayHome 'settings.json'
-$runtimePath = Join-Path $relayHome 'runtime.json'
-$configRoot = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
-$configPath = Join-Path $configRoot 'config.toml'
-$utf8 = [System.Text.UTF8Encoding]::new($false,$true)
 $links = @(
   (Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Relay.lnk'),
   (Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Relay.lnk')
 )
-function Get-RelayUrl($cfg) {
-  if ([int]$cfg.port -lt 1025 -or [int]$cfg.port -gt 65535 -or $cfg.prefix -cnotmatch '^/[0-9a-f]{32}/codex$') {throw 'Invalid relay settings.'}
-  return "http://127.0.0.1:$($cfg.port)$($cfg.prefix)"
-}
-function Read-RelayFile([string]$Name) {
-  return [System.IO.File]::ReadAllText($Name,$utf8)
-}
-function Write-RelayFile([string]$Name,[string]$Previous,[string]$Value) {
-  $candidate = $Name + '.relay-' + [Guid]::NewGuid().ToString('N')
-  try {
-    [System.IO.File]::WriteAllText($candidate,$Value,$utf8)
-    if ((Read-RelayFile $Name) -cne $Previous) { throw 'File changed during setup. Please try again.' }
-    [System.IO.File]::Replace($candidate,$Name,[System.Management.Automation.Language.NullString]::Value)
-  } finally {
-    if (Test-Path -LiteralPath $candidate) {Remove-Item -LiteralPath $candidate}
-  }
-}
-function Set-RelayEndpoint([bool]$Enabled) {
-  $settings = (Read-RelayFile $settingsPath) | ConvertFrom-Json
-  $expected = Get-RelayUrl $settings
-  $before = Read-RelayFile $configPath
-  $pattern = '(?m)^[ \t]*openai_base_url[ \t]*=[^\r\n]*(?:\r?\n|$)'
-  $found = [regex]::Matches($before,$pattern)
-  if ($found.Count -gt 1) {throw 'Multiple openai_base_url directives. Leaving the file intact.'}
-  if ($found.Count -eq 1) {
-    if ($found[0].Value.Trim() -notmatch ('^openai_base_url\s*=\s*["'']' + [regex]::Escape($expected) + '["'']\s*(#.*)?$')) {
-      if ($Enabled) {throw 'An existing openai_base_url is already configured. No change made.'}
-      return
-    }
-    if ($Enabled) {return}
-    $after = [regex]::Replace($before,$pattern,'')
-  } elseif ($Enabled) {
-    $nl = if ($before.Contains("`r`n")) { "`r`n" } else { "`n" }
-    $after = 'openai_base_url = "' + $expected + '"' + $nl + $before
-  } else {return}
-  Write-RelayFile $configPath $before $after
-}
 function Get-RelayProcess {
   Get-Process -Name 'CodexRelay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
 }
-function Stop-RelayTray {
-  if (Get-RelayProcess) {
-    Start-Process -FilePath $exe -ArgumentList '--stop' -WindowStyle Hidden -Wait
-    for ($i=0; $i -lt 50 -and (Get-RelayProcess); $i++) { Start-Sleep -Milliseconds 200 }
-    if (Get-RelayProcess) { throw 'The tray app is still running.' }
+function Assert-RelayFolder([string]$Folder) {
+  if ([IO.Path]::GetFileName($Folder) -ne 'CodexRelay') {throw 'Unexpected installation folder.'}
+  foreach($part in @($Folder,(Join-Path $Folder 'bin'),(Join-Path $Folder 'src'))) {
+    if ((Test-Path -LiteralPath $part) -and
+        ((Get-Item -LiteralPath $part -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Unexpected linked folder.'
+    }
+  }
+}
+function Restore-RelayEntry {
+  Assert-RelayFolder $relayHome
+  if (!(Test-Path -LiteralPath $settingsPath -PathType Leaf)) {throw 'Relay settings not found.'}
+  $restore=Start-Process -FilePath $exe -ArgumentList '--detach' -WindowStyle Hidden -PassThru -Wait
+  if ($restore.ExitCode -ne 0) {throw 'Could not safely remove the local endpoint.'}
+  $shell=New-Object -ComObject WScript.Shell
+  foreach ($path in $links) {
+    if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $exe) {
+      Remove-Item -LiteralPath $path
+    }
+  }
+}
+function Remove-RelayFiles([string]$Folder) {
+  Assert-RelayFolder $Folder
+  # Only files installed by Relay. Leave unrelated files, including user backups, in place.
+  foreach($relative in @('bin\node.exe','bin\Node-LICENSE.txt','bin\TOML-LICENSE.txt',
+      'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\relay.mjs','src\transport.mjs',
+      'src\worker.mjs','src\discover.mjs','src\availability.mjs','runtime.json','resume-on-start',
+      'Relay.2.ico','Restore.ps1','CodexRelay.exe','settings.json','Bridge.ps1','Uninstall.ps1')) {
+    $file=Join-Path $Folder $relative
+    if(Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
+  }
+  foreach($dir in @((Join-Path $Folder 'bin'),(Join-Path $Folder 'src'),$Folder)) {
+    if ((Test-Path -LiteralPath $dir -PathType Container) -and !(Get-ChildItem -LiteralPath $dir -Force)) {
+      [IO.Directory]::Delete($dir,$false)
+    }
   }
 }

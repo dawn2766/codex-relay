@@ -82,6 +82,10 @@ namespace CodexRelay {
         image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.StreamSource=stream;image.EndInit();image.Freeze();
       }
       Icon=image;
+      if(!small)SourceInitialized+=(s,e)=>{
+        var release=ShellIcons.SetWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        Closed+=(o,a)=>release();
+      };
       var head=Row();
       if(!small)head.Children.Add(Gap(new Image{Source=image,Width=38,Height=38},0,0,11,0));
       Heading=Txt(title,small?18:21,Ink,true);

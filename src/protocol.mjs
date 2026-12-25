@@ -86,7 +86,7 @@ export function relayBody(original, compact) {
 
 export function relayHeaders(key) {
   return {authorization:'Bearer '+key,'content-type':'application/json',
-    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.1'}
+    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.2'}
 }
 
 export function publicHeaders(headers, official) {

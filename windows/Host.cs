@@ -22,17 +22,42 @@ namespace CodexRelay {
     int failures;
     string pipe,proxy,published;
     DateTime retry,heard,nextProbe,nextConfigCheck,stamp;
-    bool closing,desktop;
+    bool closing,desktop,detached,waitingForInstall;
+    public bool Retiring {get;private set;}
+    public bool Drained {get{return Retiring && !desktop && gate.Connections==0;}}
+    public bool Detached {get{return detached;}}
     public State Current {get{return state;}}
     public Settings Config {get{return cfg;}}
-    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=3) {
+    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=3,bool installing=false) {
       policy=new Lifetime(drainSeconds);
       this.probeSeconds=probeSeconds;
       dispatcher=control;
       detect=detector;
       cfg=Local.Load();
       gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>Tick(true))));
+      if(!String.IsNullOrEmpty(cfg.configPath)) {
+        detached=true;
+        try {
+          if(!String.Equals(cfg.configPath,Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
+            Entry.Detach(cfg,Local.Root,false);
+          else if(Entry.Owned(cfg))detached=false;
+          else if(installing)waitingForInstall=true;
+          else if(File.Exists(Path.Combine(Local.Root,"resume-on-start")))Resume();
+        }catch{}
+      }
       Tick(false);
+    }
+    public void Suspend(bool exiting,bool resumeOnStart) {
+      Entry.Detach(cfg,Local.Root,resumeOnStart);
+      waitingForInstall=false;detached=true;Retiring=exiting;
+      if(exiting)try{desktop=detect();}catch{}
+      Configure();Publish();
+    }
+    public void Resume() {
+      if(!File.Exists(cfg.executable))cfg.executable=Local.FindCodex();
+      Entry.Connect(cfg,Local.Root);
+      waitingForInstall=false;detached=false;Retiring=false;
+      Refresh();
     }
     static string Proxy() {
       const string path=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
@@ -57,6 +82,7 @@ namespace CodexRelay {
         child!=null?"starting":failures>0?"retry":"sleep";
       if(!force && published!=null && state.phase==phase && state.desktop==desktop && state.mode==cfg.mode)return;
       state.controller=self;state.listening=true;state.desktop=desktop;state.mode=cfg.mode;
+      state.detached=detached;
       state.phase=phase;
       var json=Local.Serialize(state);
       if(json==published)return;
@@ -77,12 +103,19 @@ namespace CodexRelay {
       }
       proxy=Proxy();
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
-      var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,p.disabled,key=p.ReadKey()}).ToArray();
-      Write(new {command="configure",cfg.mode,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
+      if(!detached && !String.IsNullOrEmpty(cfg.configPath)) {
+        try {detached=!Entry.Owned(cfg);} catch {detached=true;}
+      }
+      var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,disabled=detached||p.disabled,key=detached?"":p.ReadKey()}).ToArray();
+      Write(new {command="configure",mode=detached?"official":cfg.mode,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
         cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,providers=sites});
     }
     public void Reload() {
-      try {cfg=Local.Load();Configure();Publish();} catch { /* retain the last valid configuration */ }
+      try {
+        cfg=Local.Load();
+        if(waitingForInstall && Entry.Owned(cfg)){waitingForInstall=false;detached=false;}
+        Configure();Publish();
+      } catch { /* retain the last valid configuration */ }
     }
     public void Refresh() {
       Reload();
@@ -121,6 +154,9 @@ namespace CodexRelay {
               if(update.last==null)update.last=state.last;
               if(update.connected==0)update.connected=state.connected;
               state=update;
+              if(!detached && (state.external || state.login=="api" || state.login=="signedOut")) {
+                try {Suspend(false,false);} catch {detached=true;Configure();}
+              }
               if(gate.Target==null)gate.Target=new WorkerLink(pipe,proc.Id);
               Publish();
             }catch{}
@@ -136,6 +172,12 @@ namespace CodexRelay {
       var now=DateTime.UtcNow;
       if(now>=nextProbe) {
         try {desktop=detect();}catch{}
+        if(waitingForInstall)try {
+          if(Entry.Owned(cfg)) {
+            waitingForInstall=false;
+            detached=false;Configure();Publish();
+          }
+        }catch{}
         nextProbe=now.AddSeconds(probeSeconds);
       }
       bool need=policy.Need(now,desktop,cfg.alwaysOn,gate.Connections,manual);
@@ -190,17 +232,39 @@ namespace CodexRelay {
     static void ShowPanel() {
       Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--panel"){UseShellExecute=false,WorkingDirectory=Local.Root});
     }
-    static void ChangeMode(string mode) {
-      try {Local.Change(cfg=>cfg.mode=mode);}
-      catch {MessageBox.Show("无法更新设置，请检查安装目录。","Codex Relay");}
+    static async void ChangeMode(Host host,string mode) {
+      if(host.Detached)return;
+      try {
+        await System.Threading.Tasks.Task.Run(()=>Entry.ValidateMode(host.Config));
+        if(!host.Detached)Local.Change(cfg=>cfg.mode=mode);
+      } catch(Exception e) {
+        Local.Signal(".refresh");
+        MessageBox.Show(e is IOException?e.Message:"请检查登录和配置。","Codex Relay");
+      }
+    }
+    static void Resume(Host host) {
+      try {host.Resume();}
+      catch(Exception e){MessageBox.Show(e is IOException?e.Message:"请检查登录和 Codex 配置。","Codex Relay");}
+    }
+    static void Retire(Host host,bool manual) {
+      if(manual && MessageBox.Show("移除 Relay 的本机入口并退出？重新启动 Relay 可再次接入。\n\n若 Codex 仍在运行，旧会话将仅转发至官方，直到 Codex 完全退出。已开始的请求将继续完成。",
+        "Codex Relay",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return;
+      try {host.Suspend(true,manual);Local.Signal(".closePanel");}
+      catch {MessageBox.Show("无法安全恢复配置，Relay 会继续运行。请检查 config.toml 后重试。","Codex Relay");}
     }
     static void BuildMenu(ContextMenuStrip menu,Host host) {
       while(menu.Items.Count>0)menu.Items[0].Dispose();
       menu.Items.Add("打开 Codex Relay",null,(s,e)=>ShowPanel());
       menu.Items.Add(new ToolStripSeparator());
+      if(host.Detached) {
+        menu.Items.Add(host.Retiring?"已直连 · 等待 Codex 退出":"已暂停 · 请检查登录及服务商").Enabled=false;
+        menu.Items.Add("检查并重新接入",null,(s,e)=>Resume(host));
+        if(!host.Retiring)menu.Items.Add("退出并恢复直连",null,(s,e)=>Retire(host,true));
+        return;
+      }
       Action<string,string,bool> item=(id,title,enabled)=>{
-        var entry=new ToolStripMenuItem(title){Checked=host.Config.mode==id,Enabled=enabled};
-        entry.Click+=(s,e)=>ChangeMode(id);
+        var entry=new ToolStripMenuItem(title){Checked=host.Config.mode==id,Enabled=enabled && host.Current.login=="chatgpt" && host.Current.ready};
+        entry.Click+=(s,e)=>ChangeMode(host,id);
         menu.Items.Add(entry);
       };
       item("auto","自动 · 官方优先",true);
@@ -214,11 +278,23 @@ namespace CodexRelay {
       follow.Click+=(s,e)=>Local.Change(cfg=>cfg.alwaysOn=!cfg.alwaysOn);
       menu.Items.Add(follow);
       menu.Items.Add("刷新额度与密钥",null,(s,e)=>host.Refresh());
+      menu.Items.Add(new ToolStripSeparator());
+      menu.Items.Add("退出并恢复直连",null,(s,e)=>Retire(host,true));
     }
     [STAThread] static void Main(string[] args) {
-      if(args.Contains("--panel")){Dashboard.Open();return;}
-      foreach(var action in new[]{"stop","refresh","official"}) {
+      if(args.Contains("--detach") || args.Contains("--stop")) {
+        try {Entry.Detach(Local.Load(),Local.Root,false);Local.Signal(".closePanel");Local.Signal(".retire");}
+        catch {Environment.ExitCode=2;}
+        return;
+      }
+      foreach(var action in new[]{"refresh","official","retire","resume"}) {
         if(args.Contains("--"+action)){Local.Signal("."+action);return;}
+      }
+      ShellIcons.Identify();
+      Mutex active;
+      if(args.Contains("--panel") && Mutex.TryOpenExisting(Local.Scope,out active)) {
+        active.Dispose();
+        Dashboard.Open();return;
       }
       SetProcessDPIAware();
       Application.EnableVisualStyles();
@@ -231,22 +307,27 @@ namespace CodexRelay {
           using(var official=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".official"))
           using(var refresh=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".refresh"))
           using(var configure=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".configure"))
+          using(var retire=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".retire"))
+          using(var resume=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".resume"))
           using(var control=new Control())
-          using(var icon=Icon.ExtractAssociatedIcon(Application.ExecutablePath))
+          using(var icon=ShellIcons.Tray())
           using(var menu=new ContextMenuStrip())
           using(var tray=new NotifyIcon{Icon=icon,Text="Codex Relay",ContextMenuStrip=menu,Visible=true})
           using(var timer=new System.Windows.Forms.Timer{Interval=500}) {
             var handle=control.Handle;
-            using(var host=new Host(control,DesktopRunning)) {
+            using(var host=new Host(control,DesktopRunning,installing:args.Contains("--installing"))) {
               menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
               tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)ShowPanel();};
               timer.Tick+=(s,e)=>{
                 if(stop.WaitOne(0)){Application.ExitThread();return;}
-                if(official.WaitOne(0))ChangeMode("official");
+                if(retire.WaitOne(0))Retire(host,false);
+                if(resume.WaitOne(0))Resume(host);
+                if(official.WaitOne(0))ChangeMode(host,"official");
                 if(configure.WaitOne(0))host.Reload();
                 if(refresh.WaitOne(0))host.Refresh();
                 host.Tick(false);
-                string tip="Codex Relay · "+(host.Current.phase=="sleep"?"待机":host.Current.ready?
+                if(host.Drained){Application.ExitThread();return;}
+                string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.phase=="sleep"?"待机":host.Current.ready?
                   (host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
                 if(tray.Text!=tip)tray.Text=tip;
               };

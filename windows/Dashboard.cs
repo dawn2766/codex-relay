@@ -20,7 +20,7 @@ namespace CodexRelay {
     readonly Grid gauges=new Grid();
     readonly UniformGrid routes=new UniformGrid{Columns=3};
     readonly TextBlock updated=Txt("",12,"#AEBED2"),status=Txt("",13,Gray),recent=Txt("",12,Gray);
-    readonly Button refresh,follow;
+    readonly Button refresh,follow,resume;
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
@@ -64,12 +64,15 @@ namespace CodexRelay {
       routing.Children.Add(Gap(Box(routes,Pale,4,11,Pale),0,13));
       routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留设置",ChangeReserve,Pale,Ink,"gear")),0,9));
       routing.Children.Add(warning);
+      resume=Btn("检查并重新接入",()=>{Local.Signal(".resume");Local.Signal(".refresh");},Mint,Teal,"refresh");
+      resume.HorizontalAlignment=HorizontalAlignment.Left;
+      routing.Children.Add(Gap(resume,0,8));
       Body.Children.Add(Gap(Box(routing),0,14));
       import=Btn("从 Codex 导入",Import,White,Ink,"import");
       var add=Btn("添加",()=>Edit(null),Teal,White,"plus");
       Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(Txt("拖动调整优先级",12,Gray),10,2)),Row(import,Gap(add,8))),1,20,1,11));
       Body.Children.Add(Box(list,White,0));
-      Body.Children.Add(Gap(Pair(Row(Symbol("time",Gray,15),Gap(recent,6)),Btn("本次用量",ShowUsage,Pale,Teal)),1,7,1));
+      Body.Children.Add(Gap(Pair(Row(Symbol("time",Gray,15),Gap(recent,6)),Btn("用量与诊断",ShowUsage,Pale,Teal)),1,7,1));
       if(live) {
         shutdown=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".closePanel");
         timer.Tick+=(s,e)=>Refresh(false);
@@ -78,8 +81,17 @@ namespace CodexRelay {
       }
     }
     protected override bool CancelGesture(){return priority!=null && priority.Finish(false);}
+    static string Explain(Activity a) {
+      string reason=a.reason=="dns"?"域名解析失败":a.reason=="tls"?"TLS 握手失败":
+        a.reason=="refused"?"连接被拒绝":a.reason=="reset"?"连接中断":
+        a.reason=="timeout"?"等待超时":a.reason=="proxy"?"代理连接异常":
+        a.reason=="response"?"响应读取失败":"网络异常";
+      string stage=a.stage=="connect"?"建立连接时":a.stage=="response"?"读取响应时":
+        a.stage=="stream"?"输出过程中":"等待响应时";
+      return stage+reason;
+    }
     void ShowUsage() {
-      var dialog=new Ui("本次中转用量",490,true);
+      var dialog=new Ui("用量与诊断",510,true);
       var totals=state.totals??new Usage[0];
       if(totals.Length==0)dialog.Body.Children.Add(Box(Paragraph("本次运行还没有备用站点接入记录。")));
       foreach(var row in totals) {
@@ -90,6 +102,15 @@ namespace CodexRelay {
         dialog.Body.Children.Add(Gap(Box(item),0,0,0,8));
       }
       dialog.Body.Children.Add(Gap(Paragraph("仅统计本次转发进程收到的用量数据，休眠或退出后清零。部分站点可能未返回完整数据，费用以各站账单为准。"),0,9));
+      if(state.incidents!=null && state.incidents.Length>0) {
+        dialog.Body.Children.Add(Gap(Txt("最近的连接问题",15,Ink,true),0,20,0,10));
+        foreach(var a in state.incidents) {
+          var item=new StackPanel();
+          item.Children.Add(Pair(Txt(a.site,14,Ink,true),Txt(Clock(a.at,"HH:mm:ss"),12,Gray)));
+          item.Children.Add(Gap(Paragraph(Explain(a)+(a.stage=="connect"?"。请求未发出。":"。可能已送达，已停止重发。")),0,5));
+          dialog.Body.Children.Add(Gap(Box(item),0,0,0,6));
+        }
+      }
       Modal(this,dialog);
     }
     static string Clock(long seconds,string format) {
@@ -154,15 +175,25 @@ namespace CodexRelay {
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
       warning.Text=routeWarning!=""?routeWarning:exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
+      bool incompatible=state.login=="api" || state.login=="signedOut";
+      bool pausedRoute=state.detached || state.external || incompatible || routeWarning!="";
+      if(incompatible)warning.Text=Discovery.LoginHelp;
+      else if(state.external && routeWarning=="")warning.Text="Codex 正在使用其他服务商或入口。请选择 OpenAI 后重新接入。";
+      else if(state.detached && (routeWarning=="" || routeWarning.StartsWith("本机入口")))
+        warning.Text="Relay 已暂停。确认已使用 ChatGPT 登录，并将默认服务商设为 OpenAI，再重新接入。旧会话可能需要重新加载。";
+      if(pausedRoute)next=incompatible?"需要 ChatGPT 登录":"已暂停 · 未接入";
+      else if(state.ready && state.login!="chatgpt")next="等待确认登录";
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
-      if(routeWarning!="")next="请检查 Codex 配置";
+      resume.Visibility=pausedRoute?Visibility.Visible:Visibility.Collapsed;
+      routes.IsEnabled=!pausedRoute && state.login=="chatgpt" && state.ready;
+      routes.Opacity=routes.IsEnabled?1:0.55;
       string live=state.ready?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
-      status.Text="●  "+live;status.Foreground=B(state.ready?Teal:Gray);
+      status.Text="●  "+live;status.Foreground=B(pausedRoute?Red:state.ready?Teal:Gray);
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
-        a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
+        a.kind=="connection"?Explain(a):a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
       string u=cfg.mode+cfg.alwaysOn+Local.Serialize(state.usable)+Local.Serialize(paused);
       if(u==uiStamp || priority.Active)return;
@@ -238,7 +269,12 @@ namespace CodexRelay {
       Save(c=>{c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;c.strictReserve=dialog.Strict;});
       Local.Signal(".refresh");
     }
-    void ChangeMode(string id){Save(c=>c.mode=id);}
+    async void ChangeMode(string id) {
+      try {
+        await System.Threading.Tasks.Task.Run(()=>Entry.ValidateMode(cfg));
+        if(routes.IsEnabled)Save(c=>c.mode=id);
+      } catch(Exception e){Local.Signal(".refresh");Warn(e is IOException?e.Message:Discovery.LoginHelp);}
+    }
     void Choose() {
       var menu=new ContextMenu{Placement=PlacementMode.Bottom,PlacementTarget=routes.Children[2],MinWidth=182,FontFamily=Sans,FontSize=14};
       foreach(var p in cfg.providers) {
