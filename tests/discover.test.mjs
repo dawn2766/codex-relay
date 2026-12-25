@@ -10,6 +10,16 @@ const entry={base_url:'https://example.org/v1/',wire_api:'responses',env_key:'TE
 const doc=s=>({model_providers:{demo:s}})
 const raw=doc(entry)
 
+test('the desktop default and an active custom profile both disable subscription routing',()=>{
+  assert.equal(discover(raw).official,true)
+  assert.equal(discover({...raw,model_provider:'demo'}).provider,'demo')
+  assert.equal(discover({...raw,model_provider:'demo'}).official,false)
+  const profiled=discover({...raw,profile:'work',profiles:{work:{model_provider:'demo'}}})
+  assert.equal(profiled.official,false)
+  assert.equal(profiled.provider,'demo')
+  assert.equal(profiled.sites[0].envKey,'TEST_API_KEY')
+})
+
 test('detects only independent credentials at approved HTTPS endpoints',()=>{
   const all=discover(raw)
   assert.deepEqual(all.sites,[{id:'demo',baseUrl:'https://example.org/v1',inline:false,envKey:'TEST_API_KEY',imported:true}])

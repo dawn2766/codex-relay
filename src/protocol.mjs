@@ -98,9 +98,20 @@ export function relayBody(original, compact, cache) {
   }))
 }
 
-export function relayHeaders(key) {
+// Carry over only the original desktop User-Agent. Other headers are built
+// from scratch. Never reflect arbitrary metadata, keys or session identifiers.
+export function desktopAgent(headers,body,providers) {
+  const value=headers['user-agent']
+  if(typeof value!=='string' || !/^[\x20-\x7e]{1,512}$/.test(value) ||
+      /@|bearer|authorization|cookie|api[-_ ]?key|token|sk-|eyJ[\w-]{12}|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(value))return
+  const ids=[headers.authorization?.slice(7),headers['chatgpt-account-id'],headers['thread-id'],headers['session-id'],
+    body.prompt_cache_key,...providers.map(p=>p.key)]
+  if(!ids.some(id=>typeof id==='string' && id && value.includes(id)))return value
+}
+
+export function relayHeaders(key,agent) {
   return {authorization:'Bearer '+key,'content-type':'application/json',
-    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.3'}
+    accept:'text/event-stream, application/json','accept-encoding':'identity',...(agent?{'user-agent':agent}:{})}
 }
 
 export function publicHeaders(headers, official) {

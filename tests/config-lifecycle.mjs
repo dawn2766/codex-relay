@@ -1,5 +1,5 @@
-// Two in-memory endpoints in an isolated CODEX_HOME show when Codex reads
-// openai_base_url for an existing thread. Uses only a dummy API identity.
+// Loopback-only upstreams exercise base URL changes and switching native
+// providers in an isolated CODEX_HOME. Both API identities are synthetic.
 import http from 'node:http'
 import {spawn} from 'node:child_process'
 import {createInterface} from 'node:readline'
@@ -38,25 +38,39 @@ const url='http://127.0.0.1:'+httpd.address().port
 const config=join(dir,'config.toml')
 writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n')
 writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
-const env={...process.env,CODEX_HOME:dir}
+const env={...process.env,CODEX_HOME:dir,RELAY_FIXTURE_API_KEY:'native-dummy'}
 for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])delete env[key]
 const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
   {env,cwd:dir,windowsHide:true,timeout:50000,stdio:['pipe','pipe','ignore']})
 const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
 const start={model:'gpt-6.3-astra',cwd:dir,approvalPolicy:'never',sandbox:'read-only'}
 const ask=id=>rpc('turn/start',20+calls.length,{threadId:id,input:[{type:'text',text:'test'}]})
-let threadId
+let threadId,providerChanged=false,resumeStatus
 try {
   rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Relay check',version:'1.0.0'}})
   for await (const line of createInterface({input:proc.stdout})) {
     const {id,method,params,result,error}=JSON.parse(line)
+    if(id===8) {
+      resumeStatus=error?.data?.type??result?.thread?.modelProvider
+      console.log('Old thread resume after changing the default:',resumeStatus,error?.code??'')
+      if(error)break
+      ask(threadId)
+    }
+    if(id===25 && error?.data?.type==='modelProviderMismatch') {
+      resumeStatus=error.data.type
+      break
+    }
     if(error) throw new Error('RPC '+id+' failed: '+error.code)
     if(id===1){rpc('initialized');rpc('thread/start',2,start)}
     if(id===2){threadId=result.thread.id;ask(threadId)}
     if(id===3)ask(result.thread.id)
     if(id===4){assert.equal(result.thread.id,threadId);ask(threadId)}
+    if(id===6) {
+      assert.equal(result.thread.modelProvider,'native')
+      ask(result.thread.id)
+    }
     if(method==='thread/closed' && params.threadId===threadId)
-      rpc('thread/resume',4,{threadId})
+      rpc('thread/resume',providerChanged?8:4,{threadId})
     if(method==='turn/completed') {
       assert.equal(params.turn.status,'completed')
       if(calls.length===1) {
@@ -65,12 +79,24 @@ try {
         ask(threadId)
       } else if(calls.length===2)rpc('thread/start',3,start)
       else if(calls.length===3)rpc('thread/unsubscribe',5,{threadId})
-      else break
+      else if(calls.length===4) {
+        providerChanged=true
+        writeFileSync(config,'model_provider = "native"\n'+readFileSync(config,'utf8')+
+          '\n[model_providers.native]\nname = "Native"\nbase_url = "'+url+'/native"\nwire_api = "responses"\nenv_key = "RELAY_FIXTURE_API_KEY"\n')
+        await delay(1500)
+        rpc('thread/start',6,start)
+      }
+      else if(calls.length===5)rpc('thread/unsubscribe',7,{threadId})
+      else if(calls.length===6)break
+      else throw new Error('Unexpected inference')
     }
   }
   console.table(calls)
   assert.equal(calls[2]?.route,'/after/responses')
   assert.deepEqual(calls[3],{route:'/after/responses',previous:true})
+  assert.deepEqual(calls[4],{route:'/native/responses',previous:false})
+  assert.ok(['modelProviderMismatch','openai'].includes(resumeStatus))
+  if(resumeStatus==='openai')assert.deepEqual(calls[5],{route:'/after/responses',previous:true})
 } finally {
   proc.stdin.end()
   if(proc.exitCode===null && proc.signalCode===null) {

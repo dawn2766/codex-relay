@@ -13,11 +13,13 @@ namespace CodexRelay {
     readonly Button action,restore;
     readonly TextBlock status=Txt("正在检查本机环境…",12,Gray);
     readonly StackPanel sites=new StackPanel();
+    readonly CheckBox automatic=Check("初始模式使用「自动选择」，取消勾选则使用「仅官方」",true);
+    readonly TextBlock note=Paragraph("");
     readonly CheckBox follow=Check("跟随 Codex 启动，退出后自动休眠",true);
     Payload payload;
     Settings config;
     string previous;
-    bool busy;
+    bool busy,direct;
     public TransferSetup(Discovery demo=null):base("Codex Relay",602) {
       Tools.Children[0].Visibility=Visibility.Collapsed;
       var hero=new StackPanel();
@@ -27,10 +29,11 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Txt("关联 Codex 中的备用站点",16,Ink,true),0,19,0,3));
       Body.Children.Add(sites);
       Body.Children.Add(Gap(Paragraph("只勾选可信站点。中转时会发送推理所需的对话、代码和工具结果，并按该站费率计费。安装后仍可添加或调整。"),0,12));
-      Body.Children.Add(Gap(follow,0,15,0,14));
+      Body.Children.Add(Gap(automatic,0,15,0,0));
+      Body.Children.Add(Gap(follow,0,12,0,14));
       Body.Children.Add(Separator());
-      Body.Children.Add(Gap(Paragraph("仅设置用户级模型入口和登录启动项。本机入口将处理官方请求与认证头。"),0,10));
-      action=Btn("安装并启用",Install,Teal,White);
+      Body.Children.Add(Gap(note,0,10));
+      action=Btn("安装并接入",Install,Teal,White);
       action.Height=40;action.MinWidth=140;action.IsEnabled=false;
       restore=Btn("移除本机入口",Restore);
       restore.Visibility=Visibility.Collapsed;
@@ -46,11 +49,14 @@ namespace CodexRelay {
           payload=new Payload();
           previous=Entry.Read(TransferFiles.SettingsFile);
           string exe=Local.FindCodex();
-          Entry.CheckLogin(exe);
           config=previous==""?TransferFiles.NewSettings(TransferFiles.Root,exe):Local.Parse<Settings>(previous);
           config.node=Path.Combine(TransferFiles.Root,@"bin\node.exe");
           config.executable=exe;config.Validate();
-          return Local.Scan(Path.Combine(payload.Folder,@"bin\node.exe"),payload.Folder);
+          var data=Local.Scan(Path.Combine(payload.Folder,@"bin\node.exe"),payload.Folder);
+          if(data.official && !data.custom) {
+            try {Entry.CheckLogin(exe);}catch(IOException) {direct=true;}
+          }
+          return data;
         });
         Populate(catalog);
       }catch(Exception ex){
@@ -63,11 +69,19 @@ namespace CodexRelay {
     }
     void Populate(Discovery data) {
       if(previous!="") {
-        ((TextBlock)((StackPanel)action.Content).Children[0]).Text="更新并启用";
         sites.Children.Add(Gap(Paragraph("保留当前 "+config.providers.Count+" 个站点及其优先级，以下仅列出新增站点。",Teal),0,5));
       }
       follow.IsChecked=!config.alwaysOn;
-      if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp,Red),0,9));
+      bool owned=previous!="" && Entry.Owned(config);
+      direct=direct || !data.official || (!owned && data.custom);
+      automatic.Visibility=!direct && previous==""?Visibility.Visible:Visibility.Collapsed;
+      follow.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
+      ((TextBlock)((StackPanel)action.Content).Children[0]).Text=previous==""?
+        (direct?"仅安装":"安装并接入"):(direct?"更新并保留直连":"更新并接入");
+      note.Text=direct?"保留 Codex 当前连接。要接入 Relay，请在 Codex 中使用 ChatGPT 登录并选择 OpenAI。":
+        "三种模式共用本机网关，随时可在原对话切换。网关将处理模型请求及认证头。";
+      if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp),0,9));
+      else if(!owned && data.custom)sites.Children.Add(Gap(Paragraph("检测到其他模型入口，将保留现有配置。"),0,9));
       foreach(var entry in data.sites) {
         if(config.providers.Any(p=>String.Equals(p.id,entry.id,StringComparison.OrdinalIgnoreCase)))continue;
         var check=Check(entry.id,false);
@@ -83,7 +97,7 @@ namespace CodexRelay {
       if(choices.Count==0)sites.Children.Add(Gap(Box(Paragraph(previous==""?
         "没有检测到可关联的独立 API。安装后点击「添加」即可配置站点，配置前只走官方。":"未发现新的可关联站点。")),0,9));
       status.Text="Windows x64  ·  当前用户";
-      action.IsEnabled=data.official;
+      action.IsEnabled=!owned || data.official;
     }
     async void Restore() {
       if(busy || MessageBox.Show(this,"将移除 Relay 入口和启动快捷方式，保留站点设置。Codex 中另选的服务商和登录方式不会改变。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
@@ -101,9 +115,10 @@ namespace CodexRelay {
       var plan=Local.Parse<Settings>(Local.Serialize(config));
       ImportDialog.Apply(plan.providers,selection);
       plan.alwaysOn=follow.IsChecked!=true;
+      if(previous=="" && !direct)plan.mode=automatic.IsChecked==true?"auto":"official";
       busy=true;Body.IsEnabled=false;status.Text="正在检查本机入口…";
       try {
-        await Task.Run(()=>TransferFiles.Install(payload,plan,previous));
+        await Task.Run(()=>TransferFiles.Install(payload,plan,previous,direct:direct));
         TransferFiles.OpenPanel();
         busy=false;Close();
       }catch(Exception ex) {

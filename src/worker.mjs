@@ -1,7 +1,7 @@
 import {createInterface} from 'node:readline'
 import {createRelay} from './relay.mjs'
 import {Quota,monitor} from './quota.mjs'
-import {bind,discover,loadUser,matches} from './discover.mjs'
+import {bind,discover,loadUser,matches,revision} from './discover.mjs'
 import {transport} from './transport.mjs'
 import {Availability} from './availability.mjs'
 
@@ -10,11 +10,11 @@ const input = createInterface({input:process.stdin,crlfDelay:Infinity})
 const quota = new Quota()
 const availability=new Availability(quota.now)
 let recentModel, recentPath
-let config, server, watcher, send, proxy, executable, last = null
+let config, server, watcher, send, proxy, executable, last = null, stamp, current, draining=false
 function publish() {
   const state = {ready:server.listening, pid:process.pid,mode:config.mode,quota:quota.status(recentModel),last,
-    login:quota.login,external:config.external,imports:config.imports,paused:availability.paused(recentModel,recentPath),
-    usable:config.usable}
+    login:quota.login,external:config.external && !current?.waitingForInstall,imports:config.imports,paused:availability.paused(recentModel,recentPath),
+    usable:config.usable,unlinked:config.unlinked}
   process.stdout.write(JSON.stringify(state)+'\n')
 }
 function report(site,kind,code) {
@@ -22,25 +22,31 @@ function report(site,kind,code) {
   publish()
 }
 function configure(msg) {
+  if(draining)return
+  stamp=revision()
+  current=msg
   let user
   try {user=loadUser()} catch {}
   const catalog=discover(user??{})
-  const external=!user || !catalog.official || (catalog.custom &&
-    user.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix)
-  const providers=bind(msg.providers,user,catalog.sites)
+  const external=!!msg.waitingForInstall || !user || !catalog.official || user.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix
+  const providers=external?[]:bind(msg.providers,user,catalog.sites)
   const imports=catalog.sites.filter(p=>!msg.providers.some(s=>s.imported && matches(p,s))).length
-  const mode = external?'official':msg.mode
-  if (!['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
+  const unlinked=msg.providers.filter(s=>s.imported && !catalog.sites.some(p=>matches(p,s))).map(s=>s.id)
+  const mode = external?null:msg.mode
+  if (!external && !['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
     throw new Error('invalid_mode')
   availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
-  config = {mode,providers,usable,imports,external,get login(){return quota.login},strictReserve:msg.strictReserve===true}
+  config = {mode,providers,usable,imports,unlinked,external,get login(){return quota.login},strictReserve:msg.strictReserve===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
     proxy = msg.proxy
     send = transport(proxy)
   }
-  if (!watcher || executable!==msg.executable) {
+  if(external) {
+    watcher?.close()
+    watcher=null
+  } else if (!watcher || executable!==msg.executable) {
     watcher?.close()
     executable=msg.executable
     watcher = monitor(quota,executable,publish)
@@ -48,7 +54,10 @@ function configure(msg) {
   }
   if (server) return publish()
   const prefix = msg.prefix
-  server = createRelay({prefix,bridgePort:msg.pipe?msg.port:undefined,quota,settings:()=>config,send:req=>send(req),report,
+  server = createRelay({prefix,bridgePort:msg.pipe?msg.port:undefined,quota,settings:()=>{
+    if(!draining && revision()!==stamp)configure(current)
+    return config
+  },send:req=>send(req),report,
     changed:publish,availability,
     active:(account,prepare,model,path)=>{
       recentModel=model
@@ -56,14 +65,14 @@ function configure(msg) {
       return prepare ? watcher.prepare(account) : watcher.active()
     },
     authorize:async account=>{
-      if (!quota.verified(account)) await watcher.refresh()
+      if (!quota.verified(account)) await watcher?.refresh()
       return quota.verified(account)
     }})
   server.on('error', () => process.exit(2))
   if (msg.pipe && !/^codex-relay-[0-9a-f]{32}$/.test(msg.pipe)) throw new Error('invalid_pipe')
   server.listen(msg.pipe?{path:'\\\\.\\pipe\\'+msg.pipe}:{port:msg.port,host:'127.0.0.1',exclusive:true},()=>{
     publish()
-    watcher.refresh()
+    watcher?.refresh()
   })
 }
 input.on('line',line=>{
@@ -71,6 +80,15 @@ input.on('line',line=>{
     const msg = JSON.parse(line)
     switch(msg.command) {
       case 'configure': configure(msg); break
+      case 'drain':
+        draining=true
+        current=null
+        watcher?.close()
+        watcher=null
+        config={external:true,providers:[],usable:[]}
+        availability.sync([])
+        server.close()
+        break
       case 'refresh': watcher?.refresh(); break
       case 'ping': publish(); break
       default: throw new Error('invalid_command')

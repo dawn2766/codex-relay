@@ -84,15 +84,16 @@ namespace CodexRelay {
     public string login;
     public Activity last;
     public Quota quota;
-    public string[] usable;
+    public string[] usable,unlinked;
     public Pause[] paused;
     public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && login=="chatgpt";}
   }
   public class Discovery {
     public List<Site> sites;
+    public string provider;
     public bool official,custom;
     public int omitted;
-    public const string ProviderHelp="请先将 Codex 默认服务商设为 OpenAI。直接选择第三方会跳过 Relay，已添加的站点可以保留。";
+    public const string ProviderHelp="正在使用其他服务商，Relay 不会更改它。要启用订阅切换，请先在 Codex 中选择 OpenAI 并使用 ChatGPT 登录。";
     public const string LoginHelp="请先在 Codex 中使用 ChatGPT 登录。API Key 登录无法使用订阅，Relay 不会替你切换账号。";
   }
   // Auto-reset events carry no data. Always re-read the latest atomically
@@ -109,7 +110,8 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.3.0";
+    public const string Version="1.4.0";
+    public const string ExitHelp="退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。若在 Codex 中更换过服务商，请使用原服务商继续，或从历史对话分支。\n\n站点和密钥会保留。再次启用网关需手动确认。";
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");
@@ -149,6 +151,12 @@ namespace CodexRelay {
       if(!EventWaitHandle.TryOpenExisting(Scope+suffix,out e))return false;
       using(e)return e.Set();
     }
+    public static bool Running() {
+      Mutex controller;
+      if(!Mutex.TryOpenExisting(Scope,out controller))return false;
+      controller.Dispose();
+      return true;
+    }
     public static void SelectMode(string id) {
       Change(cfg=>{
         var state=Read<State>(Status);
@@ -160,7 +168,7 @@ namespace CodexRelay {
         cfg.mode=id;
       });
     }
-    public static void Change(Action<Settings> edit) {
+    public static void Change(Action<Settings> edit,bool direct=false) {
       using(var m=new Mutex(false,Scope+".settings")) {
         try {if(!m.WaitOne(150))throw new IOException("设置正忙，请稍后重试。");}
         catch(AbandonedMutexException){}
@@ -169,8 +177,11 @@ namespace CodexRelay {
           edit(cfg);
           cfg.Validate();
           EventWaitHandle changed;
-          if(!EventWaitHandle.TryOpenExisting(Scope+".configure",out changed))
-            throw new IOException("托盘服务未运行，请重新打开 Codex Relay。");
+          if(!EventWaitHandle.TryOpenExisting(Scope+".configure",out changed)) {
+            if(!direct || Entry.Owned(cfg))throw new IOException("托盘服务未运行，请重新打开 Codex Relay。");
+            Atomic(Config,Serialize(cfg));
+            return;
+          }
           using(changed) {
             Atomic(Config,Serialize(cfg));
             changed.Set();

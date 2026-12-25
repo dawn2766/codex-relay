@@ -134,9 +134,9 @@ namespace CodexRelay {
     }
     public static void Restore() {
       var cfg=Local.Read<Settings>(SettingsFile);cfg.Validate();
-      Entry.Detach(cfg,Root,false);
+      Entry.Detach(cfg);
       for(int i=0;i<Shortcuts.Length;i++)Shortcut(Shortcuts[i],Root,i==1,true);
-      Local.Signal(String.IsNullOrEmpty(cfg.configPath)?".official":".retire");
+      Local.Signal(".retire");
     }
     static void CheckIdle(Settings cfg,string previous) {
       if(Entry.Read(SettingsFile)!=previous)throw new IOException("站点设置已变化，请重新打开安装程序。");
@@ -144,21 +144,26 @@ namespace CodexRelay {
         .Any(t=>t.LocalEndPoint.Port==cfg.port && t.State==TcpState.Established))
         throw new IOException("有正在使用的连接。请等任务结束后稍候几秒再安装。");
     }
-    public static void Install(Payload payload,Settings cfg,string previous,bool updateOnly=false) {
+    public static void Install(Payload payload,Settings cfg,string previous,bool updateOnly=false,bool direct=false) {
       cfg.Validate();
       string path=Entry.PathFor(cfg),original=Entry.Read(path),next=original;
-      bool offline=updateOnly && Entry.SetRoute(original,cfg,true)==original;
+      bool attached=Entry.SetRoute(original,cfg,true)!=original;
+      bool offline=updateOnly && !attached;
+      bool enable=!offline && !direct;
+      if(direct && attached)throw new IOException("本机入口已接入，请先退出 Relay 后再选择直连安装。");
       if(!offline) {
         if(!String.Equals(path,Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
           throw new IOException("Codex 配置目录已变化，请先恢复原入口。");
         cfg.configPath=path;
+      }
+      if(enable) {
         if(updateOnly)cfg.executable=Local.FindCodex();
-        Entry.CheckLogin(cfg.executable);
         next=Entry.SetRoute(original,cfg,false);
         var scan=Local.Scan(Path.Combine(payload.Folder,@"bin\node.exe"),payload.Folder);
         if(!scan.official)throw new IOException(Discovery.ProviderHelp);
         if(scan.custom && original!=next)
           throw new IOException("检测到其他模型入口，已保留原配置。");
+        Entry.CheckLogin(cfg.executable);
       }
       CheckIdle(cfg,previous);
       string priorVersion=null;
@@ -190,7 +195,7 @@ namespace CodexRelay {
             } else {File.Move(tmp,target);added.Add(target);}
           }finally {if(File.Exists(tmp))File.Delete(tmp);}
         }
-        if(!offline)using(var tray=Start("--startup --installing")) {
+        if(enable)using(var tray=Start("--startup --installing")) {
           for(int i=0;i<100 && !tray.HasExited && !Ready(Root,tray.Id,cfg);i++)Thread.Sleep(150);
           if(tray.HasExited || !Ready(Root,tray.Id,cfg))
             throw new IOException("本机入口未就绪，安装已回滚。请检查端口或安全软件。");
@@ -207,7 +212,7 @@ namespace CodexRelay {
         registered=true;
         RegisterRemoval();
         ShellIcons.Update(Exe);
-        if(!offline)Entry.Commit(path,original,next);
+        if(enable)Entry.Commit(path,original,next);
         else if(Entry.Read(path)!=original)throw new IOException("Codex 配置已变化，请重试。");
       } catch {
         Stop();
@@ -220,7 +225,7 @@ namespace CodexRelay {
         }catch{}
         throw;
       }
-      if(!offline) {
+      if(enable) {
         try {File.Delete(Path.Combine(Root,"resume-on-start"));} catch {}
         try {Local.Signal(".configure");} catch {}
       }

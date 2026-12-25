@@ -8,6 +8,7 @@ import {mkdtempSync,writeFileSync,readFileSync,unlinkSync,rmdirSync,existsSync} 
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {transport,deliveryError} from '../src/transport.mjs'
+import {desktopAgent,relayHeaders} from '../src/protocol.mjs'
 
 async function start(t,server,options={}) {
   const sockets=new Set()
@@ -16,7 +17,7 @@ async function start(t,server,options={}) {
   await once(server,'listening')
   const open=transport('',{connectMs:2000,headerMs:2000,...options})
   t.after(()=>{open.close();server.close();for(const s of sockets)s.destroy()})
-  return (allowed)=>open({url:'https://127.0.0.1:'+server.address().port,method:'POST',body:Buffer.from('test'),independent:true,allowed})
+  return (allowed,headers)=>open({url:'https://127.0.0.1:'+server.address().port,method:'POST',body:Buffer.from('test'),independent:true,allowed,headers})
 }
 
 test('one fresh retry on handshake reset, without submitting an HTTP request',async t=>{
@@ -61,6 +62,28 @@ function localCertificate(t) {
     rmdirSync(dir)
   }
 }
+test('local HTTPS upstream receives only the incoming User-Agent or none, with independent authentication',async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const seen=[]
+  const server=https.createServer(tls,(req,res)=>{
+    seen.push(req.headers)
+    req.resume()
+    res.end('ok')
+  })
+  const open=await start(t,server,{ca:tls.cert})
+  const ua='Codex Desktop/0.180.0 (Windows 10.0; x86_64)'
+  for(const value of [ua,undefined]) {
+    const source={'user-agent':value,authorization:'Bearer account-private',cookie:'secret=1'}
+    const result=await open(undefined,relayHeaders('test-site',desktopAgent(source,{},[])))
+    result.stream.resume()
+    await once(result.stream,'end')
+  }
+  assert.equal(seen[0]['user-agent'],ua)
+  assert.ok(!Object.hasOwn(seen[1],'user-agent'))
+  assert.ok(seen.every(h=>h.authorization==='Bearer test-site' && !h.cookie))
+})
+
 test('independent HTTPS uses fresh sockets and does not retry on a reset or timeout after POST',async t=>{
   const tls=localCertificate(t)
   if(!tls)return

@@ -4,7 +4,7 @@ import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
 import { Availability } from './availability.mjs'
 import { deliveryError } from './transport.mjs'
-import { readBody, decode, parseJSON, officialHeaders, relayBody, relayHeaders, cacheKey,
+import { readBody, decode, parseJSON, officialHeaders, relayBody, relayHeaders, desktopAgent, cacheKey,
   publicHeaders, inspectStream, isInference, observeFrames } from './protocol.mjs'
 
 const OFFICIAL = 'https://chatgpt.com/backend-api/codex'
@@ -15,6 +15,7 @@ const failure = (res, status, reason) => {
   res.end(JSON.stringify({error:{type:'codex_relay_error',message:reason}}))
 }
 const rejectRelay = (r,reason) => failure(r,400,'CodexRelay: '+reason)
+const disconnected = res => rejectRelay(res,'Relay is disconnected. Reload the conversation with its original provider or start a new one with the selected provider.')
 const isSSE = h => /^text\/event-stream\b/i.test(h['content-type']||'')
 
 async function forward(res, remote, official, bytes, leader) {
@@ -92,7 +93,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const signal = abort.signal
     const raw = await readBody(req)
     const account = req.headers['chatgpt-account-id']
-    const {mode,providers,strictReserve,login} = settings()
+    const {mode,providers,strictReserve,login,external} = settings()
+    if(external)return disconnected(res)
     // An API-key session can outlive a client configuration reload. Do not
     // submit its token to a ChatGPT backend or a configured intermediary.
     const modelRequest=req.method==='POST' && (path==='/responses' || path==='/responses/compact')
@@ -116,7 +118,9 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const model=body?.model
     if (eligible) await active(account,auto && (!!strictReserve || selected.length>0),model,path)
     if(signal.aborted)return
-    if(eligible && ['api','signedOut'].includes(settings().login)) {
+    const current=settings()
+    if(current.external)return disconnected(res)
+    if(eligible && ['api','signedOut'].includes(current.login)) {
       report('local','login',0)
       return rejectRelay(res,'ChatGPT sign-in is required. Please reload after signing in.')
     }
@@ -128,8 +132,12 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const official = !eligible || mode === 'official' || (auto && (!selected.length || !decision))
 
     if (official) {
+      const allowed=()=>{
+        const latest=settings()
+        return !latest.external && !['api','signedOut'].includes(latest.login)
+      }
       const remote = await send({url:OFFICIAL+suffix,method:req.method,
-        headers:officialHeaders(req.headers),body:raw,signal})
+        headers:officialHeaders(req.headers),body:raw,signal,allowed})
       if (!eligible) return forward(res,remote,true)
       quota.observeHeaders(account,model,remote.headers)
       report('official','http',remote.status)
@@ -151,7 +159,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         if(!observedLimit)quota.denied(account,until,model)
         report('official','quota',remote.status)
       }
-      if (!until || !auto || !selected.length || settings().mode !== mode)
+      if (!until || !auto || !selected.length || !allowed() || settings().mode !== mode)
         return forward(res,remote,true,first.bytes,first.leader)
       remote.stream.destroy()
     }
@@ -168,13 +176,14 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
           (account.length >= 12 && payload.includes(account))) throw new Error('nested_credentials')
       return payload
     }
+    const agent=desktopAgent(req.headers,body,providers)
     const order = []
     for (const site of selected) {
       if (signal.aborted) return
       // Re-check the current allowlist before each disclosure.
       const allowed=()=>{
         const latest=settings()
-        return (!latest.login || (latest.login==='chatgpt' && quota.verified(account))) &&
+        return !latest.external && (!latest.login || (latest.login==='chatgpt' && quota.verified(account))) &&
           latest.mode===mode && (!auto || !!quota.decision(account,model)) &&
           latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key)
       }
@@ -191,7 +200,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       }
       let remote, first
       try {
-        const submit=bytes=>send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key),body:bytes,signal,independent:true,allowed})
+        const submit=bytes=>send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent),body:bytes,signal,independent:true,allowed})
         remote = await submit(payload)
         // Only a parameter-level rejection can negotiate this optional field.
         // Never replay a 2xx, ambiguous delivery, or partially consumed stream.
@@ -268,6 +277,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
   const server = http.createServer({requestTimeout:120000,headersTimeout:15000}, (req,res) => {
     route(req,res).catch(err => {
       if (!res.destroyed) {
+        if(err.code==='RELAY_ROUTE_CHANGED')return disconnected(res)
         report('local','transport',0)
         failure(res,err.message === 'body_too_large' ? 413 : 502,'CodexRelay upstream connection interrupted')
       }

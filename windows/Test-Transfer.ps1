@@ -29,7 +29,7 @@ try {
   $direct=$next.Replace("'openai'","'north'")
   $entry::Commit($fixture,$next,$direct)
   $bypass=$local::Scan($cfg.node,$trial)
-  if ($bypass.official) {throw 'Direct provider not detected'}
+  if ($bypass.official -or $bypass.provider -ne 'north') {throw 'Direct provider not detected'}
   $entry::Commit($fixture,$direct,$next)
   if($entry::SetRoute($next,$cfg,$false) -cne $next){throw 'Config not idempotent'}
   $blocked=$false
@@ -48,12 +48,11 @@ try {
   $later=$next+"# later edit"+[Environment]::NewLine
   $entry::Commit($fixture,$original,$later)
   $env:CODEX_HOME=$trial
-  if(!$entry::Detach($cfg,$base,$false) -or $entry::Read($fixture) -cne $later.Substring($next.Length-$original.Length)) {throw 'Removal lost edits after a home directory change'}
-  if($entry::ShouldStart($cfg,$base)){throw 'Detached relay would open the local port on startup'}
+  if(!$entry::Detach($cfg) -or $entry::Read($fixture) -cne $later.Substring($next.Length-$original.Length)) {throw 'Removal lost edits after a home directory change'}
+  if($entry::Owned($cfg)){throw 'Detached relay would open the local port on startup'}
   $entry::Commit($fixture,$entry::Read($fixture),$next)
-  if(!$entry::ShouldStart($cfg,$base)){throw 'Attached installation would skip startup'}
-  if(!$entry::Detach($cfg,$base,$true) -or !$entry::ShouldStart($cfg,$base)){throw 'Manual exit would not resume'}
-  [void]$entry::Detach($cfg,$base,$false)
+  if(!$entry::Owned($cfg)){throw 'Attached installation would skip startup'}
+  if(!$entry::Detach($cfg) -or $entry::Owned($cfg)){throw 'Manual exit would unexpectedly reattach'}
   $env:CODEX_HOME=$base
   $link=Join-Path $base 'test.lnk'
   $files::Shortcut($link,$trial,$true,$false)
@@ -65,6 +64,7 @@ try {
   $files::Shortcut($link,$trial,$true,$true)
   if(Test-Path -LiteralPath $link){throw 'Failed to remove test link'}
   'Verified payload, provider detection, conflict handling, config restore, shortcut creation and removal'
+  $entry::Commit($fixture,$entry::Read($fixture),$next)
   $psi=New-Object Diagnostics.ProcessStartInfo -ArgumentList $cfg.node,'--use-system-ca "src\worker.mjs"'
   $psi.WorkingDirectory=$trial
   $psi.UseShellExecute=$false

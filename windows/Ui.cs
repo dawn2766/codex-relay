@@ -43,6 +43,7 @@ namespace CodexRelay {
         </ControlTemplate.Triggers>
       </ControlTemplate>");
     static readonly Dictionary<string,string> Paths=new Dictionary<string,string> {
+      {"exit","M12,3 L12,11 M6.5,5.5 A8.5,8.5 0 1 0 17.5,5.5"},
       {"close","M6,6 L18,18 M6,18 L18,6"},{"min","M5,13 L19,13"},
       {"drag","M8,5 L8,5.6 M16,5 L16,5.6 M8,11.7 L8,12.3 M16,11.7 L16,12.3 M8,18.4 L8,19 M16,18.4 L16,19"},
       {"check","M4,12 L9,17 20,6"},{"plus","M12,5 L12,19 M5,12 L19,12"},

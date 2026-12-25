@@ -18,7 +18,7 @@ namespace CodexRelay {
     static void Wait(Func<bool> condition,int max=6000) {
       var t=Stopwatch.StartNew();
       while(!condition()) {
-        if(t.ElapsedMilliseconds>max)throw new Exception("Timeout, "+host.Current.phase);
+        if(t.ElapsedMilliseconds>max)throw new Exception("Timeout, "+host.Current.phase+" connections="+host.InUse+" listening="+Listening());
         host.Tick(false);Application.DoEvents();Thread.Sleep(20);
       }
     }
@@ -31,6 +31,27 @@ namespace CodexRelay {
           var data=Encoding.ASCII.GetBytes("GET /invalid HTTP/1.1\r\nHost: 127.0.0.1:"+host.Config.port+"\r\nConnection: close\r\n\r\n");
           stream.Write(data,0,data.Length);
           return new StreamReader(stream).ReadToEnd();
+        }
+      });
+    }
+    static bool Listening() {
+      foreach(var p in System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+        if(p.Port==host.Config.port)return true;
+      return false;
+    }
+    static Task<bool> CanConnect() {
+      return Task.Run(()=>{
+        try {using(var client=new TcpClient("127.0.0.1",host.Config.port))return client.Connected;}
+        catch(SocketException){return false;}
+      });
+    }
+    static Task<string> SlowRequest() {
+      return Task.Run(()=>{
+        using(var client=new WebClient{Proxy=null}) {
+          client.Headers.Add("Authorization","Bearer test-chat");
+          client.Headers.Add("ChatGPT-Account-Id","test-account");
+          client.Headers.Add("Originator","Codex Desktop");
+          return client.UploadString(Entry.Endpoint(host.Config)+"/responses","{\"model\":\"gpt-6\",\"input\":\"test-slow-response\"}");
         }
       });
     }
@@ -58,6 +79,10 @@ namespace CodexRelay {
       }
       try {
         bool desktop=false;
+        var initial=Local.Load();
+        initial.configPath=Local.CodexConfig;
+        Local.Atomic(Local.Config,Local.Serialize(initial));
+        Local.Atomic(Local.CodexConfig,Entry.SetRoute("",initial,false));
         using(var control=new Control()) {
           var handle=control.Handle;
           using(host=new Host(control,()=>desktop,1,0.05)) {
@@ -118,40 +143,45 @@ namespace CodexRelay {
             host.Refresh();
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
             Delay(120);
-            host.Suspend(true,true);
-            Check(host.Detached && !host.Drained && Entry.Read(Local.CodexConfig)==fixture,"manual exit restores direct config while keeping old port alive");
-            var cached=Probe();Wait(()=>cached.IsCompleted);
-            Check(cached.Result.Contains("404 Not Found"),"cached endpoint remains reachable until Codex exits");
-            desktop=false;
+            var slow=SlowRequest();
+            Wait(()=>File.Exists(Path.Combine(Local.Root,"in-flight")));
+            host.Suspend();
+            Check(host.Detached && Entry.Read(Local.CodexConfig)==fixture,"quit immediately restores direct configuration");
+            Check(!host.Drained,"an active request remains in flight during exit");
+            Check(!Listening(),"gateway socket closes before the worker exits");
+            var extra=CanConnect();
+            Wait(()=>slow.IsCompleted);
+            Check(slow.Result=="\"chatgpt.com\"","a response in progress finishes after quit");
             Wait(()=>host.Drained);
-            Check(File.Exists(Path.Combine(Local.Root,"resume-on-start")),"manual exit remembers opt-in");
+            Wait(()=>extra.IsCompleted && !Listening());
+            Check(!extra.Result,"exit refuses new connections while draining");
+            Check(desktop && !File.Exists(Path.Combine(Local.Root,"resume-on-start")),"quit completes while Codex stays open, without automatic reattachment");
           }
-          desktop=true;
-          using(host=new Host(control,()=>desktop,1,0.05)) {
+          string api=Path.Combine(Local.Root,"api");
+          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
-            Check(!host.Detached && Entry.Owned(host.Config),"next launch reattaches after validated login");
-            string api=Path.Combine(Local.Root,"api");
+            Check(!host.Detached && Entry.Owned(host.Config),"explicit connection after validated login");
             File.WriteAllText(api,"");
             host.Refresh();
-            Wait(()=>host.Detached && host.Current.login=="api");
-            Check(!Entry.Owned(host.Config) && host.Current.quota.updated==0,"API login detaches and clears subscription data");
+            Wait(()=>host.Drained);
+            Check(!Listening() && !Entry.Owned(host.Config) && host.Current.quota==null,"API login detaches and clears subscription data");
             bool refused=false;
             try {Local.SelectMode("official");}catch(IOException){refused=true;}
             Check(refused && Local.Load().mode=="auto","mode selection cannot enable a subscription in API mode");
-            refused=false;
-            try {host.Resume();}catch(IOException){refused=true;}
-            Check(refused && !Entry.Owned(host.Config),"unverified login cannot re-enable subscription");
-            File.Delete(api);
-            host.Refresh();
+          }
+          bool blocked=false;
+          try {using(new Host(control,()=>desktop,connect:true)){} }catch(IOException){blocked=true;}
+          Check(blocked && !Entry.Owned(initial) && !Listening(),"unverified login cannot start a gateway or re-enable subscription");
+          File.Delete(api);
+          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Wait(()=>host.Current.login=="chatgpt");
-            host.Resume();
             Check(Entry.Owned(host.Config),"manual reconnect after ChatGPT sign-in");
             Local.Atomic(Local.CodexConfig,Entry.Read(Local.CodexConfig).Replace("'openai'","'north'"));
-            host.Reload();
-            Wait(()=>host.Detached);
-            Check(!Entry.Owned(host.Config) && Entry.Read(Local.CodexConfig).Contains("'north'"),"external provider preserved after detachment");
-            host.Suspend(true,false);
-            Check(!File.Exists(Path.Combine(Local.Root,"resume-on-start")),"permanent removal never reattaches");
+            var stale=SlowRequest();
+            Wait(()=>stale.IsCompleted);
+            Check(stale.IsFaulted && stale.Exception.GetBaseException() is WebException,"provider change blocks a loaded thread before tray refresh");
+            Wait(()=>host.Drained);
+            Check(!Listening() && !Entry.Owned(host.Config) && Entry.Read(Local.CodexConfig).Contains("'north'"),"external provider preserved after detachment");
           }
           var settings=Local.Load();
           settings.fiveHourReserve=5;
@@ -159,10 +189,25 @@ namespace CodexRelay {
           site.Protect("test-only");
           settings.providers.Add(site);
           var currentExe=settings.executable;
+          settings.providers.Add(new Site{id="linked",baseUrl="https://linked.example.com/v1",inline=true,imported=true,envKey=""});
+          settings.providers.Add(new Site{id="missing",baseUrl="https://missing.example.com/v1",envKey="FIXTURE_MISSING_API_KEY"});
+          Local.Atomic(Local.Config,Local.Serialize(settings));
+          var native="model_provider = 'north'\n[model_providers.linked]\nbase_url = 'https://linked.example.com/v1'\nexperimental_bearer_token = 'test-only'\n";
+          Local.Atomic(Local.CodexConfig,native);
+          var log=Path.Combine(Local.Root,"login-count");
+          var before=File.ReadAllText(log);
+          blocked=false;
+          try {using(new Host(control,()=>desktop,connect:true)){} }catch(IOException){blocked=true;}
+          Check(blocked && !Listening() && before==File.ReadAllText(log),"external default refused before login checks");
+          ModeTest.Direct();
+          Check(!File.Exists(Local.Status) && !Listening() && before==File.ReadAllText(log) && Entry.Read(Local.CodexConfig)==native,
+            "standalone dashboard has no listener or login poll, and preserves the native config");
+          settings.providers.RemoveRange(1,2);
           settings.executable=Path.Combine(Local.Root,"prior-app-version.exe");
           Local.Atomic(Local.Config,Local.Serialize(settings));
           Local.Atomic(Local.CodexConfig,Entry.SetRoute("model_provider = 'openai'\n",settings,false));
           int lookups=0;
+          using(var active=new Mutex(true,Local.Scope))
           using(host=new Host(control,()=>true,lookup:()=>{
             Interlocked.Increment(ref lookups);
             Thread.Sleep(350);

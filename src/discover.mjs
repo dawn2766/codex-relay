@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import { readFileSync, existsSync } from 'node:fs'
+import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -8,11 +8,19 @@ import { parseProviders } from './protocol.mjs'
 const require = createRequire(import.meta.url)
 const {parse} = require(existsSync(new URL('./toml.cjs',import.meta.url)) ? './toml.cjs' : 'smol-toml')
 const home = process.env.CODEX_HOME || join(homedir(),'.codex')
+const path = join(home,'config.toml')
 
 export function loadUser() {
-  const path = join(home,'config.toml')
   if (!existsSync(path)) return {}
   return parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''))
+}
+
+// File replacements can precede the tray's next configuration check.
+export function revision() {
+  try {
+    const s=statSync(path,{bigint:true})
+    return [s.ino,s.mtimeNs,s.size].join(':')
+  } catch {return ''}
 }
 
 function credential(entry) {
@@ -43,7 +51,10 @@ export function discover(config) {
       result.push({id,baseUrl:p.baseUrl,envKey:c.envKey??'',inline:!!c.inline,imported:true})
     } catch {omitted++}
   }
-  return {sites:result,omitted,official:(config.model_provider??'openai')==='openai',
+  const profile=config.profile && config.profiles?.[config.profile]
+  const provider=profile?.model_provider??config.model_provider??'openai'
+  return {sites:result,omitted,provider:/^[a-z0-9._-]{1,64}$/i.test(provider)?provider:'',
+    official:provider==='openai' && (config.model_provider??'openai')==='openai',
     custom:config.openai_base_url!=null}
 }
 

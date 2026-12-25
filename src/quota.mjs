@@ -44,7 +44,7 @@ export function readLimits(executable) {
       } else if(msg.id===3)finish({...msg.result,login:'chatgpt'})
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.3.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.4.0'}})
   })
 }
 

@@ -19,7 +19,13 @@ namespace CodexRelay {
     readonly Grid gauges=new Grid();
     readonly UniformGrid routes=new UniformGrid{Columns=3};
     readonly TextBlock updated=Txt("",12,"#AEBED2"),status=Txt("",13,Gray),recent=Txt("",12,Gray);
-    readonly Button refresh,follow,resume;
+    readonly Button refresh,follow,enable,quit,close;
+    readonly Border subscription,routingCard,directCard;
+    readonly StackPanel bottom;
+    readonly TextBlock provider=Txt("",19,White,true),directNote=Paragraph("","#C6D6E8");
+    Discovery catalog;
+    DateTime lastUser;
+    bool scanning,scanFailed,connecting;
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
@@ -44,17 +50,30 @@ namespace CodexRelay {
       follow=Btn("",ToggleFollow,"Transparent");
       follow.Padding=new Thickness(0);
       follow.ToolTip="开启后随桌面应用启动。退出 30 秒且没有连接时休眠。关闭后服务始终运行。";
-      Tools.Children.Insert(0,Gap(follow,0,0,14,0));
+      close=(Button)Tools.Children[1];
+      quit=Btn("退出 Relay",Quit,White,Ink,"exit");
+      Tools.Children.Insert(0,Gap(quit,0,0,9,0));
+      Tools.Children.Insert(0,Gap(follow,0,0,16,0));
+      var direct=new StackPanel();
+      direct.Children.Add(Pair(Txt("Codex 直连",15,Signal,true),
+        Row(Txt("网关已关闭",12,"#C6D6E8"),Gap(IconButton("refresh","重新读取服务商和密钥状态",Scan,"#D4E0EF"),6))));
+      direct.Children.Add(Gap(provider,0,4));
+      direct.Children.Add(Gap(directNote,0,8));
+      enable=Btn("接入 Relay",Enable,Mint,Teal,"auto");
+      enable.HorizontalAlignment=HorizontalAlignment.Left;
+      direct.Children.Add(Gap(enable,0,14));
+      directCard=Box(direct,Ink,18,17,Ink);
+      Body.Children.Add(directCard);
       var summary=new StackPanel();
       refresh=IconButton("refresh","刷新额度和密钥",()=>{Local.Signal(".refresh");updated.Text="正在刷新…";gaugeStamp=null;},"#D4E0EF");
       summary.Children.Add(Pair(Txt("ChatGPT 订阅",15,White,true),Row(updated,Gap(refresh,6))));
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       summary.Children.Add(Gap(gauges,0,10,0,5));
-      var band=Box(summary,Ink,0,17,Ink);
-      band.Padding=new Thickness(21,12,14,16);
-      band.Background=new LinearGradientBrush(Color.FromRgb(32,54,81),Color.FromRgb(15,29,51),18);
-      Body.Children.Add(band);
+      subscription=Box(summary,Ink,0,17,Ink);
+      subscription.Padding=new Thickness(21,12,14,16);
+      subscription.Background=directCard.Background=new LinearGradientBrush(Color.FromRgb(32,54,81),Color.FromRgb(15,29,51),18);
+      Body.Children.Add(subscription);
       var routing=new StackPanel();
       routing.Children.Add(Pair(Txt("推理方式",16,Ink,true),status));
       routes.Children.Add(Btn("自动选择",()=>ChangeMode("auto")));
@@ -63,15 +82,14 @@ namespace CodexRelay {
       routing.Children.Add(Gap(Box(routes,Pale,4,11,Pale),0,13));
       routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留设置",ChangeReserve,Pale,Ink,"gear")),0,9));
       routing.Children.Add(warning);
-      resume=Btn("检查并重新接入",()=>Local.Signal(".resume"),Mint,Teal,"refresh");
-      resume.HorizontalAlignment=HorizontalAlignment.Left;
-      routing.Children.Add(Gap(resume,0,8));
-      Body.Children.Add(Gap(Box(routing),0,14));
+      routingCard=Box(routing);
+      Body.Children.Add(Gap(routingCard,0,14));
       import=Btn("从 Codex 导入",Import,White,Ink,"import");
       var add=Btn("添加",()=>Edit(null),Teal,White,"plus");
       Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(Txt("拖动调整优先级",12,Gray),10,2)),Row(import,Gap(add,8))),1,20,1,11));
       Body.Children.Add(Box(list,White,0));
-      Body.Children.Add(Gap(Row(Symbol("time",Gray,15),Gap(recent,6)),2,14,1,6));
+      bottom=Row(Symbol("time",Gray,15),Gap(recent,6));
+      Body.Children.Add(Gap(bottom,2,14,1,6));
       if(live) {
         shutdown=Listen(".closePanel",()=>{if(OwnedWindows.Count==0)Close();});
         activate=Listen(".activate",()=>{WindowState=WindowState.Normal;Activate();});
@@ -81,7 +99,7 @@ namespace CodexRelay {
         Closed+=(s,e)=>{timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();};
         Loaded+=(s,e)=>{
           Refresh(true);timer.Start();
-          if(state==null || !state.ready || state.quota==null || Local.Now-state.quota.updated>=60)Local.Signal(".refresh");
+          if(!Direct && (!state.ready || state.quota==null || Local.Now-state.quota.updated>=60))Local.Signal(".refresh");
         };
       }
     }
@@ -89,6 +107,35 @@ namespace CodexRelay {
       return new Notification(suffix,()=>Dispatcher.BeginInvoke(new Action(()=>{if(IsLoaded)callback();})));
     }
     protected override bool CancelGesture(){return priority!=null && priority.Finish(false);}
+    bool Direct {get{return state==null || state.detached || state.external || state.login=="api" || state.login=="signedOut";}}
+    void Quit() {
+      if(Direct && !Local.Running()){Close();return;}
+      if(MessageBox.Show(this,Local.ExitHelp,Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
+      if(!Local.Signal(".retire"))Refresh(true);
+    }
+    async void Enable() {
+      if(connecting || !Direct || Local.Running())return;
+      if(MessageBox.Show(this,"启用后，本机网关将处理 Codex 的模型请求及认证头。按当前设置切换至备用站点时，该站将收到推理上下文并单独计费。\n\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
+         Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
+      connecting=true;Body.IsEnabled=false;
+      Render(cfg,state);
+      try {
+        using(var p=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(
+            System.IO.Path.Combine(Local.Root,"CodexRelay.exe"),"--connect"){UseShellExecute=false,WorkingDirectory=Local.Root,
+            WindowStyle=System.Diagnostics.ProcessWindowStyle.Hidden})) {
+          while(IsLoaded && !p.HasExited && Direct)await Task.Delay(150);
+        }
+      }catch {Warn("启动失败，请检查安装文件。");}
+      finally {connecting=false;Body.IsEnabled=true;if(IsLoaded)Refresh(true);}
+    }
+    async void Scan() {
+      if(scanning || !Direct || cfg==null)return;
+      scanning=true;scanFailed=false;uiStamp=null;
+      lastUser=File.GetLastWriteTimeUtc(Local.CodexConfig);
+      try {catalog=await Task.Run(()=>Local.Scan(cfg.node,Local.Root));}
+      catch {catalog=null;scanFailed=true;}
+      finally {scanning=false;uiStamp=null;if(IsLoaded && Direct)Render(cfg,state);}
+    }
     static string Clock(long seconds,string format) {
       if(seconds<=0)return "—";
       return DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString(format);
@@ -104,15 +151,42 @@ namespace CodexRelay {
           }
           cfg=next;lastSettings=f;
         }
-        if(force || r!=lastStatus) {
-          state=r.Year<2000?new State():Local.Read<State>(Local.Status);
+        bool running=Local.Running();
+        if(force || r!=lastStatus || (!running && !Direct)) {
+          state=!running || r.Year<2000?new State{detached=true}:Local.Read<State>(Local.Status);
           lastStatus=r;
         }
+        if(Direct && (force || lastUser!=File.GetLastWriteTimeUtc(Local.CodexConfig)))Scan();
+        if(!Direct)lastUser=DateTime.MinValue;
         Render(cfg,state);
       }catch {status.Text="正在同步本机服务…";}
     }
-    public void Render(Settings settings,State snapshot) {
+    public void Render(Settings settings,State snapshot,Discovery preview=null) {
       cfg=settings;state=snapshot??new State();
+      if(preview!=null)catalog=preview;
+      bool direct=Direct;
+      directCard.Visibility=direct?Visibility.Visible:Visibility.Collapsed;
+      follow.Visibility=subscription.Visibility=routingCard.Visibility=bottom.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
+      close.ToolTip=direct?"关闭并退出 Relay":"关闭面板，保留托盘服务";
+      quit.ToolTip=direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
+      if(direct) {
+        bool draining=state.phase=="draining";
+        provider.Text=connecting?"正在检查登录与模型入口…":draining?"等待当前请求完成":catalog==null?(scanFailed?"无法读取 Codex 配置":"正在读取默认服务商…"):
+          "默认服务商   ·   "+(catalog.official?"OpenAI":String.IsNullOrEmpty(catalog.provider)?"其他服务商":catalog.provider);
+        directNote.Text=draining?"已停止接收新请求。已发出的请求仍由原站点完成。":
+          scanFailed?"请检查 config.toml。Relay 已保留所有站点设置。":
+          catalog==null?"正在检查站点关联，不会读取订阅额度。":
+          !catalog.official?"当前由 Codex 直接连接服务商。若希望在对话中切换站点，请在 Codex 选择 OpenAI 并使用 ChatGPT 登录，接入 Relay 后再开始对话。":
+          catalog.custom?"Codex 已配置其他模型入口。Relay 会保留该入口。":
+          "使用 ChatGPT 登录后即可接入。三种模式共用同一个入口，建议在开始新对话前接入。";
+        enable.Visibility=!draining && catalog!=null && catalog.official && !catalog.custom?Visibility.Visible:Visibility.Collapsed;
+        enable.IsEnabled=!connecting && !scanning;
+      }
+      var paused=(state.paused??new Pause[0]).Where(p=>p.until>Local.Now).ToArray();
+      if(!direct)RenderRouting(paused);
+      RenderSites(direct,paused);
+    }
+    void RenderRouting(Pause[] paused) {
       var q=state.quota;
       string g=Local.Serialize(q)+"|"+(Local.Now/60).ToString()+"|"+state.ready;
       if(g!=gaugeStamp) {
@@ -130,7 +204,6 @@ namespace CodexRelay {
       string next=cfg.mode=="auto"?"自动 · 官方优先":cfg.mode=="official"?"仅使用官方":"已固定 "+cfg.mode;
       bool switched=q!=null && q.until>Local.Now && !String.IsNullOrEmpty(q.reason);
       bool exhausted=switched && q.reason=="exhausted";
-      var paused=(state.paused??new Pause[0]).Where(p=>p.until>Local.Now).ToArray();
       var available=(state.usable??new string[0]).FirstOrDefault(id=>!paused.Any(p=>p.id==id));
       if(cfg.mode=="auto" && switched) {
         string reason=q.scoped?"当前模型受限":exhausted?"额度已用尽":"已到预留线";
@@ -141,30 +214,24 @@ namespace CodexRelay {
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
       warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
-      bool incompatible=state.login=="api" || state.login=="signedOut";
-      bool pausedRoute=state.detached || state.external || incompatible;
-      if(incompatible)warning.Text=Discovery.LoginHelp;
-      else if(state.external)warning.Text="请检查 Codex 配置、默认服务商和模型入口。确认使用 OpenAI 后重新接入。";
-      else if(state.detached)
-        warning.Text="Relay 已暂停。确认已使用 ChatGPT 登录，并将默认服务商设为 OpenAI，再重新接入。旧会话可能需要重新加载。";
-      if(pausedRoute)next=incompatible?"需要 ChatGPT 登录":"已暂停 · 未接入";
-      else if(state.ready && state.login!="chatgpt")next="等待确认登录";
+      if(state.ready && state.login!="chatgpt")next="等待确认登录";
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
-      resume.Visibility=pausedRoute?Visibility.Visible:Visibility.Collapsed;
       routes.IsEnabled=state.CanSelect();
       ShowMode(requested??cfg.mode);
       if(routes.IsEnabled && (requested!=null || state.mode!=cfg.mode))next="正在切换…";
-      string live=state.ready || pausedRoute?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
-      status.Text="●  "+live;status.Foreground=B(pausedRoute?Red:state.ready?Teal:Gray);
+      string live=state.ready?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
+      status.Text="●  "+live;status.Foreground=B(state.ready?Teal:Gray);
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
+    }
+    void RenderSites(bool direct,Pause[] paused) {
       var controls=((StackPanel)import.Content).Children;
       ((TextBlock)controls[1]).Text=state.imports==0?"从 Codex 导入":"从 Codex 导入  ·  "+state.imports;
-      string u=cfg.alwaysOn+Local.Serialize(state.usable)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
+      string u=direct+"|"+cfg.alwaysOn+Local.Serialize(state.usable)+Local.Serialize(state.unlinked)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
       if(u==uiStamp || priority.Active)return;
       uiStamp=u;
       var toggle=new Border{Background=B(cfg.alwaysOn?"#BAC5D0":Teal),Padding=new Thickness(3),
@@ -180,18 +247,30 @@ namespace CodexRelay {
         detail.MaxWidth=240;detail.ToolTip=p.baseUrl;detail.HorizontalAlignment=HorizontalAlignment.Left;
         var label=new StackPanel();
         label.Children.Add(name);label.Children.Add(Gap(detail,0,3));
-        bool ok=Usable(p);
-        string source=state.usable==null && !p.disabled?"读取中":p.Source(ok);
+        string source=Badge(p,direct);
+        bool ok=source=="环境变量" || source=="配置文件" || source=="本机加密";
         var pause=cfg.mode=="auto" && ok?paused.FirstOrDefault(x=>x.id==p.id):null;
         var badge=pause!=null?Pill("冷却至 "+Clock(pause.until,"HH:mm:ss"),"#994900","#FFF1DF"):
           Pill(source,ok?Teal:p.disabled?Gray:Red,ok?Mint:p.disabled?Soft:"#FFF1E6");
-        badge.ToolTip=pause!=null?"上次请求的模型和接口暂时不可用，到时按优先级重试。":p.inline?"由 Codex 用户配置提供":p.envKey;
+        badge.ToolTip=pause!=null?"上次请求的模型和接口暂时不可用，到时按优先级重试。":
+          source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
         priority.Add(p.id,label,Row(Gap(badge,0,0,12),edit),cfg.providers.Count>1);
       }
       if(cfg.providers.Count==0) {
         list.Children.Add(Gap(Paragraph("还没有备用站点。导入 Codex 的服务商，或添加支持 Responses API 的 HTTPS 地址。"),20,19,20,19));
       }
+    }
+    string Badge(Site site,bool direct) {
+      if(site.disabled)return "已停用";
+      if(direct) {
+        if(site.imported && catalog==null)return scanFailed?"检查配置":"读取中";
+        if(site.imported && !catalog.sites.Any(site.Matches))return "关联已变";
+        if(!String.IsNullOrEmpty(site.secret))return "本机加密";
+        return site.Source();
+      }
+      if(state.unlinked!=null && state.unlinked.Contains(site.id))return "关联已变";
+      return state.usable==null?"读取中":site.Source(Usable(site));
     }
     bool Usable(Site s) {
       return !s.disabled && state.usable!=null && state.usable.Contains(s.id);
@@ -233,7 +312,7 @@ namespace CodexRelay {
       button.Content=Row(Gap(Symbol(icon,color),0,0,6),Txt(label,13,color,true));
     }
     void Save(Action<Settings> edit) {
-      try {Local.Change(edit);Refresh(true);}
+      try {Local.Change(edit,Direct);Refresh(true);}
       catch {Warn("设置未保存。请核对站点地址、名称及文件权限。");}
     }
     void ToggleFollow(){Save(c=>c.alwaysOn=!c.alwaysOn);}

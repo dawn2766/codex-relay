@@ -65,6 +65,57 @@ test('automatic route preserves official zstd bodies, login and account data',as
   assert.match(await answer.text(),/你好/)
 })
 
+test('both routes keep the genuine Codex user agent without copying private headers to independent sites',async t=>{
+  const r=await setup(t)
+  const headers={'user-agent':'Codex Desktop/0.180.0-alpha.5.1 (Windows 10.0.26300; x86_64) dumb (Codex; 26.1218.0)'}
+  await r.request('/responses',prompt,headers)
+  r.config.mode='north'
+  await r.request('/responses',prompt,headers)
+  assert.equal(r.calls[0].headers['user-agent'],headers['user-agent'])
+  assert.equal(r.calls[0].headers.originator,chat.originator)
+  assert.equal(r.calls[1].headers['user-agent'],headers['user-agent'])
+  assert.equal(r.calls[1].headers.authorization,'Bearer a-key')
+  assert.equal(r.calls[1].headers.cookie,undefined)
+  assert.equal(r.calls[1].headers.originator,undefined)
+  assert.equal(r.calls[1].headers['chatgpt-account-id'],undefined)
+})
+
+test('unexpected and sensitive user agents are never reflected to a third party',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  for(const value of ['','Codex Desktop/1 (Bearer value)','Codex Desktop/1 (chatgpt-private)',
+    'Codex Desktop/1 (private)','Codex Desktop/1 (alice)','Codex Desktop/1 (c-key)',
+    'Codex/1 (user@example.com)','Codex Desktop/1 (sk-personal)','Codex Desktop/1 ('+'a'.repeat(600)+')']) {
+    await r.request('/responses',prompt,{'user-agent':value})
+    assert.equal(r.calls.at(-1).headers['user-agent'],undefined)
+  }
+})
+
+test('a stale local entry cannot silently redirect a native provider to subscription or paid upstreams',async t=>{
+  const r=await setup(t)
+  r.config.external=true
+  for(const mode of ['official','auto','north']) {
+    r.config.mode=mode
+    const result=await r.request()
+    assert.equal(result.status,400)
+    assert.match(await result.text(),/disconnected/)
+  }
+  assert.equal(r.calls.length,0)
+})
+
+test('detaching during quota refresh or TLS setup prevents a new official request',async t=>{
+  const r=await setup(t,success,undefined,{active:async()=>{r.config.external=true}})
+  assert.match(await (await r.request()).text(),/disconnected/)
+  assert.equal(r.calls.length,0)
+  const s=await setup(t,req=>{
+    s.config.external=true
+    assert.equal(req.allowed(),false)
+    throw Object.assign(new Error('change'),{code:'RELAY_ROUTE_CHANGED'})
+  })
+  assert.match(await (await s.request()).text(),/disconnected/)
+  assert.equal(s.calls.length,1)
+})
+
 test('wrong account, missing key or nested bearer never initiates payment',async t=>{
   const r=await setup(t, success, async account=>account==='alice')
   r.config.mode='studio'

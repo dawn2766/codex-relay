@@ -62,6 +62,11 @@ namespace CodexRelay {
       dash.Render(cfg,snapshot);
       Render(dash,"dashboard");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};
+      var direct=new Dashboard(false);
+      direct.Render(new Settings{mode="auto",providers=new List<Site>{
+        cfg.providers[0],new Site{id="Orbit",baseUrl="https://orbit.example.com/v1",secret="demo"},
+        cfg.providers[2]}},new State{detached=true},new Discovery{provider="North",sites=catalog.sites});
+      Render(direct,"direct");
       Render(new ImportDialog(catalog,new List<Site>()),"import");
       Render(new Editor(null,cfg.providers),"editor");
       Render(new ReserveDialog(cfg),"reserve");

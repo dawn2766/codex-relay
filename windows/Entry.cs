@@ -48,14 +48,8 @@ namespace CodexRelay {
       var text=Read(PathFor(cfg));
       return SetRoute(text,cfg,true)!=text;
     }
-    public static bool ShouldStart(Settings cfg,string root) {
-      return Owned(cfg) || File.Exists(Path.Combine(root,"resume-on-start"));
-    }
-    public static bool Detach(Settings cfg,string root,bool resume) {
+    public static bool Detach(Settings cfg) {
       string path=PathFor(cfg),old=Read(path),next=SetRoute(old,cfg,true);
-      string marker=Path.Combine(root,"resume-on-start");
-      if(resume && old!=next)Local.Atomic(marker,"resume");
-      if(!resume)File.Delete(marker);
       Commit(path,old,next);
       return old!=next;
     }
@@ -65,17 +59,17 @@ namespace CodexRelay {
       }catch(IOException){}
       throw new IOException(Discovery.LoginHelp);
     }
-    public static void Connect(Settings cfg,string root) {
+    public static Action PrepareConnection(Settings cfg,string root) {
       if(!String.Equals(PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，请检查 CODEX_HOME 后重试。");
       var old=Read(PathFor(cfg));
       var scan=Local.Scan(cfg.node,root);
       if(!scan.official)throw new IOException(Discovery.ProviderHelp);
-      CheckLogin(cfg.executable);
       string next=SetRoute(old,cfg,false);
       if(scan.custom && next!=old)throw new IOException("检测到其他模型入口。");
-      Commit(PathFor(cfg),old,next);
-      File.Delete(Path.Combine(root,"resume-on-start"));
+      CheckLogin(cfg.executable);
+      // Bind the port before publishing an endpoint. Commit rechecks the file.
+      return ()=>Commit(PathFor(cfg),old,next);
     }
   }
 }

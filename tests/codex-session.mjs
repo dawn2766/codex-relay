@@ -14,12 +14,12 @@ import {decode} from '../src/protocol.mjs'
 import {Quota} from '../src/quota.mjs'
 
 const prefix='/'+randomBytes(16).toString('hex')+'/codex'
-const cfg={mode:'auto',providers:[{id:'first',baseUrl:'https://first.test/v1',key:'first'},
+const cfg={mode:'official',providers:[{id:'first',baseUrl:'https://first.test/v1',key:'first'},
                                 {id:'other',baseUrl:'https://other.test/v1',key:'other'}]}
 const mock=(status,payload,type='application/json')=>({status,headers:{'content-type':type},
   stream:Readable.from([Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))])})
 const targets=[], seen=[], paid=[]
-let turn=1, account
+let turn=1, account, originalAgent
 const quota=new Quota()
 async function send(req) {
   const {hostname,pathname}=new URL(req.url)
@@ -31,7 +31,11 @@ async function send(req) {
   if (hostname==='chatgpt.com') {
     account=req.headers['chatgpt-account-id']
     if (turn===2) return mock(429,{error:{type:'usage_limit_reached',resets_in_seconds:3600}})
-  } else paid.push(body)
+  } else {
+    assert.match(originalAgent,/^Codex/i)
+    assert.equal(req.headers['user-agent'],originalAgent)
+    paid.push(body)
+  }
   seen.push({number:turn,previous:Array.from({length:turn-1},(_,i)=>text.includes('reply-test-'+(i+1))),
     full:!body.previous_response_id && text.includes('user-test-1'),
     independent:hostname==='chatgpt.com' || !req.headers['chatgpt-account-id'] && !body.client_metadata})
@@ -46,6 +50,7 @@ const relay=createRelay({prefix,settings:()=>cfg,quota,send})
 // The fixture CLI signs in with a dummy key, so emulate only the two desktop
 // envelope fields. Cache hints, tools and history come from the real client.
 relay.prependListener('request',req=>{
+  originalAgent=req.headers['user-agent']
   req.headers['chatgpt-account-id']='test-account'
   req.headers.originator='Codex Desktop'
 })
@@ -79,6 +84,7 @@ try {
     if (method==='turn/completed' && params.threadId===threadId) {
       assert.equal(params.turn.status,'completed')
       if (++turn===7) break
+      if (turn===2) cfg.mode='auto'
       if (turn===4) cfg.mode='other'
       if (turn===5) cfg.mode='first'
       if (turn===6) {
@@ -100,7 +106,7 @@ try {
     assert.ok(JSON.stringify(paid[i].input.slice(0,previous.input.length))===JSON.stringify(previous.input),'history prefix changed')
     assert.ok(JSON.stringify(paid[i].tools)===JSON.stringify(previous.tools),'tool order changed')
   }
-  console.log('Single Codex thread, six turns: original prefix, tools and site-scoped cache keys verified')
+  console.log('Single Codex thread, six turns: same gateway across official, automatic and fixed modes, history, tools, UA and cache keys verified')
 } finally {
   proc.stdin.end()
   if (proc.exitCode===null && proc.signalCode===null) {

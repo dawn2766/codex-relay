@@ -1,5 +1,6 @@
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.IO.Pipes;
 using System.Net;
 using System.Net.Sockets;
@@ -21,6 +22,15 @@ namespace CodexRelay {
   sealed class Gateway : IDisposable {
     [DllImport("kernel32.dll",SetLastError=true)]
     static extern bool GetNamedPipeServerProcessId(SafePipeHandle handle,out uint id);
+    [DllImport("kernel32.dll",SetLastError=true)]
+    static extern bool SetHandleInformation(IntPtr handle,uint mask,uint flags);
+    // .NET Framework sockets are inheritable by default. A child with
+    // redirected stdio can otherwise keep a stopped TCP listener alive.
+    static void KeepLocal(Socket socket) {
+      const uint inherit=1;
+      if(!SetHandleInformation(socket.Handle,inherit,0))
+        throw new IOException("无法设置本机连接的进程隔离。");
+    }
     readonly TcpListener listener;
     readonly Action wake;
     volatile bool closing;
@@ -31,6 +41,7 @@ namespace CodexRelay {
       wake=wakeWorker;
       listener=new TcpListener(IPAddress.Loopback,port);
       listener.ExclusiveAddressUse=true;
+      KeepLocal(listener.Server);
       listener.Start(128);
       Task.Run((Func<Task>)Accept);
     }
@@ -50,6 +61,7 @@ namespace CodexRelay {
     async void Forward(TcpClient client) {
       try {
         using(client) {
+          KeepLocal(client.Client);
           client.NoDelay=true;
           var deadline=Stopwatch.StartNew();
           if(Target==null)wake();
@@ -78,7 +90,10 @@ namespace CodexRelay {
       } catch { /* Peer cancelled or worker stopped. Never log request data. */ }
       finally {Interlocked.Decrement(ref active);}
     }
-    public void Dispose() {closing=true;Target=null;listener.Stop();}
+    public void Dispose() {
+      if(closing)return;
+      closing=true;Target=null;listener.Stop();
+    }
   }
 
   sealed class Lifetime {
