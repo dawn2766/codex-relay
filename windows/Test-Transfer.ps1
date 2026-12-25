@@ -53,15 +53,31 @@ try {
   $entry::Commit($fixture,$entry::Read($fixture),$next)
   if(!$entry::Owned($cfg)){throw 'Attached installation would skip startup'}
   if(!$entry::Detach($cfg) -or $entry::Owned($cfg)){throw 'Manual exit would unexpectedly reattach'}
+  $entry::Commit($fixture,$entry::Read($fixture),$next)
+  $bad=[Activator]::CreateInstance($assembly.GetType('CodexRelay.Settings'))
+  $bad.configPath=$fixture
+  $bad.port=$cfg.port
+  $bad.weekReserve=200
+  $bad.providers=$null
+  $bad.prefix='/unknown'
+  $blocked=$false
+  try {$null=$entry::Detach($bad)} catch {$blocked=$true}
+  if(!$blocked -or $entry::Read($fixture) -cne $next){throw 'Unverified endpoint was accepted for recovery'}
+  $bad.prefix=$cfg.prefix
+  if(!$entry::Detach($bad) -or $entry::Read($fixture) -cne $original){throw 'Broken sites prevented endpoint recovery'}
+  'Verified recovery without valid provider or quota settings'
   $env:CODEX_HOME=$base
   $link=Join-Path $base 'test.lnk'
-  $files::Shortcut($link,$trial,$true,$false)
+  $files::Shortcut($link,$trial,$true)
   if ((New-Object -ComObject WScript.Shell).CreateShortcut($link).Arguments -ne '--startup') {throw 'Link failed'}
   $shortcut=(New-Object -ComObject WScript.Shell).CreateShortcut($link)
   if ($shortcut.IconLocation -notmatch 'Relay\.2\.ico,\s*0$' -or !(Test-Path -LiteralPath (Join-Path $trial 'Relay.2.ico'))) {throw 'Shortcut icon missing'}
   $app=(New-Object -ComObject Shell.Application).NameSpace($base).ParseName('test.lnk').ExtendedProperty('System.AppUserModel.ID')
   if ($app -ne 'Dawn.CodexRelay.Desktop'){throw 'App identity mismatch'}
-  $files::Shortcut($link,$trial,$true,$true)
+  . (Join-Path $trial 'Bridge.ps1')
+  Remove-RelayShortcuts @($link) (Join-Path $base 'other.exe')
+  if(!(Test-Path -LiteralPath $link)){throw 'Removed unrelated link'}
+  Remove-RelayShortcuts @($link) (Join-Path $trial 'CodexRelay.exe')
   if(Test-Path -LiteralPath $link){throw 'Failed to remove test link'}
   'Verified payload, provider detection, conflict handling, config restore, shortcut creation and removal'
   $entry::Commit($fixture,$entry::Read($fixture),$next)
@@ -90,7 +106,6 @@ try {
   $tokens=$null;$errors=$null
   [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $trial 'Uninstall.ps1'),[ref]$tokens,[ref]$errors)
   if ($errors.Count) {throw 'Invalid uninstall script'}
-  . (Join-Path $trial 'Bridge.ps1')
   $isolated=Join-Path $base 'CodexRelay'
   [void][IO.Directory]::CreateDirectory($isolated)
   $package=$assembly.GetType('CodexRelay.Package')

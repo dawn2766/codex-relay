@@ -23,9 +23,11 @@ function Restore-RelayEntry {
   if (!(Test-Path -LiteralPath $settingsPath -PathType Leaf)) {throw 'Relay settings not found.'}
   $restore=Start-Process -FilePath $exe -ArgumentList '--detach' -WindowStyle Hidden -PassThru -Wait
   if ($restore.ExitCode -ne 0) {throw 'Could not safely remove the local endpoint.'}
+}
+function Remove-RelayShortcuts([string[]]$Paths,[string]$Target) {
   $shell=New-Object -ComObject WScript.Shell
-  foreach ($path in $links) {
-    if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $exe) {
+  foreach ($path in $Paths) {
+    if ((Test-Path -LiteralPath $path) -and $shell.CreateShortcut($path).TargetPath -eq $Target) {
       Remove-Item -LiteralPath $path
     }
   }

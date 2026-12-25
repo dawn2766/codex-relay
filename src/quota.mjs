@@ -44,7 +44,7 @@ export function readLimits(executable) {
       } else if(msg.id===3)finish({...msg.result,login:'chatgpt'})
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.4.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.5.0'}})
   })
 }
 
@@ -135,13 +135,13 @@ export class Quota {
     // A model-specific limit can only restrict its own requests. It cannot
     // waive an account-wide limit or authorize spending for other models.
     const scoped=this.models.get(model)
-    if(scoped?.until>this.now() && scoped.deniedAt>this.now()-300)
+    if(scoped?.until>this.now() && scoped.deniedAt<=this.now() && scoped.deniedAt>this.now()-300)
       return {reason:'exhausted',until:scoped.until,scoped:true}
     const low=rows=>rows.filter(w=>this.live(w) && this.cutoff(w)>0 && 100-w.used<=this.cutoff(w))
     const shared=low(this.windows)
     const hit=shared.length?shared:low(scoped?.windows??[])
     if(!hit.length)return null
-    return {reason:'reserve',until:Math.max(...hit.map(w=>w.reset || w.seen+FRESH)),
+    return {reason:'reserve',until:Math.max(...hit.map(w=>Math.min(w.reset || Infinity,w.seen+FRESH))),
       triggered:hit.map(w=>w.mins),scoped:!shared.length}
   }
   switchAccount(account) {
@@ -169,10 +169,14 @@ export class Quota {
     if (!result.accountId || !r || (r.limitId && r.limitId !== 'codex')) {
       // Knowing the sign-in method alone does not establish that this is
       // still the same account. Do not spend against a previous identity.
-      if(result.login && atVersion===this.version)this.switchAccount('')
+      if(result.login)this.switchAccount('')
       return
     }
-    if(atVersion!==this.version && result.accountId!==this.account)return
+    if(atVersion!==this.version && result.accountId!==this.account) {
+      // A concurrent official reply can change usage, never prove identity.
+      this.verifiedAccount=''
+      return
+    }
     this.switchAccount(result.accountId)
     this.login='chatgpt'
     const now = this.now()
@@ -249,7 +253,7 @@ export class Quota {
   }
 }
 
-export function monitor(quota, executable, notify, read=readLimits) {
+export function monitor(quota, executable, notify, read=readLimits, waitMs=1200) {
   let inFlight, last = 0, lastUse = 0, closed=false
   async function refresh() {
     if(closed)return
@@ -285,8 +289,17 @@ export function monitor(quota, executable, notify, read=readLimits) {
   async function prepare(account) {
     const now=quota.now()
     lastUse=now
-    if(inFlight) return inFlight
-    if(needsRefresh(now,account,true))await refresh()
+    if(!inFlight && !needsRefresh(now,account,true))return
+    const pending=inFlight || refresh()
+    // A routine poll must not stall a healthy official turn. Join on cold
+    // start, near the reserve or a reset, but bound the wait. The RPC can
+    // still finish in the background. Only confirmed usage permits fallback.
+    if(quota.verified(account) && !quota.near() && !quota.decision(account) &&
+      quota.windows.length && quota.windows.every(w=>quota.live(w)))return
+    let timer
+    try {
+      await Promise.race([pending,new Promise(resolve=>{timer=setTimeout(resolve,waitMs)})])
+    } finally {clearTimeout(timer)}
   }
   const timer = setInterval(tick, 10000)
   timer.unref()

@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
+import http from 'node:http'
 import {Readable} from 'node:stream'
 import {zstdCompressSync} from 'node:zlib'
 import {createRelay} from '../src/relay.mjs'
@@ -26,6 +27,9 @@ const sites=parseProviders([
   {id:'orbit',baseUrl:'https://b.test/v1/',key:''},
   {id:'studio',baseUrl:'https://c.test/v1',key:'c-key'}])
 const hosts=['chatgpt.com','a.test','c.test']
+// Windows may allocate ephemeral ports from 1024 upward. Fetch refuses
+// these ports before sending a request (WHATWG Fetch, port blocking).
+const blockedPorts=new Set([1719,1720,1723,2049,3659,4045,4190,5060,5061,6000,6566,6665,6666,6667,6668,6669,6679,6697,10080])
 const response=(status, data, sse=false)=>({status,
   headers:{'content-type':sse?'text/event-stream':'application/json','x-codex-primary-used-percent':'100',
     'set-cookie':'problem=1','x-codex-turn-state':'server-private'},
@@ -44,8 +48,12 @@ async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const quota=new Quota()
   const server=createRelay({prefix,quota,settings:()=>config,authorize,...extra,report:(...e)=>events.push(e),
     send:async req=>{calls.push(req);return fn(req,calls.length)}})
-  server.listen(0,'127.0.0.1')
-  await once(server,'listening')
+  for(;;) {
+    server.listen(0,'127.0.0.1')
+    await once(server,'listening')
+    if(!blockedPorts.has(server.address().port))break
+    await new Promise(resolve=>server.close(resolve))
+  }
   const address='http://127.0.0.1:'+server.address().port
   t.after(()=>{server.close();server.closeAllConnections()})
   const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
@@ -63,6 +71,123 @@ test('automatic route preserves official zstd bodies, login and account data',as
   assert.deepEqual(r.calls[0].body,data)
   assert.equal(answer.headers.get('x-codex-turn-state'),'server-private')
   assert.match(await answer.text(),/你好/)
+})
+
+test('official-only, no-key, CLI and auxiliary traffic stream before upload or generation finishes',
+  {timeout:6000},async t=>{
+  for(const [mode,path,originator] of [['official','/responses','Codex Desktop'],
+    ['auto','/responses','Codex Desktop'],['north','/responses','codex_cli_rs'],['north','/audio/speech','Codex Desktop']]) {
+    const uploaded=Promise.withResolvers(), complete=Promise.withResolvers()
+    t.after(()=>complete.resolve())
+    const r=await setup(t,async req=>{
+      assert.equal(req.passthrough,true)
+      assert.equal(req.headers['accept-encoding'],'gzip')
+      const chunks=[]
+      for await(const bytes of req.body){chunks.push(bytes);uploaded.resolve()}
+      assert.equal(Buffer.concat(chunks).toString(),'firstlast')
+      return {status:200,headers:{'content-type':'text/event-stream'},stream:Readable.from((async function*(){
+        yield frame('response.created')
+        await complete.promise
+        yield frame('response.completed')
+      })())}
+    })
+    r.config.mode=mode
+    if(mode==='auto')r.config.providers=[]
+    const req=http.request(r.address+prefix+path,{method:'POST',headers:{...chat,originator,'accept-encoding':'gzip'}})
+    const reply=once(req,'response')
+    req.write('first')
+    await uploaded.promise
+    req.end('last')
+    const [res]=await reply
+    const it=res[Symbol.asyncIterator]()
+    const first=await it.next()
+    assert.equal(first.value.toString(),frame('response.created'))
+    complete.resolve()
+    assert.equal((await it.next()).value.toString(),frame('response.completed'))
+    assert.ok((await it.next()).done)
+    assert.deepEqual(r.targets(),['chatgpt.com'])
+  }
+})
+
+test('paid payload never supplies its own instructions or replaces explicit inference settings',()=>{
+  const params={parallel_tool_calls:false,temperature:0,top_p:0.9,top_logprobs:3,max_tool_calls:5,
+    tool_choice:'auto',max_output_tokens:220,reasoning:{effort:'medium'},text:{verbosity:'low'}}
+  const actual=JSON.parse(relayBody({...prompt,...params}))
+  assert.ok(!Object.hasOwn(actual,'instructions'))
+  for(const [k,v] of Object.entries(params))assert.deepEqual(actual[k],v)
+  assert.equal(JSON.parse(relayBody({...prompt,instructions:''})).instructions,'')
+})
+
+test('uncertain HTTP results and malformed successes cannot cause a second paid submission',async t=>{
+  for(const make of [
+    ...[408,409,500,502,503,504].map(code=>()=>response(code,{error:{message:'unknown outcome'}})),
+    ()=>response(200,{output:[{}]}),()=>response(204,{}),()=>response(200,['data: [DONE]\n\n'],true),
+    ()=>response(200,{output:[{}],error:{code:'model_not_found'}}),
+    ()=>response(200,{error:{code:'server_error'}})
+  ]) {
+    const r=await setup(t,make)
+    r.quota.update(rate(100,20))
+    const reply=await r.request()
+    assert.equal(reply.status,400)
+    assert.match(await reply.text(),/Delivery uncertain/)
+    assert.deepEqual(r.targets(),['a.test'])
+  }
+})
+
+test('validation errors stay local to one site and explicit refusals allow a new one',async t=>{
+  for(const code of [400,401,402,403,404,413,422,429]) {
+    const r=await setup(t,(_req,n)=>n===1?response(code,{error:{message:'invalid field'}}):success())
+    r.quota.update(rate(100,20))
+    await r.request()
+    assert.deepEqual(r.targets(),[400,422].includes(code)?['a.test']:['a.test','c.test'])
+  }
+})
+
+test('partial or billable results never negotiate a different cache field or provider',async t=>{
+  for(const [status,error] of [[400,{param:'prompt_cache_key',code:'unsupported_parameter'}],
+    [429,{code:'usage_limit_reached'}]]) {
+    const r=await setup(t,()=>response(status,{error,usage:{total_tokens:4}}))
+    if(status===400)r.quota.update(rate(100,30))
+    await r.request()
+    assert.deepEqual(r.targets(),[status===400?'a.test':'chatgpt.com'])
+  }
+})
+
+test('small official JSON refusals can switch, large replies remain byte-exact',async t=>{
+  const payload=JSON.stringify({output:['你好'.repeat(30000)]})
+  const r=await setup(t,(_req,n)=>{
+    if(n===1)return response(200,[payload.slice(0,30000),payload.slice(30000)])
+    if(n===2)return response(200,{error:{code:'usage_limit_reached'}})
+    return success()
+  })
+  assert.equal(await (await r.request()).text(),payload)
+  assert.match(await (await r.request()).text(),/response.completed/)
+  assert.deepEqual(r.targets(),['chatgpt.com','chatgpt.com','a.test'])
+})
+
+test('a request cannot reuse its ChatGPT authorization as an independent key',async t=>{
+  const r=await setup(t)
+  r.config.providers=[{...sites[0],key:chat.authorization.slice(7)}]
+  r.config.mode='north'
+  assert.equal((await r.request()).status,400)
+  assert.deepEqual(r.calls,[])
+})
+
+test('cancellation while waiting for authorization prevents every paid dispatch',{timeout:3000},async t=>{
+  const entered=Promise.withResolvers(), release=Promise.withResolvers()
+  const r=await setup(t,success,()=>{entered.resolve();return release.promise})
+  r.config.mode='north'
+  const request=http.request(r.address+prefix+'/responses',{method:'POST',headers:chat})
+  request.on('error',()=>{})
+  request.end(JSON.stringify(prompt))
+  await entered.promise
+  const closed=once(request,'close').catch(()=>{})
+  request.destroy()
+  await closed
+  await new Promise(resolve=>setTimeout(resolve,30))
+  release.resolve(true)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.deepEqual(r.calls,[])
 })
 
 test('both routes keep the genuine Codex user agent without copying private headers to independent sites',async t=>{
@@ -426,7 +551,7 @@ test('ambiguous POST stops this turn, next turn temporarily skips the affected r
   assert.equal(res.status,400)
   assert.match(await res.text(),/sent: reset.*Delivery uncertain/)
   assert.deepEqual(r.targets(),['a.test'])
-  assert.deepEqual(r.events[0],['north','connection',0])
+  assert.deepEqual(r.events[0],['north','uncertain',0])
   assert.equal((await r.request()).status,200)
   assert.deepEqual(r.targets(),['a.test','c.test'])
 })

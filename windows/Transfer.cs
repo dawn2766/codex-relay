@@ -100,7 +100,7 @@ namespace CodexRelay {
       action.IsEnabled=!owned || data.official;
     }
     async void Restore() {
-      if(busy || MessageBox.Show(this,"将移除 Relay 入口和启动快捷方式，保留站点设置。Codex 中另选的服务商和登录方式不会改变。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
+      if(busy || MessageBox.Show(this,"将关闭网关并恢复直连。保留站点设置和快捷方式，下次登录 Windows 不会自动接入。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
       busy=true;
       try {
         await Task.Run((Action)TransferFiles.Restore);

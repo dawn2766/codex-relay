@@ -29,7 +29,7 @@ function credential(entry) {
   if (env && bearer) return null
   if (env && typeof env==='string' && /^[A-Z_][A-Z0-9_]{0,100}(?:KEY|TOKEN)$/i.test(env)
     && !/^(?:OPENAI|CHATGPT|CODEX|AWS|GITHUB|AZURE)_/i.test(env)) return {envKey:env}
-  if (typeof bearer==='string' && /^[\x21-\x7e]+$/.test(bearer) && !bearer.startsWith('eyJ'))
+  if (typeof bearer==='string' && /^[\x21-\x7e]{1,4096}$/.test(bearer) && !bearer.startsWith('eyJ'))
     return {inline:true}
   return null
 }
@@ -43,11 +43,10 @@ export function discover(config) {
     try {
       if(!entry || entry.requires_openai_auth || entry.auth || entry.query_params ||
         entry.http_headers || entry.env_http_headers || (entry.wire_api??'responses')!=='responses' ||
-        ['auto','official','openai','local','chatgpt'].includes(id.toLowerCase()) ||
         typeof entry.base_url!=='string') throw Error()
       const c=credential(entry)
       const [p]=parseProviders([{id,baseUrl:entry.base_url}])
-      if (!c || /\/responses$/i.test(p.baseUrl) || p.baseUrl!==(entry.base_url.replace(/\/+$/,''))) throw Error()
+      if (!c || p.baseUrl!==entry.base_url.replace(/\/+$/,'')) throw Error()
       result.push({id,baseUrl:p.baseUrl,envKey:c.envKey??'',inline:!!c.inline,imported:true})
     } catch {omitted++}
   }

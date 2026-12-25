@@ -38,7 +38,7 @@ namespace CodexRelay {
         client.Headers.Add("Content-Type","application/json");
         var reply=await client.UploadStringTaskAsync(new Uri(Entry.Endpoint(cfg)+"/responses"),
           "{\"model\":\"gpt-6\",\"input\":\"test\"}");
-        if(reply!="\""+(mode=="official"?"chatgpt.com":"north.example.com")+"\"")
+        if(reply!="{\"output\":[\""+(mode=="official"?"chatgpt.com":"north.example.com")+"\"]}")
           throw new Exception("Incorrect route for "+mode);
       }
     }

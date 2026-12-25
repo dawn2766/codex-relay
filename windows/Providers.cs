@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 
@@ -75,21 +74,43 @@ namespace CodexRelay {
   }
   class Editor : Ui {
     public Site Result;
-    public Editor(Site old,List<Site> others):base(old==null?"添加备用站点":"编辑备用站点",550,true) {
+    // A saved site has a single credential source. An empty password field
+    // retains an existing secret only when its address and source are unchanged.
+    public static string Credentials(Site site,Site original,string token) {
+      var variable=site.envKey;
+      if(token!="" && variable!="")return "环境变量和 API Key 只能选择一种。请清空其中一项。";
+      string previous=String.IsNullOrEmpty(original.secret)?original.envKey??"":"";
+      if(site.baseUrl==original.baseUrl && variable==previous && token=="") {
+        site.inline=original.inline;
+        site.imported=original.imported;
+        if(!site.imported && variable=="")site.secret=original.secret;
+      } else if(variable!="") {
+        if(!Site.AllowedVariable(variable) || !variable.EndsWith("_API_KEY",StringComparison.OrdinalIgnoreCase))
+          return "请使用站点专用的变量名，例如 SERVICE_API_KEY。";
+        if(site.baseUrl!=original.baseUrl && String.Equals(variable,original.envKey,StringComparison.OrdinalIgnoreCase))
+          return "地址已更改。请使用新的独立环境变量，或清空变量后重新输入密钥。";
+      } else if(token!="") {
+        if(!Site.ValidKey(token))return "密钥不能包含空格或换行。";
+        try {site.Protect(token);}catch {return "无法加密保存密钥，请检查 Windows 账户或使用环境变量。";}
+      }
+      return !site.inline && String.IsNullOrEmpty(site.secret) && variable==""?"请指定独立的环境变量或密钥。":null;
+    }
+    public Editor(Site old,List<Site> others,bool pinned=false):base(old==null?"添加备用站点":"编辑备用站点",550,true) {
       bool add=old==null;
       var original=old??new Site();
       var id=Field(new TextBox{Text=original.id??"",MaxLength=32,IsReadOnly=!add});
       var url=Field(new TextBox{Text=original.baseUrl??"",MaxLength=512});
-      var env=Field(new TextBox{Text=original.envKey??"",MaxLength=100});
+      bool saved=!String.IsNullOrEmpty(original.secret);
+      var env=Field(new TextBox{Text=saved?"":original.envKey??"",MaxLength=106});
       var key=Field(new PasswordBox{MaxLength=4096});
       Section("站点 ID",id);
       Section("HTTPS 根地址   ·   例如 https://api.example.com/v1",url);
       Section("密钥环境变量   ·   例如 SERVICE_API_KEY",env);
       Section("或输入独立 API Key   ·   仅在本机加密保存",key);
-      var clear=Check("清除本机密钥，使用环境变量",false);
-      if(!String.IsNullOrEmpty(original.secret))Body.Children.Add(Gap(clear,0,9));
+      if(saved)Body.Children.Add(Gap(Paragraph("留空保留已加密的密钥。填写环境变量后，保存时将清除旧密钥。"),0,9));
       var enabled=Check("启用此站点",!original.disabled);
       Body.Children.Add(Gap(enabled,0,15));
+      if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后，推理方式会变为「仅官方」。"),0,9));
       if(original.imported) Body.Children.Add(Gap(Paragraph("已关联 Codex。修改地址或凭据将解除关联。"),0,10));
       Body.Children.Add(Gap(Paragraph("启用后，推理所需的历史、代码和工具结果可能发送到该站并产生费用。请核对地址。"),0,9));
       var save=Btn("保存站点",()=>{
@@ -98,21 +119,8 @@ namespace CodexRelay {
         if(!site.Valid() || others.Any(p=>p!=old && String.Equals(p.id,name,StringComparison.OrdinalIgnoreCase))) {
           Warn("请使用唯一的英文、数字或短横线 ID 和有效的 HTTPS 根地址，不含密钥、参数或 /responses。");return;
         }
-        bool detach=endpoint!=original.baseUrl || variable!=(original.envKey??"") || token!="" || clear.IsChecked==true;
-        if(detach && variable!="" && (!Regex.IsMatch(variable,@"^[A-Za-z_][A-Za-z0-9_]*_API_KEY$",RegexOptions.IgnoreCase) ||
-            Regex.IsMatch(variable,@"^(OPENAI|CHATGPT|CODEX)_",RegexOptions.IgnoreCase))) {
-          Warn("请使用站点专用的变量名，例如 SERVICE_API_KEY。");return;
-        }
-        if(!add && endpoint!=original.baseUrl && variable!="" && String.Equals(variable,original.envKey,StringComparison.OrdinalIgnoreCase)) {
-          Warn("地址已更改。请使用新的独立环境变量，或清空变量后重新输入密钥。");return;
-        }
-        if(token!="" && !Regex.IsMatch(token,@"^[\x21-\x7e]+$")) {Warn("密钥不能包含空格或换行。");return;}
-        if(!detach) {site.inline=original.inline;site.imported=original.imported;}
-        if(token!="")site.Protect(token);
-        else if(endpoint==original.baseUrl && clear.IsChecked!=true)site.secret=original.secret;
-        if(!site.inline && String.IsNullOrEmpty(site.secret) && variable=="") {
-          Warn("请指定独立的环境变量或密钥。");return;
-        }
+        var error=Credentials(site,original,token);
+        if(error!=null){Warn(error);return;}
         Result=site;DialogResult=true;
       },Teal,White);
       var remove=Btn("移除",()=>{

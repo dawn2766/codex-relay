@@ -49,6 +49,9 @@ namespace CodexRelay {
       return SetRoute(text,cfg,true)!=text;
     }
     public static bool Detach(Settings cfg) {
+      // Recovery depends only on the owned endpoint. Broken station settings
+      // must not strand Codex behind an unusable local gateway.
+      cfg.ValidateEntry();
       string path=PathFor(cfg),old=Read(path),next=SetRoute(old,cfg,true);
       Commit(path,old,next);
       return old!=next;

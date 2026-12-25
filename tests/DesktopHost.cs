@@ -151,13 +151,20 @@ namespace CodexRelay {
             Check(!Listening(),"gateway socket closes before the worker exits");
             var extra=CanConnect();
             Wait(()=>slow.IsCompleted);
-            Check(slow.Result=="\"chatgpt.com\"","a response in progress finishes after quit");
-            Wait(()=>host.Drained);
+            Check(slow.Result=="{\"output\":[\"chatgpt.com\"]}","a response in progress finishes after quit");
+            Wait(()=>host.Drained,2000);
             Wait(()=>extra.IsCompleted && !Listening());
             Check(!extra.Result,"exit refuses new connections while draining");
             Check(desktop && !File.Exists(Path.Combine(Local.Root,"resume-on-start")),"quit completes while Codex stays open, without automatic reattachment");
           }
           string api=Path.Combine(Local.Root,"api");
+          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
+            Check(!Entry.Owned(initial),"no change to config before worker readiness");
+            Local.Atomic(Local.CodexConfig,"# concurrent edit\n");
+            Wait(()=>host.Drained);
+            Check(!Listening() && Entry.Read(Local.CodexConfig)=="# concurrent edit\n","concurrent edit aborts connect cleanly");
+          }
+          Local.Atomic(Local.CodexConfig,"model_provider = 'openai'\n");
           using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
             Check(!host.Detached && Entry.Owned(host.Config),"explicit connection after validated login");
@@ -176,6 +183,24 @@ namespace CodexRelay {
           using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Wait(()=>host.Current.login=="chatgpt");
             Check(Entry.Owned(host.Config),"manual reconnect after ChatGPT sign-in");
+            var worker=host.Current.pid;
+            var valid=Entry.Read(Local.CodexConfig);
+            Local.Atomic(Local.CodexConfig,valid+"[unterminated");
+            var invalid=SlowRequest();
+            Wait(()=>invalid.IsCompleted && host.Current.unavailable);
+            Delay(550);
+            Check(invalid.IsFaulted && !host.Retiring && !host.Current.CanSelect() && Entry.Read(Local.CodexConfig)==valid+"[unterminated",
+              "invalid TOML suspends dispatch without removing the endpoint");
+            Local.Atomic(Local.CodexConfig,valid);
+            var recovered=SlowRequest();
+            Wait(()=>recovered.IsCompleted && host.Current.CanSelect());
+            Check(worker==host.Current.pid && recovered.Result.Contains("chatgpt.com"),"valid configuration restores the same worker automatically");
+            Local.Atomic(Local.CodexConfig,"");
+            var missing=SlowRequest();
+            Wait(()=>missing.IsCompleted && host.Current.unavailable);
+            Local.Atomic(Local.CodexConfig,valid);
+            Wait(()=>host.Current.CanSelect());
+            Check(missing.IsFaulted && host.Current.pid==worker && Entry.Owned(host.Config),"briefly empty config does not retire or forward");
             Local.Atomic(Local.CodexConfig,Entry.Read(Local.CodexConfig).Replace("'openai'","'north'"));
             var stale=SlowRequest();
             Wait(()=>stale.IsCompleted);
@@ -184,6 +209,15 @@ namespace CodexRelay {
             Check(!Listening() && !Entry.Owned(host.Config) && Entry.Read(Local.CodexConfig).Contains("'north'"),"external provider preserved after detachment");
           }
           var settings=Local.Load();
+          var node=settings.node;
+          settings.node=Path.Combine(Local.Root,"missing-runtime.exe");
+          Local.Atomic(Local.Config,Local.Serialize(settings));
+          Local.Atomic(Local.CodexConfig,Entry.SetRoute("# keep\n",settings,false));
+          using(host=new Host(control,()=>true)) {
+            Wait(()=>host.Drained,16000);
+            Check(!Listening() && Entry.Read(Local.CodexConfig)=="# keep\n","repeated worker startup failures restore direct access");
+          }
+          settings.node=node;
           settings.fiveHourReserve=5;
           var site=new Site{id="north",baseUrl="https://north.example.com/v1"};
           site.Protect("test-only");

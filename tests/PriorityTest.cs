@@ -13,6 +13,19 @@ namespace CodexRelay {
     }
     [STAThread] static int Main() {
       try {
+        const string endpoint="https://north.example.org/v1";
+        var original=new Site{baseUrl=endpoint};
+        original.Protect("fixture");
+        var changed=new Site{baseUrl=endpoint,envKey="RELAY_TEST_NEVER_SET_API_KEY"};
+        Check(Editor.Credentials(changed,original,"")==null && String.IsNullOrEmpty(changed.secret) && changed.ReadKey()=="",
+          "selecting an environment variable drops the old encrypted key");
+        Check(Editor.Credentials(changed,original,"other")!=null,"two credential sources cannot be saved together");
+        var same=new Site{baseUrl=endpoint,envKey=""};
+        Check(Editor.Credentials(same,original,"")==null && same.ReadKey()=="fixture","empty password retains a saved key at the same endpoint");
+        var moved=new Site{baseUrl="https://different.example.org/v1",envKey=""};
+        Check(Editor.Credentials(moved,original,"")!=null && moved.ReadKey()=="","no secret reuse after an address change");
+        Check(!Site.AllowedVariable("GITHUB_API_KEY") && !Site.AllowedVariable("OPENAI_API_KEY") &&
+          !Site.AllowedVariable("PATH") && Site.AllowedVariable("NORTH_API_KEY"),"local and imported environment variable boundaries");
         var box=new StackPanel{Width=520};
         var view=new ScrollViewer{Content=box,Width=550,Height=230};
         var sites=new List<Site>{

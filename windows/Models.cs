@@ -13,16 +13,24 @@ namespace CodexRelay {
   public class Site {
     public string id,baseUrl,envKey,secret;
     public bool inline,imported,disabled;
+    public static bool AllowedVariable(string name) {
+      return Regex.IsMatch(name??"",@"^[A-Za-z_][A-Za-z0-9_]{0,100}(?:KEY|TOKEN)\z",RegexOptions.IgnoreCase) &&
+        !Regex.IsMatch(name,@"^(OPENAI|CHATGPT|CODEX|AWS|GITHUB|AZURE)_",RegexOptions.IgnoreCase);
+    }
+    public static bool ValidKey(string key) {
+      return !String.IsNullOrEmpty(key) && key.Length<=4096 && key.All(c=>c>=33 && c<=126);
+    }
     public string ReadKey() {
       if(disabled || inline) return "";
       try {
-        if(!String.IsNullOrEmpty(secret))
-          return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(secret),null,DataProtectionScope.CurrentUser));
-        if(!String.IsNullOrWhiteSpace(envKey)) {
-          string value=(Environment.GetEnvironmentVariable(envKey,EnvironmentVariableTarget.User)
+        string value;
+        if(!String.IsNullOrEmpty(secret) && !imported)
+          value=Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(secret),null,DataProtectionScope.CurrentUser));
+        else if(AllowedVariable(envKey)) {
+          value=(Environment.GetEnvironmentVariable(envKey,EnvironmentVariableTarget.User)
             ?? Environment.GetEnvironmentVariable(envKey,EnvironmentVariableTarget.Machine) ?? "").Trim();
-          return value.All(c=>c>=33 && c<=126)?value:"";
-        }
+        } else return "";
+        return ValidKey(value)?value:"";
       }catch{}
       return "";
     }
@@ -39,7 +47,7 @@ namespace CodexRelay {
         !new[]{"auto","official","local","openai","chatgpt"}.Contains(id.ToLowerInvariant()) &&
         Uri.TryCreate(baseUrl,UriKind.Absolute,out uri) &&
         Regex.IsMatch(baseUrl,@"^https://[a-z0-9.-]+\.[a-z]{2,}(:[0-9]+)?(/[a-z0-9/_.~-]*)?$",RegexOptions.IgnoreCase)
-        && !baseUrl.EndsWith("/responses") && !baseUrl.Contains("..");
+        && !baseUrl.EndsWith("/responses",StringComparison.OrdinalIgnoreCase) && !baseUrl.Contains("..");
     }
     public string Source(bool? available=null) {
       if(disabled)return "已停用";
@@ -55,15 +63,18 @@ namespace CodexRelay {
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
-    public void Validate() {
+    public void ValidateEntry() {
       if(!String.IsNullOrEmpty(configPath) && (!Path.IsPathRooted(configPath) ||
         !String.Equals(Path.GetFileName(configPath),"config.toml",StringComparison.OrdinalIgnoreCase)))
         throw new InvalidDataException("配置文件路径无效。");
-      if(providers==null || port<1025 || port>65535 ||
-        fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
-        !Regex.IsMatch(prefix??"", @"^/[0-9a-f]{32,64}/codex$") ||
-        providers.Any(x=>!x.Valid()) || providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
-        throw new InvalidDataException("站点或本机端口配置无效。");
+      if(port<1024 || port>65535 || !Regex.IsMatch(prefix??"", @"^/[0-9a-f]{32,64}/codex\z"))
+        throw new InvalidDataException("本机入口配置无效。");
+    }
+    public void Validate() {
+      ValidateEntry();
+      if(providers==null || fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
+        providers.Any(x=>x==null || !x.Valid()) || providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
+        throw new InvalidDataException("站点或预留额度配置无效。");
       if(mode!="auto" && mode!="official" && !providers.Any(s=>s.id==mode && !s.disabled))mode="official";
     }
   }
@@ -78,7 +89,7 @@ namespace CodexRelay {
   public class Activity { public string site,kind; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class State {
-    public bool ready,listening,desktop,external,detached;
+    public bool ready,listening,desktop,external,detached,unavailable;
     public int pid,controller,imports;
     public string mode,phase;
     public string login;
@@ -86,7 +97,7 @@ namespace CodexRelay {
     public Quota quota;
     public string[] usable,unlinked;
     public Pause[] paused;
-    public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && login=="chatgpt";}
+    public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && !unavailable && login=="chatgpt";}
   }
   public class Discovery {
     public List<Site> sites;
@@ -110,7 +121,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.4.0";
+    public const string Version="1.5.0";
     public const string ExitHelp="退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。若在 Codex 中更换过服务商，请使用原服务商继续，或从历史对话分支。\n\n站点和密钥会保留。再次启用网关需手动确认。";
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");

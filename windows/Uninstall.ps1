@@ -26,6 +26,7 @@ try {
   Restore-RelayEntry
   for ($i=0; $i -lt 60 -and (Get-RelayProcess); $i++) { Start-Sleep -Milliseconds 200 }
   if (Get-RelayProcess) { [void]$box::Show('已恢复直连。请关闭仍在编辑的窗口后重新卸载。',$title);return }
+  Remove-RelayShortcuts $links $exe
   Remove-RelayFiles $relayHome
   [Microsoft.Win32.Registry]::CurrentUser.DeleteSubKey($key,$false)
   [void]$box::Show('已卸载 Codex Relay。Codex 将使用原有的连接设置。',$title)

@@ -64,15 +64,13 @@ namespace CodexRelay {
       return new Settings{mode="auto",node=Path.Combine(root,@"bin\node.exe"),executable=codex,
         port=port,prefix="/"+Guid.NewGuid().ToString("N")+"/codex",providers=new List<Site>()};
     }
-    public static void Shortcut(string file,string root,bool startup,bool remove) {
+    public static void Shortcut(string file,string root,bool startup) {
       string exe=Path.Combine(root,"CodexRelay.exe");
       dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
       dynamic link=shell.CreateShortcut(file);
       if(File.Exists(file) && !String.Equals((string)link.TargetPath,exe,StringComparison.OrdinalIgnoreCase)) {
-        if(remove)return;
         throw new IOException("检测到其他程序的同名快捷方式，已停止安装。");
       }
-      if(remove){File.Delete(file);return;}
       bool created=!File.Exists(file);
       link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":"";
       link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";link.Description="Codex Relay";
@@ -127,15 +125,13 @@ namespace CodexRelay {
     public static bool Ready(string root,int pid,Settings cfg) {
       try {
         var state=Local.Read<State>(Path.Combine(root,"runtime.json"));
-        if(state==null || !state.listening || state.controller!=pid || (state.desktop && !state.ready))return false;
+        if(state==null || !state.listening || state.controller!=pid || !state.ready || state.unavailable)return false;
         using(var sock=new TcpClient())sock.Connect(IPAddress.Loopback,cfg.port);
         return true;
       }catch {return false;}
     }
     public static void Restore() {
-      var cfg=Local.Read<Settings>(SettingsFile);cfg.Validate();
-      Entry.Detach(cfg);
-      for(int i=0;i<Shortcuts.Length;i++)Shortcut(Shortcuts[i],Root,i==1,true);
+      Entry.Detach(Local.Read<Settings>(SettingsFile));
       Local.Signal(".retire");
     }
     static void CheckIdle(Settings cfg,string previous) {
@@ -206,7 +202,7 @@ namespace CodexRelay {
             string backup=Shortcuts[i]+stamp+".old";
             File.Copy(Shortcuts[i],backup);backups.Add(Shortcuts[i],backup);
           }
-          Shortcut(Shortcuts[i],Root,i==1,false);
+          Shortcut(Shortcuts[i],Root,i==1);
           if(!existed)added.Add(Shortcuts[i]);
         }
         registered=true;

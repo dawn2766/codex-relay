@@ -22,15 +22,17 @@ Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.mjs' | Copy-Item -
 [IO.File]::WriteAllText((Join-Path $src 'transport.mjs'),@'
 import {Readable} from 'node:stream'
 import {writeFileSync} from 'node:fs'
+import {readBody} from './protocol.mjs'
 export function deliveryError(){return {unsent:false,reason:'network'}}
 export function transport(){
   return async req=>{
-    if(req.body.includes('test-slow-response')){
+    const bytes=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
+    if(bytes.includes('test-slow-response')){
       writeFileSync('in-flight','1')
       await new Promise(resolve=>setTimeout(resolve,450))
     }
     return {status:200,headers:{'content-type':'application/json'},
-      stream:Readable.from([Buffer.from(JSON.stringify(new URL(req.url).hostname))])}
+      stream:Readable.from([Buffer.from(JSON.stringify({output:[new URL(req.url).hostname]}))])}
   }
 }
 '@)
@@ -76,10 +78,11 @@ $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WindowStyle 
 try {
   $ready=$false
   for ($i=0;$i -lt 100 -and !$controller.HasExited;$i++){
-    if(Test-Path -LiteralPath $status) {
-      $state=[IO.File]::ReadAllText($status) | ConvertFrom-Json
+    try {
+      $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+      try {$state=([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
       if($state.ready -and $state.login -eq 'chatgpt'){$ready=$true;break}
-    }
+    } catch [IO.FileNotFoundException] { } # First publish or an atomic replacement.
     Start-Sleep -Milliseconds 75
   }
   if(!$ready -or ![IO.File]::ReadAllText($file).StartsWith('openai_base_url')){throw 'Explicit connection failed'}

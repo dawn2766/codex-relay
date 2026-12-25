@@ -29,13 +29,14 @@ export function transport(proxy,{connectMs=15000,headerMs=240000,idleMs=300000,c
   // Intermediaries may silently drop idle connections between lengthy turns.
   // Use a fresh socket for a billable POST; TLS session caching stays enabled.
   const paid = new https.Agent({...options,keepAlive:false})
-  function once({url,method,headers,body,signal,independent,allowed}) {
+  function once({url,method,headers,body,signal,independent,allowed,passthrough}) {
     return new Promise((resolve,reject) => {
+      const upload=!Buffer.isBuffer(body)
       let sent=false,timer
       const request = https.request(url, {
         method, agent:independent?paid:agent, signal, rejectUnauthorized:true,
         headers:{...headers,...(independent?{connection:'close'}:{}),
-          ...(body.length || method === 'POST' ? {'content-length':body.length} : {})}
+          ...(!upload && (body.length || method === 'POST') ? {'content-length':body.length} : {})}
       })
       function timeout(code) {
         request.destroy(Object.assign(new Error(code),{code}))
@@ -55,7 +56,12 @@ export function transport(proxy,{connectMs=15000,headerMs=240000,idleMs=300000,c
           sent=true
           timer=setTimeout(()=>timeout('RELAY_HEADER_TIMEOUT'),headerMs)
           request.setTimeout(idleMs,()=>timeout('RELAY_IDLE_TIMEOUT'))
-          request.end(body)
+          if(upload) {
+            // Do not use pipeline here. An early upstream error must not
+            // destroy the downstream HTTP socket before it receives the reply.
+            body.once('error',err=>request.destroy(err))
+            body.pipe(request)
+          } else request.end(body)
         }
         if(request.reusedSocket || socket.authorized)dispatch()
         else socket.once('secureConnect',dispatch)
@@ -65,7 +71,7 @@ export function transport(proxy,{connectMs=15000,headerMs=240000,idleMs=300000,c
         const h = {...res.headers}
         let stream = res
         const enc = h['content-encoding']
-        if (Object.hasOwn(decompressors,enc)) {
+        if (!passthrough && Object.hasOwn(decompressors,enc)) {
           stream = decompressors[enc]()
           pipeline(res,stream,()=>{})
           delete h['content-encoding']

@@ -22,36 +22,37 @@ export async function decode(bytes, encoding, limit = MAX_BODY) {
 }
 
 export function parseProviders(entries) {
-  const seen = new Set(['auto', 'official'])
+  const seen = new Set(['auto','official','openai','local','chatgpt'])
   return entries.map(({id,baseUrl,key}) => {
     const u = new URL(baseUrl)
-    if (!/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id) ||
+    if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
         !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(u.hostname) ||
-        !/^[a-z0-9/_.~-]*$/i.test(u.pathname) ||
-        (key && !/^[\x21-\x7e]+$/.test(key))) throw new Error('invalid_provider')
-    seen.add(id)
+        !/^[a-z0-9/_.~-]*$/i.test(u.pathname) || /\/responses\/*$/i.test(u.pathname) || baseUrl.includes('..') ||
+        (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
+    seen.add(id.toLowerCase())
     return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||''}
   })
 }
 
-export function isInference(path, method, headers, body) {
-  // Auxiliary services and unknown new endpoints stay on the official route.
-  if (method !== 'POST' || !['/responses','/responses/compact'].includes(path)
-    || !headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(headers.authorization || '')) return false
-  // Other programs (notably standalone CLI and IDE clients) may read the
-  // same config.toml. A shared base URL does not authorize them to spend.
-  if (!/^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(headers.originator || '')) return false
+// CLI, IDE and auxiliary requests never need a copy of the transcript.
+export function desktopRequest(headers) {
+  return !!headers['chatgpt-account-id'] && /^Bearer \S+$/i.test(headers.authorization || '') &&
+    /^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(headers.originator || '')
+}
+
+export function isInference(headers,body) {
+  if (typeof body?.model!=='string' || body.model.length>160 || !/^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)) return false
   const origin = [headers.originator,body?.client_metadata?.originator,headers['x-codex-subagent'],
     body?.model,body?.client_metadata?.source].join(' ')
   if (/voice|audio|realtime|speech|transcri|tts|whisper|dictat|auto-review|guardian|(?:^|[._ -])dots?(?:[._ -]|$)/i.test(origin)
-    || body?.audio || body?.modalities?.includes?.('audio')) return false
-  return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
+    || body.audio || body.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return false
+  return true
 }
 
 export function officialHeaders(source) {
-  const headers = {...source,'accept-encoding':'identity'}
-  for (const k of ['host','connection','transfer-encoding','content-length','upgrade','proxy-authorization',
+  const headers = {...source}
+  for (const k of ['host','connection','transfer-encoding','upgrade','proxy-authorization',
     'proxy-connection','keep-alive','te','trailer','expect','forwarded','x-forwarded-for']) delete headers[k]
   return headers
 }
@@ -69,19 +70,16 @@ export function cacheKey(namespace,site,body,headers) {
 }
 
 const fields = ['model','instructions','input','tools','tool_choice','parallel_tool_calls','reasoning',
-  'text','include','stream','max_output_tokens','temperature','top_p','truncation','context_management']
-export function relayBody(original, compact, cache) {
+  'text','include','stream','max_output_tokens','max_tool_calls','temperature','top_p','top_logprobs',
+  'truncation','context_management']
+export function relayBody(original, compact) {
   // An incremental request cannot be replayed safely on another endpoint.
   if (original.previous_response_id || original.conversation || original.prompt ||
       !(Array.isArray(original.input) || typeof original.input === 'string'))
     throw new Error('incomplete_context')
   const out = {}
   for (const k of fields) if (Object.hasOwn(original,k)) out[k] = original[k]
-  if (!compact) {
-    out.store = false
-    out.instructions ??= 'You are Codex, a coding assistant.'
-    if(cache)out.prompt_cache_key=cache
-  }
+  if (!compact) out.store = false
   if (Array.isArray(out.input)) out.input = out.input.map(item => {
     if (item?.type === 'item_reference') throw new Error('incomplete_context')
     if (!item || typeof item !== 'object') return item
@@ -90,12 +88,24 @@ export function relayBody(original, compact, cache) {
   })
   // Fail closed on hosted tools carrying their own credentials. Preserve the
   // order of messages, additional_tools, call IDs, results and compaction.
-  return Buffer.from(JSON.stringify(out, (k,v) => {
+  return JSON.stringify(out, (k,v) => {
     if (/^(authorization|proxy-authorization|cookie|chatgpt-account-id|x-codex-turn-metadata)$/i.test(k)
         && typeof v === 'string') throw new Error('nested_credentials')
     if (v?.type === 'mcp' && (v.headers || v.authorization)) throw new Error('nested_credentials')
     return v
-  }))
+  })
+}
+
+// Serialize and check the transcript only once, even with several refusals.
+// The per-site key is the only field that can change between submissions.
+export function preparePayload(body,compact,headers,providers) {
+  const json=relayBody(body,compact)
+  const account=headers['chatgpt-account-id']
+  const secrets=[headers.authorization.slice(7),account,...providers.map(p=>p.key)]
+  if(secrets.some((s,i)=>s && (i===0 || s.length>=12) && json.includes(JSON.stringify(s).slice(1,-1))))
+    throw new Error('nested_credentials')
+  return cache=>Buffer.from(!cache || compact ? json :
+    json.slice(0,-1)+',"prompt_cache_key":'+JSON.stringify(cache)+'}')
 }
 
 // Carry over only the original desktop User-Agent. Other headers are built
@@ -118,7 +128,7 @@ export function publicHeaders(headers, official) {
   const out = {}
   for (const [k,v] of Object.entries(headers)) {
     if (['content-type','content-encoding'].includes(k) ||
-        (official && !['transfer-encoding','content-length','connection','keep-alive','location',
+        (official && !['transfer-encoding','connection','keep-alive','location',
           'set-cookie','proxy-authenticate','upgrade','trailer'].includes(k))) out[k] = v
   }
   return {...out,'cache-control':'no-store','x-content-type-options':'nosniff'}
@@ -150,6 +160,8 @@ export async function inspectStream(stream) {
         .map(x => x.slice(5).trimStart()).join('\n')
       if (!data) continue
       const event = parseJSON(Buffer.from(data,'latin1'))
+      if (!event) return {...result(),incomplete:true}
+      if (event.response?.output?.length || event.response?.usage?.total_tokens>0) return result()
       if (['response.failed','error'].includes(event?.type) || event?.error) return result(event)
       if (!['response.created','response.in_progress','response.queued','ping','codex.rate_limits',
         'response.metadata','response.model_info'].includes(event?.type)) return result()

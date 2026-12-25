@@ -18,6 +18,7 @@ namespace CodexRelay {
     readonly Gateway gate;
     readonly Notification changes;
     Settings cfg;
+    Action connectEntry;
     Process child;
     State state=new State();
     int failures;
@@ -39,10 +40,10 @@ namespace CodexRelay {
       cfg=Local.Load();
       if(!String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，未启动网关。");
-      Action commit=null;
       if(connect) {
         if(!File.Exists(cfg.executable))cfg.executable=resolvedCodex=findCodex();
-        commit=Entry.PrepareConnection(cfg,Local.Root);
+        connectEntry=Entry.PrepareConnection(cfg,Local.Root);
+        detached=waitingForInstall=true;
       } else if(!Entry.Owned(cfg)) {
         if(!installing)throw new IOException("本机入口已移除。");
         detached=waitingForInstall=true;
@@ -52,10 +53,7 @@ namespace CodexRelay {
         Reload();
         if(!closing && child==null && !Retiring)Tick(true);
       })));
-      try {
-        if(commit!=null)commit();
-        Tick(connect);
-      }catch{Dispose();throw;}
+      try {Tick(connect || installing);}catch{Dispose();throw;}
     }
     public void Suspend() {
       if(Retiring)return;
@@ -131,9 +129,8 @@ namespace CodexRelay {
       }
       proxy=Proxy();
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
-      if(!waitingForInstall) {
-        try {if(!Entry.Owned(cfg)){BeginDrain();return;}} catch {BeginDrain();return;}
-      }
+      // The worker validates the parsed TOML, including the active profile.
+      // A locked or half-written file cannot authorize a permanent detach.
       var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,p.disabled,key=waitingForInstall?"":p.ReadKey()}).ToArray();
       Write(new {command="configure",mode=cfg.mode,waitingForInstall,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
         cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,providers=sites});
@@ -142,7 +139,7 @@ namespace CodexRelay {
       if(closing || Retiring)return;
       try {
         cfg=Local.Load();
-        if(waitingForInstall && Entry.Owned(cfg)){waitingForInstall=false;detached=false;}
+        if(waitingForInstall && connectEntry==null && Entry.Owned(cfg)){waitingForInstall=false;detached=false;}
         Configure();Publish();
       } catch { /* retain the last valid configuration */ }
     }
@@ -183,10 +180,20 @@ namespace CodexRelay {
               if(update.pid!=proc.Id || !update.ready)return;
               heard=DateTime.UtcNow;
               failures=0;
+              if(connectEntry!=null) {
+                // Publish only after the forwarding process has opened its pipe.
+                // A concurrent edit aborts the connection, leaving it untouched.
+                try {connectEntry();}
+                catch {BeginDrain();return;}
+                connectEntry=null;
+                detached=waitingForInstall=false;
+                Configure();
+                return;
+              }
               if(update.last==null)update.last=state.last;
               state=update;
               if(!detached && (state.external || state.login=="api" || state.login=="signedOut")) {
-                try {Suspend();} catch {BeginDrain();}
+                try {Suspend();} catch {state.unavailable=true;Publish();}
                 return;
               }
               if(gate.Target==null)gate.Target=new WorkerLink(pipe,proc.Id);
@@ -205,7 +212,7 @@ namespace CodexRelay {
       var now=DateTime.UtcNow;
       if(now>=nextProbe) {
         try {desktop=detect();}catch{}
-        if(waitingForInstall)try {
+        if(waitingForInstall && connectEntry==null)try {
           if(Entry.Owned(cfg)) {
             waitingForInstall=false;
             detached=false;Configure();Publish();
@@ -213,16 +220,22 @@ namespace CodexRelay {
         }catch{}
         nextProbe=now.AddSeconds(probeSeconds);
       }
-      bool need=policy.Need(now,desktop,cfg.alwaysOn,gate.Connections,manual);
+      bool need=policy.Need(now,desktop,cfg.alwaysOn,gate.Connections,manual || connectEntry!=null);
       if(child!=null && (!need || child.HasExited || ((now-heard).TotalSeconds>45 && gate.Connections==0)))StopWorker();
       if(!need) {failures=0;retry=DateTime.MinValue;}
       else if(child==null && now>=retry) {
+        if(failures>=3) {
+          try {
+            if(waitingForInstall)BeginDrain();else Suspend();
+            return;
+          } catch { /* Cannot safely remove the entry. Keep retrying. */ }
+        }
         retry=now.AddSeconds(Math.Min(24,1+failures*3));
         failures++;
         StartWorker();
       } else if(child!=null && now>=nextConfigCheck) {
         nextConfigCheck=now.AddSeconds(4);
-        if(proxy!=Proxy() || stamp!=File.GetLastWriteTimeUtc(Local.CodexConfig))Configure();
+        if(state.unavailable || proxy!=Proxy() || stamp!=File.GetLastWriteTimeUtc(Local.CodexConfig))Configure();
         else {
           if(!File.Exists(cfg.executable))LocateCodex();
           if((now-heard).TotalSeconds>=12)Write(new {command="ping"});
@@ -315,7 +328,7 @@ namespace CodexRelay {
     }
     [STAThread] static void Main(string[] args) {
       if(args.Contains("--detach") || args.Contains("--stop")) {
-        try {Entry.Detach(Local.Load());Local.Signal(".closePanel");Local.Signal(".retire");}
+        try {Entry.Detach(Local.Read<Settings>(Local.Config));Local.Signal(".closePanel");Local.Signal(".retire");}
         catch {Environment.ExitCode=2;}
         return;
       }
@@ -333,10 +346,14 @@ namespace CodexRelay {
         try {
           var cfg=Local.Load();
           bool owned=Entry.Owned(cfg);
-          if(owned && String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase) &&
-             !Local.Scan(cfg.node,Local.Root).official) {
-            Entry.Detach(cfg);
-            owned=false;
+          if(owned && String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase)) {
+            Discovery scan=null;
+            try {scan=Local.Scan(cfg.node,Local.Root);}
+            catch(IOException) { /* The worker will retry an unreadable config. */ }
+            if(scan!=null && !scan.official) {
+              Entry.Detach(cfg);
+              owned=false;
+            }
           }
           // A direct connection has no tray, listener, quota client or resident worker.
           if(!owned){if(!startup)Dashboard.Open();return;}

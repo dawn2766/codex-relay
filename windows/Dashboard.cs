@@ -215,6 +215,10 @@ namespace CodexRelay {
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
       warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
       if(state.ready && state.login!="chatgpt")next="等待确认登录";
+      if(state.unavailable) {
+        next="等待配置恢复";
+        warning.Text="暂时无法确认 Codex 入口，已暂停新请求。请检查 config.toml，保存后会自动重试。";
+      }
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
       routes.IsEnabled=state.CanSelect();
       ShowMode(requested??cfg.mode);
@@ -224,6 +228,7 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
+        a.kind=="uncertain"?"送达状态未知，未重发":
         a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
@@ -263,10 +268,10 @@ namespace CodexRelay {
     }
     string Badge(Site site,bool direct) {
       if(site.disabled)return "已停用";
+      if(state.unavailable)return "等待配置";
       if(direct) {
         if(site.imported && catalog==null)return scanFailed?"检查配置":"读取中";
         if(site.imported && !catalog.sites.Any(site.Matches))return "关联已变";
-        if(!String.IsNullOrEmpty(site.secret))return "本机加密";
         return site.Source();
       }
       if(state.unlinked!=null && state.unlinked.Contains(site.id))return "关联已变";
@@ -364,7 +369,7 @@ namespace CodexRelay {
       Save(c=>PriorityList.Reorder(c.providers,ids,from,to));
     }
     void Edit(Site site) {
-      var editor=new Editor(site,cfg.providers);
+      var editor=new Editor(site,cfg.providers,site!=null && site.id==cfg.mode);
       Modal(this,editor);
       if(editor.DialogResult!=true)return;
       Save(c=>{

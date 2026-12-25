@@ -10,10 +10,11 @@ const input = createInterface({input:process.stdin,crlfDelay:Infinity})
 const quota = new Quota()
 const availability=new Availability(quota.now)
 let recentModel, recentPath
-let config, server, watcher, send, proxy, executable, last = null, stamp, current, draining=false
+let config, server, watcher, send, proxy, executable, last = null, stamp, current, recheck, draining=false
 function publish() {
   const state = {ready:server.listening, pid:process.pid,mode:config.mode,quota:quota.status(recentModel),last,
-    login:quota.login,external:config.external && !current?.waitingForInstall,imports:config.imports,paused:availability.paused(recentModel,recentPath),
+    login:quota.login,external:config.external && !current?.waitingForInstall,unavailable:config.unavailable,
+    imports:config.imports,paused:availability.paused(recentModel,recentPath),
     usable:config.usable,unlinked:config.unlinked}
   process.stdout.write(JSON.stringify(state)+'\n')
 }
@@ -21,29 +22,37 @@ function report(site,kind,code) {
   last = {site,kind,code,at:Math.floor(Date.now()/1000)}
   publish()
 }
-function configure(msg) {
+function configure(msg,confirm=false) {
   if(draining)return
+  clearTimeout(recheck)
+  const previous=stamp
   stamp=revision()
   current=msg
   let user
   try {user=loadUser()} catch {}
   const catalog=discover(user??{})
-  const external=!!msg.waitingForInstall || !user || !catalog.official || user.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix
-  const providers=external?[]:bind(msg.providers,user,catalog.sites)
+  const mismatch=!catalog.official || user?.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix
+  // Editors can truncate, replace or briefly lock config.toml. Block new
+  // dispatch immediately. Only retire after a stable, readable change.
+  const retry=!msg.waitingForInstall && mismatch && (!confirm || previous!==stamp)
+  if(retry)recheck=setTimeout(()=>configure(msg,true),400)
+  const unavailable=!msg.waitingForInstall && (retry || !stamp || !user)
+  const external=!!msg.waitingForInstall || (!unavailable && mismatch)
+  const providers=external || unavailable?[]:bind(msg.providers,user,catalog.sites)
   const imports=catalog.sites.filter(p=>!msg.providers.some(s=>s.imported && matches(p,s))).length
   const unlinked=msg.providers.filter(s=>s.imported && !catalog.sites.some(p=>matches(p,s))).map(s=>s.id)
   const mode = external?null:msg.mode
-  if (!external && !['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
+  if (!external && !unavailable && !['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
     throw new Error('invalid_mode')
-  availability.sync(providers)
+  if(!unavailable)availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
-  config = {mode,providers,usable,imports,unlinked,external,get login(){return quota.login},strictReserve:msg.strictReserve===true}
+  config = {mode,providers,usable,imports,unlinked,external,unavailable,get login(){return quota.login},strictReserve:msg.strictReserve===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
     proxy = msg.proxy
     send = transport(proxy)
   }
-  if(external) {
+  if(external || unavailable) {
     watcher?.close()
     watcher=null
   } else if (!watcher || executable!==msg.executable) {
@@ -62,7 +71,7 @@ function configure(msg) {
     active:(account,prepare,model,path)=>{
       recentModel=model
       recentPath=path
-      return prepare ? watcher.prepare(account) : watcher.active()
+      return prepare ? watcher?.prepare(account) : watcher?.active()
     },
     authorize:async account=>{
       if (!quota.verified(account)) await watcher?.refresh()
@@ -82,6 +91,7 @@ input.on('line',line=>{
       case 'configure': configure(msg); break
       case 'drain':
         draining=true
+        clearTimeout(recheck)
         current=null
         watcher?.close()
         watcher=null

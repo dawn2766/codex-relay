@@ -97,6 +97,42 @@ test('closed monitor and old account polls do not overwrite a newer reading',asy
   assert.equal(q.decision('acct'),null)
 })
 
+test('a healthy turn never waits for routine polling, and simultaneous cold starts have a bounded wait',
+  {timeout:2500},async t=>{
+  const q=new Quota(()=>5000)
+  q.configure()
+  const deferred=Promise.withResolvers()
+  let calls=0
+  const w=monitor(q,'unused',()=>{},()=>{calls++;return deferred.promise},20)
+  t.after(()=>w.close())
+  const cold=w.refresh()
+  await Promise.all([w.prepare('acct'),w.prepare('acct')])
+  assert.equal(calls,1)
+  assert.equal(q.decision('acct'),null)
+  deferred.resolve(sample(50,30,5000))
+  await cold
+  const next=Promise.withResolvers()
+  const other=monitor(q,'unused',()=>{},()=>next.promise,5000)
+  t.after(()=>other.close())
+  const polling=other.refresh()
+  await other.prepare('acct')
+  next.resolve(sample(4,20,5000))
+  await polling
+  assert.equal(q.decision('acct').reason,'reserve')
+})
+
+test('conflicting or incomplete identity invalidates approval even after a concurrent live event',()=>{
+  for(const result of [{login:'chatgpt'},{...sample(4,20,1000),accountId:'another'}]) {
+    const q=new Quota(()=>1000)
+    q.update(sample(50,30,1000))
+    const v=q.version
+    q.observeHeaders('acct','gpt-6',headers(99))
+    q.update(result,v)
+    assert.equal(q.verified('acct'),false)
+    assert.equal(q.verified('another'),false)
+  }
+})
+
 const headers=(used,reset=1200)=>({
   'x-codex-primary-used-percent':String(used),
   'x-codex-primary-window-minutes':'300',

@@ -3,6 +3,9 @@ import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import net from 'node:net'
 import https from 'node:https'
+import {PassThrough} from 'node:stream'
+import {gzipSync} from 'node:zlib'
+import {readBody} from '../src/protocol.mjs'
 import {execFileSync} from 'node:child_process'
 import {mkdtempSync,writeFileSync,readFileSync,unlinkSync,rmdirSync,existsSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -17,7 +20,8 @@ async function start(t,server,options={}) {
   await once(server,'listening')
   const open=transport('',{connectMs:2000,headerMs:2000,...options})
   t.after(()=>{open.close();server.close();for(const s of sockets)s.destroy()})
-  return (allowed,headers)=>open({url:'https://127.0.0.1:'+server.address().port,method:'POST',body:Buffer.from('test'),independent:true,allowed,headers})
+  return (allowed,headers,extra)=>open({url:'https://127.0.0.1:'+server.address().port,method:'POST',
+    body:Buffer.from('test'),independent:true,allowed,headers,...extra})
 }
 
 test('one fresh retry on handshake reset, without submitting an HTTP request',async t=>{
@@ -62,6 +66,33 @@ function localCertificate(t) {
     rmdirSync(dir)
   }
 }
+test('TLS passthrough preserves compressed bytes, original length and upload backpressure',{timeout:7000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const bytes=gzipSync('A streamed request')
+  const first=Promise.withResolvers()
+  const server=https.createServer(tls,async(req,res)=>{
+    const chunks=[]
+    for await(const chunk of req){first.resolve();chunks.push(chunk)}
+    assert.deepEqual(Buffer.concat(chunks),bytes)
+    assert.equal(req.headers['content-length'],String(bytes.length))
+    assert.equal(req.headers['content-encoding'],'gzip')
+    res.writeHead(200,{'content-encoding':'gzip','content-length':bytes.length})
+    res.end(bytes)
+  })
+  const open=await start(t,server,{ca:tls.cert})
+  const body=new PassThrough()
+  const pending=open(undefined,{'content-encoding':'gzip','content-length':String(bytes.length)},
+    {body,independent:false,passthrough:true})
+  body.write(bytes.subarray(0,4))
+  await first.promise
+  body.end(bytes.subarray(4))
+  const result=await pending
+  assert.equal(result.headers['content-encoding'],'gzip')
+  assert.equal(result.headers['content-length'],String(bytes.length))
+  assert.deepEqual(await readBody(result.stream),bytes)
+})
+
 test('local HTTPS upstream receives only the incoming User-Agent or none, with independent authentication',async t=>{
   const tls=localCertificate(t)
   if(!tls)return

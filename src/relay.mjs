@@ -4,14 +4,16 @@ import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
 import { Availability } from './availability.mjs'
 import { deliveryError } from './transport.mjs'
-import { readBody, decode, parseJSON, officialHeaders, relayBody, relayHeaders, desktopAgent, cacheKey,
-  publicHeaders, inspectStream, isInference, observeFrames } from './protocol.mjs'
+import { readBody, decode, parseJSON, officialHeaders, preparePayload, relayHeaders, desktopAgent, cacheKey,
+  publicHeaders, inspectStream, desktopRequest, isInference, observeFrames } from './protocol.mjs'
 
 const OFFICIAL = 'https://chatgpt.com/backend-api/codex'
 const failure = (res, status, reason) => {
   if (res.destroyed) return
   if (res.headersSent) { res.destroy(); return }
-  res.writeHead(status, {'content-type':'application/json','cache-control':'no-store'})
+  // Local refusals can precede the upload. Never reuse a connection with
+  // an unfinished body, especially while the entry is being removed.
+  res.writeHead(status, {'content-type':'application/json','cache-control':'no-store',connection:'close'})
   res.end(JSON.stringify({error:{type:'codex_relay_error',message:reason}}))
 }
 const rejectRelay = (r,reason) => failure(r,400,'CodexRelay: '+reason)
@@ -22,6 +24,7 @@ async function forward(res, remote, official, bytes, leader) {
   const {status,headers,stream} = remote
   res.writeHead(status,publicHeaders(headers,official))
   if (bytes) { res.end(bytes); return }
+  res.flushHeaders()
   const withHead = async function* () {
     yield* leader.head
     yield* leader.it
@@ -34,7 +37,21 @@ async function forward(res, remote, official, bytes, leader) {
 async function peek(remote,onEvent) {
   const {status,headers,stream} = remote
   if (status >= 400 || !isSSE(headers)) {
-    const bytes = await readBody(stream, status >= 400 ? 2*1024*1024 : undefined)
+    let bytes
+    if(onEvent) {
+      // Only small official JSON errors can trigger a switch. Large JSON
+      // replies, including compaction results, continue as the original stream.
+      const head=[],it=stream[Symbol.asyncIterator]()
+      let size=0
+      for (;;) {
+        const {value,done}=await it.next()
+        if(done)break
+        head.push(value)
+        size+=value.length
+        if(size>=64*1024)return {leader:{head,it}}
+      }
+      bytes=Buffer.concat(head,size)
+    } else bytes=await readBody(stream,status>=400?2*1024*1024:undefined)
     const json = parseJSON(bytes)
     return {bytes, error:status >= 400 || json?.error ? json : null, json}
   }
@@ -42,6 +59,10 @@ async function peek(remote,onEvent) {
   return {leader,error:leader.error}
 }
 function refusal(status, error, compact) {
+  // Timeouts, conflicts and server errors may follow a completed inference.
+  // A malformed success is equally ambiguous, even if the stream was empty.
+  if(status===408 || status===409 || (status>=500 && status!==501) ||
+    (status<300 && !error))return 'uncertain'
   const e = error?.response?.error ?? error?.error ?? error
   const detail=[e?.code,e?.type,e?.message].join(' ').slice(0,2048)
   if([404,405,501].includes(status) ||
@@ -52,11 +73,14 @@ function refusal(status, error, compact) {
   // A rejection can try the next site, but must not penalize shorter requests.
   if(status===413 || /context_length_exceeded|context.window.exceeded|invalid_encrypted_content|unsupported_tool|上下文长度/i.test(detail))
     return 'context'
-  if ([401,402,403,408,409,422,429].includes(status) || status >= 500 ||
-      /model.{0,100}(not|unavailable|unsupported|doesn.t)|unsupported[_ -]?model|no available|invalid[_ -]?model|rate.limit|quota|usage.limit|overloaded|不支持|无可用/i.test(detail))
+  if ([401,402,403,429].includes(status) ||
+      /^(?:model_unavailable|invalid_model|rate_limit_exceeded|insufficient_quota|usage_limit_(?:reached|exceeded))$/i.test(e?.code))
     return 'failed'
-  return 'input'
+  return status<300?'uncertain':'input'
 }
+
+const uncertain=(res,order)=>rejectRelay(res,order.join(', ')+'. Delivery uncertain. Stopped to avoid duplicate charges.')
+const hasOutput=json=>json?.output?.length || json?.usage?.total_tokens>0
 
 function rejectsCacheKey(error) {
   // Some Responses gateways use a structured validation error for HTTP 422.
@@ -91,10 +115,10 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const abort = new AbortController()
     res.once('close', () => { if (!res.writableFinished) abort.abort() })
     const signal = abort.signal
-    const raw = await readBody(req)
     const account = req.headers['chatgpt-account-id']
-    const {mode,providers,strictReserve,login,external} = settings()
+    const {mode,providers,strictReserve,login,external,unavailable} = settings()
     if(external)return disconnected(res)
+    if(unavailable)return rejectRelay(res,'Cannot read the Codex configuration. Check config.toml and retry.')
     // An API-key session can outlive a client configuration reload. Do not
     // submit its token to a ChatGPT backend or a configured intermediary.
     const modelRequest=req.method==='POST' && (path==='/responses' || path==='/responses/compact')
@@ -104,43 +128,54 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report('local','login',0)
       return rejectRelay(res,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
-    const compact = path === '/responses/compact'
-    let body
-    if (modelRequest) {
-      // Failure to parse a new wire format must never route it to a third party.
-      try { body = parseJSON(await decode(raw,req.headers['content-encoding'])) } catch {}
-    }
-    const eligible = isInference(path,req.method,req.headers,body)
+    const desktop=modelRequest && desktopRequest(req.headers)
     const auto = mode === 'auto'
-    const selected = providers.filter(p => p.key && (auto || p.id === mode))
-    // Wait for a fresh read after cold start, inactivity, or a reset. An
-    // already-running paid request is never migrated to another upstream.
-    const model=body?.model
-    if (eligible) await active(account,auto && (!!strictReserve || selected.length>0),model,path)
+    const selected = !desktop || mode==='official'?[]:
+      providers.filter(p => p.key && p.key!==req.headers.authorization.slice(7) && (auto || p.id===mode))
+    const allowedOfficial=()=>{
+      const latest=settings()
+      return !latest.external && !latest.unavailable && !['api','signedOut'].includes(latest.login)
+    }
+    const submitOfficial=(body,passthrough=true)=>send({url:OFFICIAL+suffix,method:req.method,
+      headers:officialHeaders(req.headers),body,signal,allowed:allowedOfficial,passthrough})
+
+    // No routing decision is possible. Stream both directions without parsing
+    // the transcript, changing the encoding or holding back the first event.
+    if(!desktop || mode==='official' || (auto && !strictReserve && !selected.length)) {
+      if(desktop)await active(account,false,undefined,path)
+      if(signal.aborted)return
+      const remote=await submitOfficial(req)
+      if(desktop) {
+        quota.observeHeaders(account,undefined,remote.headers)
+        report('official','http',remote.status)
+      }
+      return forward(res,remote,true)
+    }
+    // Only potential paid requests need a replayable, complete input.
+    const raw=await readBody(req)
+    let body
+    try {body=parseJSON(await decode(raw,req.headers['content-encoding']))} catch {}
+    if(signal.aborted)return
+    if(!isInference(req.headers,body))return forward(res,await submitOfficial(raw),true)
+    const {model}=body
+    await active(account,auto,model,path)
     if(signal.aborted)return
     const current=settings()
-    if(current.external)return disconnected(res)
-    if(eligible && ['api','signedOut'].includes(current.login)) {
+    if(current.external || current.unavailable)return disconnected(res)
+    if(['api','signedOut'].includes(current.login)) {
       report('local','login',0)
       return rejectRelay(res,'ChatGPT sign-in is required. Please reload after signing in.')
     }
     const decision=quota.decision(account,model)
-    if(eligible && auto && decision && strictReserve && !selected.length) {
+    if(auto && decision && strictReserve && !selected.length) {
       report('local','reserve',0)
       return rejectRelay(res,'Reserve protected. Add a working site or select official mode.')
     }
-    const official = !eligible || mode === 'official' || (auto && (!selected.length || !decision))
-
-    if (official) {
-      const allowed=()=>{
-        const latest=settings()
-        return !latest.external && !['api','signedOut'].includes(latest.login)
-      }
-      const remote = await send({url:OFFICIAL+suffix,method:req.method,
-        headers:officialHeaders(req.headers),body:raw,signal,allowed})
-      if (!eligible) return forward(res,remote,true)
+    if (auto && !decision) {
+      const remote=await submitOfficial(raw,!selected.length)
       quota.observeHeaders(account,model,remote.headers)
       report('official','http',remote.status)
+      if(!selected.length || ![200,402,403,429].includes(remote.status))return forward(res,remote,true)
       let observedLimit=false
       const first = await peek(remote,event=>{
         if(quota.observeEvent(account,model,event))changed()
@@ -154,45 +189,46 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
           }
         }
       })
-      const until = [200,402,403,429].includes(remote.status) && limitError(first.error,quota.now())
+      const until = !hasOutput(first.json) && limitError(first.error,quota.now())
       if (until) {
         if(!observedLimit)quota.denied(account,until,model)
         report('official','quota',remote.status)
       }
-      if (!until || !auto || !selected.length || !allowed() || settings().mode !== mode)
+      if (!until || !allowedOfficial() || settings().mode !== mode)
         return forward(res,remote,true,first.bytes,first.leader)
       remote.stream.destroy()
     }
 
+    return paid(req.headers,res,{mode,providers,selected,body,path,signal})
+  }
+
+  async function paid(headers,res,{mode,providers,selected,body,path,signal}) {
+    const account=headers['chatgpt-account-id']
+    const auto=mode==='auto', compact=path==='/responses/compact'
+    const {model}=body
+    if (signal.aborted)return
     if (!selected.length) return rejectRelay(res,'No independent API key available.')
     if (!await authorize(account)) {
       report('local','account',0)
       return rejectRelay(res,'Cannot verify that the desktop account is active.')
     }
-    function encode(cache) {
-      const payload=relayBody(body,compact,cache)
-      if (payload.includes(req.headers.authorization.slice(7)) ||
-          providers.some(p=>p.key?.length>=12 && payload.includes(p.key)) ||
-          (account.length >= 12 && payload.includes(account))) throw new Error('nested_credentials')
-      return payload
-    }
-    const agent=desktopAgent(req.headers,body,providers)
+    let encode
+    const agent=desktopAgent(headers,body,providers)
     const order = []
     for (const site of selected) {
       if (signal.aborted) return
       // Re-check the current allowlist before each disclosure.
       const allowed=()=>{
         const latest=settings()
-        return !latest.external && (!latest.login || (latest.login==='chatgpt' && quota.verified(account))) &&
+        return !latest.external && !latest.unavailable && (!latest.login || (latest.login==='chatgpt' && quota.verified(account))) &&
           latest.mode===mode && (!auto || !!quota.decision(account,model)) &&
           latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key)
       }
       if (!allowed())return rejectRelay(res,'Settings changed. Please retry.')
       const finish=availability.begin(site,model,path,!auto)
       if(!finish) {order.push(site.id+' (cooldown)');continue}
-      const cache=!compact && !withoutCacheKey.has(site) && cacheKey(prefix,site,body,req.headers)
-      let payload
-      try {payload=encode(cache)}
+      const cache=!compact && !withoutCacheKey.has(site) && cacheKey(prefix,site,body,headers)
+      try {encode??=preparePayload(body,compact,headers,providers)}
       catch {
         finish('cancel')
         report('local','context',0)
@@ -201,18 +237,17 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       let remote, first
       try {
         const submit=bytes=>send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent),body:bytes,signal,independent:true,allowed})
-        remote = await submit(payload)
+        remote = await submit(encode(cache))
         // Only a parameter-level rejection can negotiate this optional field.
         // Never replay a 2xx, ambiguous delivery, or partially consumed stream.
         if(cache && [400,422].includes(remote.status)) {
           first=await peek(remote)
-          if(rejectsCacheKey(first.error)) {
+          if(!hasOutput(first.json) && rejectsCacheKey(first.error)) {
             withoutCacheKey.add(site)
             if(signal.aborted){finish('cancel');return}
             if(!allowed()){finish('cancel');return rejectRelay(res,'Settings changed. Please retry.')}
             remote=first=undefined
-            payload=encode()
-            remote=await submit(payload)
+            remote=await submit(encode())
           }
         }
         if (remote.status >= 300 && remote.status < 400) {
@@ -234,21 +269,23 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         finish(signal.aborted?'cancel':unsent?'failed':'uncertain')
         if (signal.aborted) return
         const stage=unsent?'connect':remote?'response':'sent'
-        report(site.id,'connection',0)
+        report(site.id,unsent?'connection':'uncertain',0)
         order.push(site.id+' ('+stage+': '+reason+')')
-        if(!unsent) return rejectRelay(res,order.join(', ')+'. Delivery uncertain; stopped to avoid duplicate charges.')
+        if(!unsent) return uncertain(res,order)
         continue
       }
       const status = remote.status
-      const invalid = status < 200 || status >= 300 || first.error ||
-        (body.stream && !compact && !isSSE(remote.headers)) ||
-        (compact && (!Array.isArray(first.json?.output) || !first.json.output.length))
+      const streaming=body.stream===true && !compact
+      const invalid = status < 200 || status >= 300 || first.error || (streaming
+        ? !isSSE(remote.headers)
+        : !Array.isArray(first.json?.output) || (compact && !first.json.output.length))
       if (invalid) {
         remote.stream.destroy()
-        const cause=refusal(status,first.error,compact)
+        const cause=hasOutput(first.json)?'uncertain':refusal(status,first.error,compact)
         finish(cause,status,remote.headers['retry-after'])
-        report(site.id,'rejected',status)
+        report(site.id,cause==='uncertain'?'uncertain':'rejected',status)
         order.push(site.id+' ('+status+')')
+        if (cause==='uncertain') return uncertain(res,order)
         if (cause!=='input') continue
         break
       }
@@ -275,6 +312,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
   }
 
   const server = http.createServer({requestTimeout:120000,headersTimeout:15000}, (req,res) => {
+    // A reply that was active when close() ran no longer needs keep-alive.
+    res.once('finish',()=>{if(!server.listening)req.socket.end()})
     route(req,res).catch(err => {
       if (!res.destroyed) {
         if(err.code==='RELAY_ROUTE_CHANGED')return disconnected(res)

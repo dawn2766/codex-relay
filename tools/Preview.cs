@@ -9,6 +9,8 @@ using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 
 namespace CodexRelay {
+  // The preview renders the setup window without unpacking a release.
+  static class Package { public static readonly Dictionary<string,string> Files=new Dictionary<string,string>(); }
   class Preview {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr SendMessage(IntPtr window,uint msg,IntPtr type,IntPtr value);
@@ -63,8 +65,10 @@ namespace CodexRelay {
       Render(dash,"dashboard");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};
       var direct=new Dashboard(false);
+      var stored=new Site{id="Orbit",baseUrl="https://orbit.example.com/v1"};
+      stored.Protect("demo-only");
       direct.Render(new Settings{mode="auto",providers=new List<Site>{
-        cfg.providers[0],new Site{id="Orbit",baseUrl="https://orbit.example.com/v1",secret="demo"},
+        cfg.providers[0],stored,
         cfg.providers[2]}},new State{detached=true},new Discovery{provider="North",sites=catalog.sites});
       Render(direct,"direct");
       Render(new ImportDialog(catalog,new List<Site>()),"import");

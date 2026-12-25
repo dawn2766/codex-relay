@@ -10,7 +10,7 @@ import {basename,dirname,join} from 'node:path'
 import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import {createRelay} from '../src/relay.mjs'
-import {decode} from '../src/protocol.mjs'
+import {decode,readBody} from '../src/protocol.mjs'
 import {Quota} from '../src/quota.mjs'
 
 const prefix='/'+randomBytes(16).toString('hex')+'/codex'
@@ -25,7 +25,8 @@ async function send(req) {
   const {hostname,pathname}=new URL(req.url)
   if (pathname.endsWith('/models')) return mock(200,{models:[]})
   if (!pathname.endsWith('/responses')) return mock(404,{})
-  const body=JSON.parse(await decode(req.body,req.headers['content-encoding']))
+  const bytes=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
+  const body=JSON.parse(await decode(bytes,req.headers['content-encoding']))
   const text=JSON.stringify(body.input)
   targets.push(hostname)
   if (hostname==='chatgpt.com') {
