@@ -41,10 +41,10 @@ namespace CodexRelay {
         Regex.IsMatch(baseUrl,@"^https://[a-z0-9.-]+\.[a-z]{2,}(:[0-9]+)?(/[a-z0-9/_.~-]*)?$",RegexOptions.IgnoreCase)
         && !baseUrl.EndsWith("/responses") && !baseUrl.Contains("..");
     }
-    public string Source() {
+    public string Source(bool? available=null) {
       if(disabled)return "已停用";
-      if(inline)return "配置文件";
-      if(ReadKey()=="")return "缺少密钥";
+      if(inline)return available==false?"检查配置":"配置文件";
+      if(!(available??(ReadKey()!="")))return "缺少密钥";
       return !String.IsNullOrEmpty(secret)?"本机加密":"环境变量";
     }
   }
@@ -75,21 +75,18 @@ namespace CodexRelay {
     public bool scoped;
     public int[] triggered;
   }
-  public class Activity { public string site,kind,stage,reason; public int code; public long at; }
+  public class Activity { public string site,kind; public int code; public long at; }
   public class Pause {public string id; public long until;}
-  public class Usage {public string id; public long input,output,count,requests;}
   public class State {
     public bool ready,listening,desktop,external,detached;
-    public int pid,controller;
+    public int pid,controller,imports;
     public string mode,phase;
     public string login;
-    public Activity[] incidents;
     public Activity last;
     public Quota quota;
-    public long connected;
     public string[] usable;
     public Pause[] paused;
-    public Usage[] totals;
+    public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && login=="chatgpt";}
   }
   public class Discovery {
     public List<Site> sites;
@@ -97,21 +94,30 @@ namespace CodexRelay {
     public int omitted;
     public const string ProviderHelp="请先将 Codex 默认服务商设为 OpenAI。直接选择第三方会跳过 Relay，已添加的站点可以保留。";
     public const string LoginHelp="请先在 Codex 中使用 ChatGPT 登录。API Key 登录无法使用订阅，Relay 不会替你切换账号。";
-    public string Warning(Settings cfg,string text) {
-      if(!official)return ProviderHelp;
-      string endpoint="http://127.0.0.1:"+cfg.port+cfg.prefix;
-      if(!custom || !Regex.IsMatch(text.TrimStart('\uFEFF'),
-          "(?m)^[ \\t]*openai_base_url[ \\t]*=[ \\t]*[\"']"+Regex.Escape(endpoint)+"[\"'][ \\t]*(?:#.*)?\\r?$"))
-        return "本机入口未接入。请确认当前入口后重新接入。";
-      return "";
+  }
+  // Auto-reset events carry no data. Always re-read the latest atomically
+  // replaced file, even if several writes were coalesced into one signal.
+  sealed class Notification : IDisposable {
+    readonly EventWaitHandle handle;
+    readonly RegisteredWaitHandle wait;
+    public Notification(string name,Action changed) {
+      handle=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+name);
+      wait=ThreadPool.RegisterWaitForSingleObject(handle,(s,t)=>{
+        try {changed();} catch(InvalidOperationException) { /* dispatcher closed */ }
+      },null,Timeout.Infinite,false);
     }
+    public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.2.0";
+    public const string Version="1.3.0";
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");
+#if RELAY_TEST
+    public static readonly string Scope=@"Local\CodexRelay.Test."+Path.GetFileName(Root.TrimEnd('\\'));
+#else
     public static readonly string Scope=@"Local\CodexRelay."+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+#endif
     public static string CodexConfig {
       get {
         string dir=Environment.GetEnvironmentVariable("CODEX_HOME");
@@ -121,8 +127,12 @@ namespace CodexRelay {
     public static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}}
     public static string Serialize(object value) {return new JavaScriptSerializer().Serialize(value);}
     public static T Parse<T>(string data) {return new JavaScriptSerializer().Deserialize<T>(data);}
+    public static T Read<T>(string path) {
+      using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+      using(var reader=new StreamReader(file,Encoding.UTF8))return Parse<T>(reader.ReadToEnd());
+    }
     public static Settings Load() {
-      var settings=Parse<Settings>(File.ReadAllText(Config,Encoding.UTF8));
+      var settings=Read<Settings>(Config);
       settings.Validate();
       return settings;
     }
@@ -134,20 +144,37 @@ namespace CodexRelay {
         else File.Move(tmp,path);
       } finally {if(File.Exists(tmp))File.Delete(tmp);}
     }
-    public static void Signal(string suffix) {
-      using(var e=new EventWaitHandle(false,EventResetMode.AutoReset,Scope+suffix))e.Set();
+    public static bool Signal(string suffix) {
+      EventWaitHandle e;
+      if(!EventWaitHandle.TryOpenExisting(Scope+suffix,out e))return false;
+      using(e)return e.Set();
     }
-    public static Settings Change(Action<Settings> edit) {
+    public static void SelectMode(string id) {
+      Change(cfg=>{
+        var state=Read<State>(Status);
+        if(!state.CanSelect() || !Entry.Owned(cfg))
+          throw new IOException("Relay 尚未接入，请先检查 ChatGPT 登录和默认服务商。");
+        if(id!="auto" && id!="official" && (state.usable==null || !state.usable.Contains(id) ||
+             !cfg.providers.Any(p=>p.id==id && !p.disabled)))
+          throw new IOException("站点已停用或密钥不可用，请刷新后重试。");
+        cfg.mode=id;
+      });
+    }
+    public static void Change(Action<Settings> edit) {
       using(var m=new Mutex(false,Scope+".settings")) {
-        try {if(!m.WaitOne(3000))throw new IOException("设置正忙，请稍后重试。");}
+        try {if(!m.WaitOne(150))throw new IOException("设置正忙，请稍后重试。");}
         catch(AbandonedMutexException){}
         try {
           var cfg=Load();
           edit(cfg);
           cfg.Validate();
-          Atomic(Config,Serialize(cfg));
-          Signal(".configure");
-          return cfg;
+          EventWaitHandle changed;
+          if(!EventWaitHandle.TryOpenExisting(Scope+".configure",out changed))
+            throw new IOException("托盘服务未运行，请重新打开 Codex Relay。");
+          using(changed) {
+            Atomic(Config,Serialize(cfg));
+            changed.Set();
+          }
         } finally {m.ReleaseMutex();}
       }
     }

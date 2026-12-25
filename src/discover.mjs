@@ -49,15 +49,14 @@ export function discover(config) {
 
 // Only an approved id + origin + path + credential source can be used.
 // Changing endpoints in config.toml never transfers an old credential.
-export function bind(entries,read=loadUser) {
-  let config={}, available=[]
-  if (entries.some(s=>s.imported)) {
-    try { config=read(); available=discover(config).sites } catch {}
-  }
+export function matches(p,s) {
+  return p.id===s.id && p.baseUrl===s.baseUrl && p.envKey===s.envKey && p.inline===!!s.inline
+}
+export function bind(entries,config={},available=discover(config).sites) {
   return parseProviders(entries.map(s=>{
     if(s.disabled)return {...s,key:''}
     if(!s.imported)return s
-    const match=available.find(p=>p.id===s.id && p.baseUrl===s.baseUrl && p.envKey===s.envKey && p.inline===!!s.inline)
+    const match=available.find(p=>matches(p,s))
     const key=!match?'':match.inline?config.model_providers[s.id].experimental_bearer_token:s.key
     return {...s,key}
   }))

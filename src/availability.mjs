@@ -1,24 +1,3 @@
-// Totals are volatile. Distinguish accepted responses from metered ones
-// because a provider may omit usage or a stream may end prematurely.
-export class Usage extends Map {
-  accepted(id) {
-    const row=this.get(id)??{id,input:0,output:0,count:0,requests:0}
-    row.requests++
-    this.set(id,row)
-  }
-  add(id,info) {
-    const row=this.get(id)
-    const input=info?.input_tokens??info?.prompt_tokens
-    const output=info?.output_tokens??info?.completion_tokens
-    if(!row || row.count>=row.requests ||
-       ![input,output].every(n=>Number.isSafeInteger(n) && n>=0 && n<1e9))return false
-    row.input+=input
-    row.output+=output
-    row.count++
-    return true
-  }
-}
-
 // All state belongs to one worker. Probe a recovering route with one real
 // request only. Never make synthetic inferences or persist a key or model.
 export class Availability {

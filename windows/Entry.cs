@@ -48,6 +48,9 @@ namespace CodexRelay {
       var text=Read(PathFor(cfg));
       return SetRoute(text,cfg,true)!=text;
     }
+    public static bool ShouldStart(Settings cfg,string root) {
+      return Owned(cfg) || File.Exists(Path.Combine(root,"resume-on-start"));
+    }
     public static bool Detach(Settings cfg,string root,bool resume) {
       string path=PathFor(cfg),old=Read(path),next=SetRoute(old,cfg,true);
       string marker=Path.Combine(root,"resume-on-start");
@@ -61,10 +64,6 @@ namespace CodexRelay {
         if(Local.Run(exe,"login status",15).IndexOf("Logged in using ChatGPT",StringComparison.OrdinalIgnoreCase)>=0)return;
       }catch(IOException){}
       throw new IOException(Discovery.LoginHelp);
-    }
-    public static void ValidateMode(Settings cfg) {
-      if(!Owned(cfg) || !Local.Scan(cfg.node,Local.Root).official)throw new IOException(Discovery.ProviderHelp);
-      CheckLogin(File.Exists(cfg.executable)?cfg.executable:Local.FindCodex());
     }
     public static void Connect(Settings cfg,string root) {
       if(!String.Equals(PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))

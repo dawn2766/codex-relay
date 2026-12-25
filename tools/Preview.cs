@@ -51,14 +51,14 @@ namespace CodexRelay {
         new Site{id="Studio",baseUrl="https://studio.example.org/v1",disabled=true}
       }};
       var now=DateTime.Today.AddHours(10).AddMinutes(24);
-      var snapshot=new State{ready=true,login="chatgpt",phase="running",usable=new[]{"North","Orbit"},
+      var snapshot=new State{ready=true,mode="auto",login="chatgpt",phase="running",usable=new[]{"North","Orbit"},
         last=new Activity{at=new DateTimeOffset(now).ToUnixTimeSeconds(),kind="http",site="official",code=200},
         quota=new Quota {updated=new DateTimeOffset(now).ToUnixTimeSeconds(),windows=new[]{
           new Period{mins=300,used=28,reset=new DateTimeOffset(now.AddDays(1).AddHours(3)).ToUnixTimeSeconds()},
           new Period{mins=10080,used=43,reset=new DateTimeOffset(now.AddDays(4)).ToUnixTimeSeconds()}
         }}
       };
-      var dash=new Dashboard(null,false);
+      var dash=new Dashboard(false);
       dash.Render(cfg,snapshot);
       Render(dash,"dashboard");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};

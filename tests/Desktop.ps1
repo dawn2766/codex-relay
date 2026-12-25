@@ -4,12 +4,31 @@ $root=Split-Path -Parent $PSScriptRoot
 $base=(Resolve-Path -LiteralPath $TestDirectory).Path
 if (Get-ChildItem -LiteralPath $base -Force) {throw 'Test folder must be empty'}
 $compiler=Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
+$arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
+  "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
+  "/resource:$root\assets\relay.png,Mark.png")
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard') {
+  $arguments+=Join-Path $root "windows\$class.cs"
+}
 $exe=Join-Path $base 'TestHost.exe'
-& $compiler /nologo /optimize+ /codepage:65001 /target:exe /main:CodexRelay.DesktopTest "/out:$exe" (Join-Path $PSScriptRoot 'DesktopHost.cs') (Join-Path $root 'windows\Host.cs') (Join-Path $root 'windows\Entry.cs') (Join-Path $root 'windows\Gateway.cs') (Join-Path $root 'windows\ShellIcons.cs') (Join-Path $root 'windows\Models.cs')
+& $compiler /main:CodexRelay.DesktopTest "/out:$exe" @arguments (Join-Path $PSScriptRoot 'DesktopHost.cs') (Join-Path $PSScriptRoot 'ModeTest.cs')
 if($LASTEXITCODE){throw 'Desktop test compilation failed'}
 $src=Join-Path $base 'src'
 [void](New-Item -ItemType Directory -Path $src)
 Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.mjs' | Copy-Item -Destination $src
+# The running controller, panel and worker use their real IPC. Substitute only
+# the remote transport so a request can never leave this fixture.
+[IO.File]::WriteAllText((Join-Path $src 'transport.mjs'),@'
+import {Readable} from 'node:stream'
+export function deliveryError(){return {unsent:false,reason:'network'}}
+export function transport(){
+  return async req=>({
+    status:200,headers:{'content-type':'application/json'},
+    stream:Readable.from([Buffer.from(JSON.stringify(new URL(req.url).hostname))])
+  })
+}
+'@)
 Copy-Item -LiteralPath (Join-Path $root 'node_modules\smol-toml\dist\index.cjs') -Destination (Join-Path $src 'toml.cjs')
 $socket=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $socket.Start();$port=$socket.LocalEndpoint.Port;$socket.Stop()
@@ -20,10 +39,7 @@ $env:CODEX_HOME=$base
 if($LASTEXITCODE){throw 'Desktop tests failed'}
 
 $sortTest=Join-Path $base 'PriorityTest.exe'
-$wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
-& $compiler /nologo /optimize+ /codepage:65001 /target:exe /main:CodexRelay.PriorityTest "/out:$sortTest" `
-  "/r:$wpf\WindowsBase.dll" "/r:$wpf\PresentationFramework.dll" "/r:$wpf\PresentationCore.dll" /r:System.Xaml.dll `
-  (Join-Path $root 'windows\Ui.cs') (Join-Path $root 'windows\Reorder.cs') (Join-Path $root 'windows\ShellIcons.cs') (Join-Path $root 'windows\Models.cs') (Join-Path $PSScriptRoot 'PriorityTest.cs')
+& $compiler /main:CodexRelay.PriorityTest "/out:$sortTest" @arguments (Join-Path $PSScriptRoot 'PriorityTest.cs')
 if($LASTEXITCODE){throw 'Priority test compilation failed'}
 & $sortTest
 if($LASTEXITCODE){throw 'Priority tests failed'}

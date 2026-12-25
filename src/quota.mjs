@@ -44,7 +44,7 @@ export function readLimits(executable) {
       } else if(msg.id===3)finish({...msg.result,login:'chatgpt'})
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.2.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.3.0'}})
   })
 }
 
@@ -166,7 +166,12 @@ export class Quota {
       }
     }
     const r = result.rateLimitsByLimitId?.codex ?? result.rateLimits
-    if (!result.accountId || !r || (r.limitId && r.limitId !== 'codex')) return
+    if (!result.accountId || !r || (r.limitId && r.limitId !== 'codex')) {
+      // Knowing the sign-in method alone does not establish that this is
+      // still the same account. Do not spend against a previous identity.
+      if(result.login && atVersion===this.version)this.switchAccount('')
+      return
+    }
     if(atVersion!==this.version && result.accountId!==this.account)return
     this.switchAccount(result.accountId)
     this.login='chatgpt'
@@ -261,7 +266,8 @@ export function monitor(quota, executable, notify, read=readLimits) {
     const now = quota.now()
     // Do not keep starting app servers all week while the PC is idle.
     // An expired snapshot will go to official inference first on return.
-    if (now-lastUse >= 600) return
+    if (now-lastUse >= 600 || quota.login==='api' || quota.login==='signedOut') return
+    if (!quota.verified(quota.account) && now>=last && now-last<60) return
     if (needsRefresh(now,quota.account,false)) refresh()
   }
   function needsRefresh(now,account,foreground) {

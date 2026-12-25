@@ -1,6 +1,5 @@
 using System;
 using System.Diagnostics;
-using System.Drawing;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -14,27 +13,35 @@ namespace CodexRelay {
     readonly Lifetime policy;
     readonly double probeSeconds;
     readonly Func<bool> detect;
+    readonly Func<string> findCodex;
     readonly int self=Process.GetCurrentProcess().Id;
     readonly Gateway gate;
+    readonly Notification changes;
     Settings cfg;
     Process child;
     State state=new State();
     int failures;
-    string pipe,proxy,published;
-    DateTime retry,heard,nextProbe,nextConfigCheck,stamp;
-    bool closing,desktop,detached,waitingForInstall;
+    string pipe,proxy,published,resolvedCodex;
+    DateTime retry,heard,nextProbe,nextConfigCheck,nextLookup,stamp;
+    bool closing,desktop,detached,waitingForInstall,locating;
     public bool Retiring {get;private set;}
     public bool Drained {get{return Retiring && !desktop && gate.Connections==0;}}
     public bool Detached {get{return detached;}}
+    public bool InUse {get{return gate.Connections!=0;}}
     public State Current {get{return state;}}
     public Settings Config {get{return cfg;}}
-    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=3,bool installing=false) {
+    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=3,bool installing=false,Func<string> lookup=null) {
       policy=new Lifetime(drainSeconds);
       this.probeSeconds=probeSeconds;
       dispatcher=control;
       detect=detector;
+      findCodex=lookup??Local.FindCodex;
       cfg=Local.Load();
       gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>Tick(true))));
+      changes=new Notification(".configure",()=>dispatcher.BeginInvoke(new Action(()=>{
+        Reload();
+        if(!closing && child==null && !Retiring)Tick(true);
+      })));
       if(!String.IsNullOrEmpty(cfg.configPath)) {
         detached=true;
         try {
@@ -54,7 +61,7 @@ namespace CodexRelay {
       Configure();Publish();
     }
     public void Resume() {
-      if(!File.Exists(cfg.executable))cfg.executable=Local.FindCodex();
+      if(!File.Exists(cfg.executable))cfg.executable=resolvedCodex=findCodex();
       Entry.Connect(cfg,Local.Root);
       waitingForInstall=false;detached=false;Retiring=false;
       Refresh();
@@ -80,13 +87,16 @@ namespace CodexRelay {
       if(closing)return;
       string phase=state.ready?(desktop||cfg.alwaysOn?"running":gate.Connections>0?"serving":"cooldown"):
         child!=null?"starting":failures>0?"retry":"sleep";
-      if(!force && published!=null && state.phase==phase && state.desktop==desktop && state.mode==cfg.mode)return;
-      state.controller=self;state.listening=true;state.desktop=desktop;state.mode=cfg.mode;
+      if(!force && published!=null && state.phase==phase && state.desktop==desktop && state.detached==detached)return;
+      // state.mode is the worker's acknowledgement, not the requested setting.
+      state.controller=self;state.listening=true;state.desktop=desktop;
       state.detached=detached;
       state.phase=phase;
       var json=Local.Serialize(state);
       if(json==published)return;
-      try {Local.Atomic(Local.Status,json);published=json;} catch(IOException){published=null;}
+      try {Local.Atomic(Local.Status,json);published=json;Local.Signal(".published");}
+      catch(IOException){published=null;}
+      catch(UnauthorizedAccessException){published=null;}
     }
     void Write(object obj) {
       if(child==null)return;
@@ -96,10 +106,22 @@ namespace CodexRelay {
         child.StandardInput.BaseStream.Flush();
       }catch {StopWorker();}
     }
+    // Store app upgrades change the CLI path. A failed discovery must not
+    // block the tray or start another PowerShell process on every click.
+    async void LocateCodex() {
+      if(locating || DateTime.UtcNow<nextLookup)return;
+      locating=true;
+      try {
+        resolvedCodex=await System.Threading.Tasks.Task.Run(findCodex);
+        if(!closing && !File.Exists(cfg.executable))Configure();
+      } catch {nextLookup=DateTime.UtcNow.AddSeconds(60);}
+      finally {locating=false;}
+    }
     void Configure() {
       if(child==null)return;
       if(!File.Exists(cfg.executable)) {
-        try {cfg.executable=Local.FindCodex();} catch {}
+        if(File.Exists(resolvedCodex))cfg.executable=resolvedCodex;
+        else LocateCodex();
       }
       proxy=Proxy();
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
@@ -111,6 +133,7 @@ namespace CodexRelay {
         cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,providers=sites});
     }
     public void Reload() {
+      if(closing)return;
       try {
         cfg=Local.Load();
         if(waitingForInstall && Entry.Owned(cfg)){waitingForInstall=false;detached=false;}
@@ -125,7 +148,9 @@ namespace CodexRelay {
       gate.Target=null;
       var proc=child;
       child=null;
-      state.ready=false;state.pid=0;state.usable=null;state.totals=null;state.paused=null;
+      // Keep only the last known availability flags while idle. A new worker
+      // reloads credentials and verifies the active account before dispatch.
+      state.ready=false;state.pid=0;state.paused=null;state.mode=null;
       if(proc!=null) {
         try {
           proc.StandardInput.Close();
@@ -152,7 +177,6 @@ namespace CodexRelay {
               heard=DateTime.UtcNow;
               failures=0;
               if(update.last==null)update.last=state.last;
-              if(update.connected==0)update.connected=state.connected;
               state=update;
               if(!detached && (state.external || state.login=="api" || state.login=="signedOut")) {
                 try {Suspend(false,false);} catch {detached=true;Configure();}
@@ -189,13 +213,16 @@ namespace CodexRelay {
         StartWorker();
       } else if(child!=null && now>=nextConfigCheck) {
         nextConfigCheck=now.AddSeconds(4);
-        if(proxy!=Proxy() || stamp!=File.GetLastWriteTimeUtc(Local.CodexConfig) || !File.Exists(cfg.executable))Configure();
-        else if((now-heard).TotalSeconds>=12)Write(new {command="ping"});
+        if(proxy!=Proxy() || stamp!=File.GetLastWriteTimeUtc(Local.CodexConfig))Configure();
+        else {
+          if(!File.Exists(cfg.executable))LocateCodex();
+          if((now-heard).TotalSeconds>=12)Write(new {command="ping"});
+        }
       }
       Publish(false);
     }
     public void Dispose() {
-      closing=true;gate.Dispose();StopWorker();
+      closing=true;changes.Dispose();gate.Dispose();StopWorker();
       try {File.Delete(Local.Status);} catch {}
     }
   }
@@ -230,14 +257,13 @@ namespace CodexRelay {
       return false;
     }
     static void ShowPanel() {
-      Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--panel"){UseShellExecute=false,WorkingDirectory=Local.Root});
+      if(Local.Signal(".activate"))return;
+      Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--panel"){UseShellExecute=false,WorkingDirectory=Local.Root}).Dispose();
     }
-    static async void ChangeMode(Host host,string mode) {
+    static void ChangeMode(Host host,string mode) {
       if(host.Detached)return;
-      try {
-        await System.Threading.Tasks.Task.Run(()=>Entry.ValidateMode(host.Config));
-        if(!host.Detached)Local.Change(cfg=>cfg.mode=mode);
-      } catch(Exception e) {
+      try {Local.SelectMode(mode);}
+      catch(Exception e) {
         Local.Signal(".refresh");
         MessageBox.Show(e is IOException?e.Message:"请检查登录和配置。","Codex Relay");
       }
@@ -263,19 +289,22 @@ namespace CodexRelay {
         return;
       }
       Action<string,string,bool> item=(id,title,enabled)=>{
-        var entry=new ToolStripMenuItem(title){Checked=host.Config.mode==id,Enabled=enabled && host.Current.login=="chatgpt" && host.Current.ready};
+        var entry=new ToolStripMenuItem(title){Checked=(host.Current.mode??host.Config.mode)==id,Enabled=enabled && host.Current.CanSelect()};
         entry.Click+=(s,e)=>ChangeMode(host,id);
         menu.Items.Add(entry);
       };
       item("auto","自动 · 官方优先",true);
       item("official","仅官方",true);
       foreach(var p in host.Config.providers) {
-        bool ok=host.Current.usable!=null?host.Current.usable.Contains(p.id):!p.disabled && (p.inline||p.ReadKey()!="");
+        bool ok=host.Current.usable!=null && host.Current.usable.Contains(p.id);
         item(p.id,"固定使用 "+p.id,ok);
       }
       menu.Items.Add(new ToolStripSeparator());
       var follow=new ToolStripMenuItem("跟随 Codex"){Checked=!host.Config.alwaysOn};
-      follow.Click+=(s,e)=>Local.Change(cfg=>cfg.alwaysOn=!cfg.alwaysOn);
+      follow.Click+=(s,e)=>{
+        try {Local.Change(cfg=>cfg.alwaysOn=!cfg.alwaysOn);}
+        catch {MessageBox.Show("无法保存设置，请稍后重试。","Codex Relay");}
+      };
       menu.Items.Add(follow);
       menu.Items.Add("刷新额度与密钥",null,(s,e)=>host.Refresh());
       menu.Items.Add(new ToolStripSeparator());
@@ -303,10 +332,10 @@ namespace CodexRelay {
       using(var mutex=new Mutex(true,Local.Scope,out created)) {
         if(!created){if(!args.Contains("--startup"))ShowPanel();return;}
         try {
+          if(args.Contains("--startup") && !args.Contains("--installing") && !Entry.ShouldStart(Local.Load(),Local.Root))return;
           using(var stop=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".stop"))
           using(var official=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".official"))
           using(var refresh=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".refresh"))
-          using(var configure=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".configure"))
           using(var retire=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".retire"))
           using(var resume=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".resume"))
           using(var control=new Control())
@@ -319,11 +348,10 @@ namespace CodexRelay {
               menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
               tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)ShowPanel();};
               timer.Tick+=(s,e)=>{
-                if(stop.WaitOne(0)){Application.ExitThread();return;}
+                if(stop.WaitOne(0) && !host.InUse){Application.ExitThread();return;}
                 if(retire.WaitOne(0))Retire(host,false);
                 if(resume.WaitOne(0))Resume(host);
                 if(official.WaitOne(0))ChangeMode(host,"official");
-                if(configure.WaitOne(0))host.Reload();
                 if(refresh.WaitOne(0))host.Refresh();
                 host.Tick(false);
                 if(host.Drained){Application.ExitThread();return;}

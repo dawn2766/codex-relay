@@ -38,8 +38,10 @@ const url='http://127.0.0.1:'+httpd.address().port
 const config=join(dir,'config.toml')
 writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n')
 writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
+const env={...process.env,CODEX_HOME:dir}
+for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])delete env[key]
 const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
-  {env:{...process.env,CODEX_HOME:dir},cwd:dir,windowsHide:true,timeout:50000,stdio:['pipe','pipe','ignore']})
+  {env,cwd:dir,windowsHide:true,timeout:50000,stdio:['pipe','pipe','ignore']})
 const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
 const start={model:'gpt-6.3-astra',cwd:dir,approvalPolicy:'never',sandbox:'read-only'}
 const ask=id=>rpc('turn/start',20+calls.length,{threadId:id,input:[{type:'text',text:'test'}]})

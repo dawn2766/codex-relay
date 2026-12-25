@@ -9,7 +9,6 @@ using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace CodexRelay {
-  static class Dashboard {public static void Open(){throw new Exception("no test UI");}}
   static class DesktopTest {
     static Host host;
     static void Check(bool ok,string label) {
@@ -37,6 +36,7 @@ namespace CodexRelay {
     }
     [STAThread] static int Main(string[] args) {
       if(args.Length>0 && args[0]=="login") {
+        File.AppendAllText(Path.Combine(Local.Root,"login-count"),"1");
         Console.WriteLine(File.Exists(Path.Combine(Local.Root,"api"))?"Logged in using API key":"Logged in using ChatGPT");
         return 0;
       }
@@ -103,6 +103,12 @@ namespace CodexRelay {
             host.Config.alwaysOn=false;
             Wait(()=>host.Current.pid==0);
             Check(host.Current.phase=="sleep","follow mode restored");
+            Local.Atomic(Local.CodexConfig,Entry.SetRoute("",host.Config,false));
+            Local.SelectMode("official");
+            Wait(()=>host.Current.CanSelect() && host.Current.mode=="official");
+            Check(host.Current.ready,"a mode selection wakes a previously verified idle worker");
+            Local.SelectMode("auto");
+            Wait(()=>host.Current.mode=="auto");
             var cfg=host.Config;
             cfg.configPath=Local.CodexConfig;
             Local.Atomic(Local.Config,Local.Serialize(cfg));
@@ -130,6 +136,9 @@ namespace CodexRelay {
             Wait(()=>host.Detached && host.Current.login=="api");
             Check(!Entry.Owned(host.Config) && host.Current.quota.updated==0,"API login detaches and clears subscription data");
             bool refused=false;
+            try {Local.SelectMode("official");}catch(IOException){refused=true;}
+            Check(refused && Local.Load().mode=="auto","mode selection cannot enable a subscription in API mode");
+            refused=false;
             try {host.Resume();}catch(IOException){refused=true;}
             Check(refused && !Entry.Owned(host.Config),"unverified login cannot re-enable subscription");
             File.Delete(api);
@@ -143,6 +152,25 @@ namespace CodexRelay {
             Check(!Entry.Owned(host.Config) && Entry.Read(Local.CodexConfig).Contains("'north'"),"external provider preserved after detachment");
             host.Suspend(true,false);
             Check(!File.Exists(Path.Combine(Local.Root,"resume-on-start")),"permanent removal never reattaches");
+          }
+          var settings=Local.Load();
+          settings.fiveHourReserve=5;
+          var site=new Site{id="north",baseUrl="https://north.example.com/v1"};
+          site.Protect("test-only");
+          settings.providers.Add(site);
+          var currentExe=settings.executable;
+          settings.executable=Path.Combine(Local.Root,"prior-app-version.exe");
+          Local.Atomic(Local.Config,Local.Serialize(settings));
+          Local.Atomic(Local.CodexConfig,Entry.SetRoute("model_provider = 'openai'\n",settings,false));
+          int lookups=0;
+          using(host=new Host(control,()=>true,lookup:()=>{
+            Interlocked.Increment(ref lookups);
+            Thread.Sleep(350);
+            return currentExe;
+          })) {
+            Wait(()=>host.Current.CanSelect() && host.Current.quota.reason=="reserve");
+            ModeTest.Run();
+            Check(lookups==1 && host.Config.executable==currentExe,"resolve the updated desktop path once across all selections");
           }
         }
         return 0;

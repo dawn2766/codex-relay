@@ -1,71 +1,58 @@
 import {createInterface} from 'node:readline'
 import {createRelay} from './relay.mjs'
 import {Quota,monitor} from './quota.mjs'
-import {bind,loadUser} from './discover.mjs'
+import {bind,discover,loadUser,matches} from './discover.mjs'
 import {transport} from './transport.mjs'
-import {Availability,Usage} from './availability.mjs'
+import {Availability} from './availability.mjs'
 
 // Control plane is the parent process's anonymous pipe, never an HTTP endpoint.
 const input = createInterface({input:process.stdin,crlfDelay:Infinity})
 const quota = new Quota()
 const availability=new Availability(quota.now)
-const totals=new Usage()
-const incidents=[]
 let recentModel, recentPath
-let config, server, watcher, send, proxy, executable, last = null, connected = 0
+let config, server, watcher, send, proxy, executable, last = null
 function publish() {
-  const state = {ready:!!server?.listening, pid:process.pid,mode:config?.mode,quota:quota.status(recentModel),last,connected,
-    login:quota.login,external:config?.external,paused:availability.paused(recentModel,recentPath),totals:[...totals.values()],incidents,
-    usable:config?.providers.filter(s=>s.key).map(s=>s.id)}
+  const state = {ready:server.listening, pid:process.pid,mode:config.mode,quota:quota.status(recentModel),last,
+    login:quota.login,external:config.external,imports:config.imports,paused:availability.paused(recentModel,recentPath),
+    usable:config.usable}
   process.stdout.write(JSON.stringify(state)+'\n')
 }
-function usage(site,info) {
-  if(!config.providers.some(p=>p.id===site.id && p.baseUrl===site.baseUrl))return
-  if(totals.add(site.id,info))publish()
-}
-function report(site,kind,code,detail) {
-  if(kind==='http' && config.providers.some(p=>p.id===site))totals.accepted(site)
-  last = {site,kind,code,at:Math.floor(Date.now()/1000),...detail}
-  if(detail) {
-    incidents.unshift(last)
-    incidents.length=Math.min(incidents.length,6)
-  }
+function report(site,kind,code) {
+  last = {site,kind,code,at:Math.floor(Date.now()/1000)}
   publish()
 }
 function configure(msg) {
-  let user,external=true
-  try {
-    user=loadUser()
-    external=(user.model_provider??'openai')!=='openai' ||
-      !!user.openai_base_url && user.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix
-  }catch{}
-  const providers = bind(msg.providers,()=>user??{})
+  let user
+  try {user=loadUser()} catch {}
+  const catalog=discover(user??{})
+  const external=!user || !catalog.official || (catalog.custom &&
+    user.openai_base_url!=='http://127.0.0.1:'+msg.port+msg.prefix)
+  const providers=bind(msg.providers,user,catalog.sites)
+  const imports=catalog.sites.filter(p=>!msg.providers.some(s=>s.imported && matches(p,s))).length
   const mode = external?'official':msg.mode
   if (!['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
     throw new Error('invalid_mode')
-  for(const old of config?.providers??[]) {
-    if(!providers.some(p=>p.id===old.id && p.baseUrl===old.baseUrl))totals.delete(old.id)
-  }
   availability.sync(providers)
-  config = {mode,providers,external,get login(){return quota.login},strictReserve:msg.strictReserve===true}
+  const usable=providers.filter(p=>p.key).map(p=>p.id)
+  config = {mode,providers,usable,imports,external,get login(){return quota.login},strictReserve:msg.strictReserve===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
     proxy = msg.proxy
     send = transport(proxy)
   }
-  if (executable!==msg.executable) {
+  if (!watcher || executable!==msg.executable) {
     watcher?.close()
     executable=msg.executable
     watcher = monitor(quota,executable,publish)
+    if(server)watcher.refresh()
   }
   if (server) return publish()
   const prefix = msg.prefix
   server = createRelay({prefix,bridgePort:msg.pipe?msg.port:undefined,quota,settings:()=>config,send:req=>send(req),report,
-    changed:publish,availability,usage,
+    changed:publish,availability,
     active:(account,prepare,model,path)=>{
       recentModel=model
       recentPath=path
-      connected = Math.floor(Date.now()/1000)
       return prepare ? watcher.prepare(account) : watcher.active()
     },
     authorize:async account=>{

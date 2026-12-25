@@ -1,9 +1,8 @@
 using System;
-using System.Diagnostics;
-using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -23,25 +22,22 @@ namespace CodexRelay {
     readonly Button refresh,follow,resume;
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
-    readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(1)};
-    readonly EventWaitHandle activate;
-    EventWaitHandle shutdown;
-    DateTime lastSettings,lastStatus,lastSources;
-    string gaugeStamp,uiStamp,routeWarning="";
-    Button import;
-    bool busy;
+    readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
+    readonly Button import;
+    DateTime lastSettings,lastStatus;
+    string gaugeStamp,uiStamp,requested,shownMode;
+    bool saving,closeAfterSave;
+    readonly Notification published,activate,shutdown;
     public static void Open() {
       bool created;
-      using(var show=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".activate"))
       using(var mutex=new Mutex(true,Local.Scope+".panel",out created)) {
-        if(!created){show.Set();return;}
+        if(!created){Local.Signal(".activate");return;}
         var app=new Application();
-        try {app.Run(new Dashboard(show,true));}
+        try {app.Run(new Dashboard(true));}
         catch {MessageBox.Show("无法加载面板，请检查配置及安装文件。","Codex Relay");}
       }
     }
-    public Dashboard(EventWaitHandle show,bool live):base("Codex Relay",660) {
-      activate=show;
+    public Dashboard(bool live):base("Codex Relay",660) {
       priority=new PriorityList(list,Scroller,Move);
       Deactivated+=(s,e)=>priority.Finish(false);
       Closed+=(s,e)=>priority.Finish(false);
@@ -61,10 +57,13 @@ namespace CodexRelay {
       Body.Children.Add(band);
       var routing=new StackPanel();
       routing.Children.Add(Pair(Txt("推理方式",16,Ink,true),status));
+      routes.Children.Add(Btn("自动选择",()=>ChangeMode("auto")));
+      routes.Children.Add(Btn("仅官方",()=>ChangeMode("official")));
+      routes.Children.Add(Btn("固定站点",Choose));
       routing.Children.Add(Gap(Box(routes,Pale,4,11,Pale),0,13));
       routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留设置",ChangeReserve,Pale,Ink,"gear")),0,9));
       routing.Children.Add(warning);
-      resume=Btn("检查并重新接入",()=>{Local.Signal(".resume");Local.Signal(".refresh");},Mint,Teal,"refresh");
+      resume=Btn("检查并重新接入",()=>Local.Signal(".resume"),Mint,Teal,"refresh");
       resume.HorizontalAlignment=HorizontalAlignment.Left;
       routing.Children.Add(Gap(resume,0,8));
       Body.Children.Add(Gap(Box(routing),0,14));
@@ -72,78 +71,45 @@ namespace CodexRelay {
       var add=Btn("添加",()=>Edit(null),Teal,White,"plus");
       Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(Txt("拖动调整优先级",12,Gray),10,2)),Row(import,Gap(add,8))),1,20,1,11));
       Body.Children.Add(Box(list,White,0));
-      Body.Children.Add(Gap(Pair(Row(Symbol("time",Gray,15),Gap(recent,6)),Btn("用量与诊断",ShowUsage,Pale,Teal)),1,7,1));
+      Body.Children.Add(Gap(Row(Symbol("time",Gray,15),Gap(recent,6)),2,14,1,6));
       if(live) {
-        shutdown=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".closePanel");
+        shutdown=Listen(".closePanel",()=>{if(OwnedWindows.Count==0)Close();});
+        activate=Listen(".activate",()=>{WindowState=WindowState.Normal;Activate();});
+        published=Listen(".published",()=>Refresh(false));
         timer.Tick+=(s,e)=>Refresh(false);
-        Closed+=(s,e)=>{timer.Stop();shutdown.Dispose();};
-        Loaded+=(s,e)=>{Refresh(true);timer.Start();Local.Signal(".refresh");};
+        Closing+=(s,e)=>{if(saving){closeAfterSave=true;e.Cancel=true;}};
+        Closed+=(s,e)=>{timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();};
+        Loaded+=(s,e)=>{
+          Refresh(true);timer.Start();
+          if(state==null || !state.ready || state.quota==null || Local.Now-state.quota.updated>=60)Local.Signal(".refresh");
+        };
       }
+    }
+    Notification Listen(string suffix,Action callback) {
+      return new Notification(suffix,()=>Dispatcher.BeginInvoke(new Action(()=>{if(IsLoaded)callback();})));
     }
     protected override bool CancelGesture(){return priority!=null && priority.Finish(false);}
-    static string Explain(Activity a) {
-      string reason=a.reason=="dns"?"域名解析失败":a.reason=="tls"?"TLS 握手失败":
-        a.reason=="refused"?"连接被拒绝":a.reason=="reset"?"连接中断":
-        a.reason=="timeout"?"等待超时":a.reason=="proxy"?"代理连接异常":
-        a.reason=="response"?"响应读取失败":"网络异常";
-      string stage=a.stage=="connect"?"建立连接时":a.stage=="response"?"读取响应时":
-        a.stage=="stream"?"输出过程中":"等待响应时";
-      return stage+reason;
-    }
-    void ShowUsage() {
-      var dialog=new Ui("用量与诊断",510,true);
-      var totals=state.totals??new Usage[0];
-      if(totals.Length==0)dialog.Body.Children.Add(Box(Paragraph("本次运行还没有备用站点接入记录。")));
-      foreach(var row in totals) {
-        var item=new StackPanel();
-        item.Children.Add(Pair(Txt(row.id,15,Ink,true),Pill("接入 "+row.requests+" 次   ·   有用量 "+row.count+" 次")));
-        item.Children.Add(Gap(Txt(row.count>0?"输入 "+row.input.ToString("N0")+"    ·    输出 "+row.output.ToString("N0")+" tokens":
-          "暂未收到 Token 数据",13,Gray),0,7));
-        dialog.Body.Children.Add(Gap(Box(item),0,0,0,8));
-      }
-      dialog.Body.Children.Add(Gap(Paragraph("仅统计本次转发进程收到的用量数据，休眠或退出后清零。部分站点可能未返回完整数据，费用以各站账单为准。"),0,9));
-      if(state.incidents!=null && state.incidents.Length>0) {
-        dialog.Body.Children.Add(Gap(Txt("最近的连接问题",15,Ink,true),0,20,0,10));
-        foreach(var a in state.incidents) {
-          var item=new StackPanel();
-          item.Children.Add(Pair(Txt(a.site,14,Ink,true),Txt(Clock(a.at,"HH:mm:ss"),12,Gray)));
-          item.Children.Add(Gap(Paragraph(Explain(a)+(a.stage=="connect"?"。请求未发出。":"。可能已送达，已停止重发。")),0,5));
-          dialog.Body.Children.Add(Gap(Box(item),0,0,0,6));
-        }
-      }
-      Modal(this,dialog);
-    }
     static string Clock(long seconds,string format) {
       if(seconds<=0)return "—";
       return DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString(format);
     }
     void Refresh(bool force) {
-      if(shutdown!=null && shutdown.WaitOne(0)){Close();return;}
-      if(activate!=null && activate.WaitOne(0)){WindowState=WindowState.Normal;Activate();}
       try {
         var f=File.GetLastWriteTimeUtc(Local.Config);
         var r=File.GetLastWriteTimeUtc(Local.Status);
-        var c=File.GetLastWriteTimeUtc(Local.CodexConfig);
-        if(force || f!=lastSettings) {priority.Finish(false);cfg=Local.Load();lastSettings=f;uiStamp=null;}
+        if(force || f!=lastSettings) {
+          var next=Local.Load();
+          if(cfg==null || Local.Serialize(cfg.providers)!=Local.Serialize(next.providers)) {
+            priority.Finish(false);uiStamp=null;
+          }
+          cfg=next;lastSettings=f;
+        }
         if(force || r!=lastStatus) {
-          state=r.Year<2000?new State():Local.Parse<State>(File.ReadAllText(Local.Status));
+          state=r.Year<2000?new State():Local.Read<State>(Local.Status);
           lastStatus=r;
         }
-        if(!busy && (force || c!=lastSources)) {lastSources=c;Detect();}
         Render(cfg,state);
       }catch {status.Text="正在同步本机服务…";}
-    }
-    async void Detect() {
-      if(busy)return;
-      busy=true;
-      try {
-        var result=await System.Threading.Tasks.Task.Run(()=>Local.Scan(cfg.node,Local.Root));
-        routeWarning=result.Warning(cfg,result.custom?File.ReadAllText(Local.CodexConfig):"");
-        int count=result.sites.Count(s=>!cfg.providers.Any(p=>p.Matches(s)));
-        var controls=((StackPanel)import.Content).Children;
-        ((TextBlock)controls[1]).Text=count==0?"从 Codex 导入":"从 Codex 导入  ·  "+count;
-      }catch{routeWarning="无法确认模型入口。请检查 Codex 用户配置或重新运行安装程序。";}
-      finally {busy=false;}
     }
     public void Render(Settings settings,State snapshot) {
       cfg=settings;state=snapshot??new State();
@@ -174,38 +140,37 @@ namespace CodexRelay {
         next="固定站点不可用 · 请检查密钥";
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
-      warning.Text=routeWarning!=""?routeWarning:exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
+      warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
       bool incompatible=state.login=="api" || state.login=="signedOut";
-      bool pausedRoute=state.detached || state.external || incompatible || routeWarning!="";
+      bool pausedRoute=state.detached || state.external || incompatible;
       if(incompatible)warning.Text=Discovery.LoginHelp;
-      else if(state.external && routeWarning=="")warning.Text="Codex 正在使用其他服务商或入口。请选择 OpenAI 后重新接入。";
-      else if(state.detached && (routeWarning=="" || routeWarning.StartsWith("本机入口")))
+      else if(state.external)warning.Text="请检查 Codex 配置、默认服务商和模型入口。确认使用 OpenAI 后重新接入。";
+      else if(state.detached)
         warning.Text="Relay 已暂停。确认已使用 ChatGPT 登录，并将默认服务商设为 OpenAI，再重新接入。旧会话可能需要重新加载。";
       if(pausedRoute)next=incompatible?"需要 ChatGPT 登录":"已暂停 · 未接入";
       else if(state.ready && state.login!="chatgpt")next="等待确认登录";
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
       resume.Visibility=pausedRoute?Visibility.Visible:Visibility.Collapsed;
-      routes.IsEnabled=!pausedRoute && state.login=="chatgpt" && state.ready;
-      routes.Opacity=routes.IsEnabled?1:0.55;
-      string live=state.ready?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
+      routes.IsEnabled=state.CanSelect();
+      ShowMode(requested??cfg.mode);
+      if(routes.IsEnabled && (requested!=null || state.mode!=cfg.mode))next="正在切换…";
+      string live=state.ready || pausedRoute?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
       status.Text="●  "+live;status.Foreground=B(pausedRoute?Red:state.ready?Teal:Gray);
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
-        a.kind=="connection"?Explain(a):a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
+        a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
-      string u=cfg.mode+cfg.alwaysOn+Local.Serialize(state.usable)+Local.Serialize(paused);
+      var controls=((StackPanel)import.Content).Children;
+      ((TextBlock)controls[1]).Text=state.imports==0?"从 Codex 导入":"从 Codex 导入  ·  "+state.imports;
+      string u=cfg.alwaysOn+Local.Serialize(state.usable)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
       if(u==uiStamp || priority.Active)return;
       uiStamp=u;
       var toggle=new Border{Background=B(cfg.alwaysOn?"#BAC5D0":Teal),Padding=new Thickness(3),
         Width=32,Height=19,CornerRadius=new CornerRadius(11)};
       toggle.Child=new Ellipse{Width=13,Height=13,Fill=B(White),HorizontalAlignment=cfg.alwaysOn?HorizontalAlignment.Left:HorizontalAlignment.Right};
       follow.Content=Row(Txt("跟随 Codex",13,Gray,true),Gap(toggle,8));
-      routes.Children.Clear();
-      routes.Children.Add(ModeButton("自动选择","auto",cfg.mode=="auto",()=>ChangeMode("auto")));
-      routes.Children.Add(ModeButton("仅官方","shield",cfg.mode=="official",()=>ChangeMode("official")));
-      routes.Children.Add(ModeButton("固定站点  ▾","pin",cfg.mode!="auto"&&cfg.mode!="official",Choose));
       priority.Clear();
       for(int i=0;i<cfg.providers.Count;i++){
         Site p=cfg.providers[i];
@@ -216,9 +181,7 @@ namespace CodexRelay {
         var label=new StackPanel();
         label.Children.Add(name);label.Children.Add(Gap(detail,0,3));
         bool ok=Usable(p);
-        string source=p.Source();
-        if(ok && source=="缺少密钥")source="环境变量";
-        if(!p.disabled && !ok && source!="缺少密钥")source="检查配置";
+        string source=state.usable==null && !p.disabled?"读取中":p.Source(ok);
         var pause=cfg.mode=="auto" && ok?paused.FirstOrDefault(x=>x.id==p.id):null;
         var badge=pause!=null?Pill("冷却至 "+Clock(pause.until,"HH:mm:ss"),"#994900","#FFF1DF"):
           Pill(source,ok?Teal:p.disabled?Gray:Red,ok?Mint:p.disabled?Soft:"#FFF1E6");
@@ -231,7 +194,7 @@ namespace CodexRelay {
       }
     }
     bool Usable(Site s) {
-      return !s.disabled && (state.usable!=null ? state.usable.Contains(s.id):s.inline||s.ReadKey()!="");
+      return !s.disabled && state.usable!=null && state.usable.Contains(s.id);
     }
     static StackPanel Gauge(Period w,string name,string color) {
       bool known=w!=null && (w.reset==0||w.reset>Local.Now);
@@ -252,9 +215,22 @@ namespace CodexRelay {
       data.Children.Add(Gap(Txt(known && w.reset>0?Clock(w.reset,"MM-dd HH:mm")+" 重置":"等待更新",12,"#BDCCDF"),0,6));
       return Row(ring,Gap(data,10));
     }
-    static Button ModeButton(string title,string key,bool selected,Action choose) {
-      var button=Btn(title,choose,selected?White:"Transparent",selected?Teal:Gray,key);
-      button.Height=36;return button;
+    void ShowMode(string mode) {
+      if(shownMode==mode)return;
+      shownMode=mode;
+      StyleMode(0,"自动选择","auto",mode=="auto");
+      StyleMode(1,"仅官方","shield",mode=="official");
+      StyleMode(2,"固定站点  ▾","pin",mode!="auto" && mode!="official");
+    }
+    void StyleMode(int index,string label,string icon,bool selected) {
+      var button=(Button)routes.Children[index];
+      if(button.Tag!=null && (bool)button.Tag==selected)return;
+      button.Tag=selected;
+      button.Height=36;
+      button.Background=B(selected?White:"Transparent");
+      button.BorderThickness=new Thickness(selected?1:0);
+      var color=selected?Teal:Gray;
+      button.Content=Row(Gap(Symbol(icon,color),0,0,6),Txt(label,13,color,true));
     }
     void Save(Action<Settings> edit) {
       try {Local.Change(edit);Refresh(true);}
@@ -269,16 +245,35 @@ namespace CodexRelay {
       Save(c=>{c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;c.strictReserve=dialog.Strict;});
       Local.Signal(".refresh");
     }
+    // This single writer serializes clicks. While a save is pending, replace
+    // the queued choice rather than racing two independent checks or writes.
     async void ChangeMode(string id) {
-      try {
-        await System.Threading.Tasks.Task.Run(()=>Entry.ValidateMode(cfg));
-        if(routes.IsEnabled)Save(c=>c.mode=id);
-      } catch(Exception e){Local.Signal(".refresh");Warn(e is IOException?e.Message:Discovery.LoginHelp);}
+      if(!routes.IsEnabled || id==requested || (requested==null && id==cfg.mode && id==state.mode))return;
+      requested=id;
+      ShowMode(id);
+      status.Text="●  正在切换…";
+      if(saving)return;
+      saving=true;
+      while(requested!=null) {
+        string target=requested;
+        try {
+          await Task.Run(()=>Local.SelectMode(target));
+          if(requested==target)requested=null;
+        } catch(Exception e) {
+          if(requested!=target)continue;
+          requested=null;
+          Local.Signal(".refresh");
+          Warn(e is IOException?e.Message:"无法保存设置，请检查 Relay 是否在运行。");
+        }
+      }
+      saving=false;
+      if(closeAfterSave){Close();return;}
+      Refresh(true);
     }
     void Choose() {
       var menu=new ContextMenu{Placement=PlacementMode.Bottom,PlacementTarget=routes.Children[2],MinWidth=182,FontFamily=Sans,FontSize=14};
       foreach(var p in cfg.providers) {
-        var item=new MenuItem{Header=p.id,IsChecked=cfg.mode==p.id,IsEnabled=Usable(p)};
+        var item=new MenuItem{Header=p.id,IsChecked=(requested??cfg.mode)==p.id,IsEnabled=Usable(p)};
         item.Click+=(s,e)=>ChangeMode(p.id);
         menu.Items.Add(item);
       }
@@ -300,14 +295,18 @@ namespace CodexRelay {
         else if(editor.Result!=null)c.providers.Add(editor.Result);
       });
     }
-    void Import() {
+    async void Import() {
+      if(!import.IsEnabled)return;
+      import.IsEnabled=false;
       try {
-        var data=Local.Scan(cfg.node,Local.Root);
+        var data=await Task.Run(()=>Local.Scan(cfg.node,Local.Root));
+        if(!IsVisible)return;
         var dialog=new ImportDialog(data,cfg.providers);
         Modal(this,dialog);
         if(dialog.DialogResult!=true)return;
         Save(c=>ImportDialog.Apply(c.providers,dialog.Selected));
-      }catch {Warn("无法读取 Codex 用户配置。请检查 config.toml 的格式。");}
+      }catch {if(IsVisible)Warn("无法读取 Codex 用户配置。请检查 config.toml 的格式。");}
+      finally {import.IsEnabled=true;}
     }
   }
 }

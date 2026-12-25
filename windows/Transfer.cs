@@ -44,7 +44,7 @@ namespace CodexRelay {
       try {
         var catalog=await Task.Run(()=>{
           payload=new Payload();
-          previous=TransferFiles.Read(TransferFiles.SettingsFile);
+          previous=Entry.Read(TransferFiles.SettingsFile);
           string exe=Local.FindCodex();
           Entry.CheckLogin(exe);
           config=previous==""?TransferFiles.NewSettings(TransferFiles.Root,exe):Local.Parse<Settings>(previous);
@@ -113,17 +113,11 @@ namespace CodexRelay {
     }
     // Noninteractive updates never add a previously unapproved site.
     static int Upgrade() {
-      string previous=TransferFiles.Read(TransferFiles.SettingsFile);
+      string previous=Entry.Read(TransferFiles.SettingsFile);
       if(String.IsNullOrEmpty(previous))return 2;
       var config=Local.Parse<Settings>(previous);
       config.node=Path.Combine(TransferFiles.Root,@"bin\node.exe");
-      config.executable=Local.FindCodex();
-      using(var package=new Payload()) {
-        var existing=Local.Scan(Path.Combine(package.Folder,@"bin\node.exe"),package.Folder);
-        foreach(var p in config.providers)
-          if(!p.imported && String.IsNullOrEmpty(p.secret) && existing.sites.Any(s=>s.Matches(p)))p.imported=true;
-        TransferFiles.Install(package,config,previous);
-      }
+      using(var package=new Payload())TransferFiles.Install(package,config,previous,true);
       return 0;
     }
     [STAThread] static int Main(string[] args) {

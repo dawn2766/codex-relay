@@ -1,5 +1,6 @@
 import { gunzip, inflate, brotliDecompress, zstdDecompress } from 'node:zlib'
 import { promisify } from 'node:util'
+import { createHmac } from 'node:crypto'
 
 const decoders = {gzip:gunzip,deflate:inflate,br:brotliDecompress,zstd:zstdDecompress}
 const MAX_BODY = 128 * 1024 * 1024
@@ -12,7 +13,7 @@ export async function readBody(stream, max = MAX_BODY) {
     if (size > max) throw new Error('body_too_large')
     chunks.push(chunk)
   }
-  return Buffer.concat(chunks)
+  return chunks.length===1?chunks[0]:Buffer.concat(chunks,size)
 }
 export async function decode(bytes, encoding, limit = MAX_BODY) {
   if (!encoding || encoding === 'identity') return bytes
@@ -55,9 +56,21 @@ export function officialHeaders(source) {
   return headers
 }
 
+// Codex normally uses the thread ID as its cache key. Keep the grouping but
+// never forward that ID. The random installation namespace survives sleep
+// and upgrades. Neither prompts nor credentials are part of the derivation.
+export function cacheKey(namespace,site,body,headers) {
+  const hint=[body.prompt_cache_key,headers['thread-id'],headers['session-id']]
+    .find(s=>typeof s==='string' && s.length<=512 && s.trim())
+  if(!hint)return
+  return createHmac('sha256',namespace)
+    .update(JSON.stringify(['relay-cache-v1',site.id,site.baseUrl,headers['chatgpt-account-id'],body.model,hint]))
+    .digest('hex')
+}
+
 const fields = ['model','instructions','input','tools','tool_choice','parallel_tool_calls','reasoning',
   'text','include','stream','max_output_tokens','temperature','top_p','truncation','context_management']
-export function relayBody(original, compact) {
+export function relayBody(original, compact, cache) {
   // An incremental request cannot be replayed safely on another endpoint.
   if (original.previous_response_id || original.conversation || original.prompt ||
       !(Array.isArray(original.input) || typeof original.input === 'string'))
@@ -67,6 +80,7 @@ export function relayBody(original, compact) {
   if (!compact) {
     out.store = false
     out.instructions ??= 'You are Codex, a coding assistant.'
+    if(cache)out.prompt_cache_key=cache
   }
   if (Array.isArray(out.input)) out.input = out.input.map(item => {
     if (item?.type === 'item_reference') throw new Error('incomplete_context')
@@ -86,7 +100,7 @@ export function relayBody(original, compact) {
 
 export function relayHeaders(key) {
   return {authorization:'Bearer '+key,'content-type':'application/json',
-    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.2'}
+    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.3'}
 }
 
 export function publicHeaders(headers, official) {
@@ -112,7 +126,7 @@ export async function inspectStream(stream) {
   const result = (error=null) => ({head,it,error})
   for (;;) {
     const {done,value} = await it.next()
-    if (done) return result()
+    if (done) return {...result(),incomplete:true}
     head.push(value)
     total += value.length
     // latin1 gives one character per byte even across split UTF-8 sequences.
@@ -136,7 +150,7 @@ export async function inspectStream(stream) {
 // Read metadata without changing the bytes or waiting for a complete event to
 // forward text. Discard oversized frames from this observer only.
 export async function* observeFrames(stream,onEvent) {
-  let frame='',skip=false,content=false,max=128*1024
+  let frame='',skip=false,content=false
   for await(const bytes of stream) {
     const data=bytes.toString('latin1')
     let start=0
@@ -144,27 +158,20 @@ export async function* observeFrames(stream,onEvent) {
       const end=data.indexOf('\n',start)
       const piece=end<0?data.slice(start):data.slice(start,end+1)
       start+=piece.length
-      if(!skip && frame.length+piece.length>max) {
-        // Completion events can repeat the entire tool list or generated text.
-        // Give only those frames a larger, still bounded observation budget.
-        if(max===128*1024 && (frame.slice(0,2048)+piece.slice(0,2048)).includes('response.completed'))
-          max=2*1024*1024
-        if(frame.length+piece.length>max) {frame='';skip=true}
-      }
+      if(!skip && frame.length+piece.length>128*1024){frame='';skip=true}
       if(!skip)frame+=piece
       if(!content && /[^\r\n]/.test(piece))content=true
       if(end<0)break
       const blank=!content
       content=false
       if(blank) {
-        if(!skip && /codex\.rate_limits|response\.(?:completed|failed)|"error"/.test(frame)) {
+        if(!skip && /codex\.rate_limits|response\.failed|"error"/.test(frame)) {
           const raw=frame.split(/\r?\n/).filter(s=>s.startsWith('data:')).map(s=>s.slice(5).trimStart()).join('\n')
           const event=parseJSON(Buffer.from(raw,'latin1'))
           if(event)onEvent(event)
         }
         frame=''
         skip=false
-        max=128*1024
       }
     }
     yield bytes

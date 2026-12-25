@@ -23,12 +23,12 @@ test('detects only independent credentials at approved HTTPS endpoints',()=>{
 
 test('a removed, redirected or re-keyed site is suspended without transferring its old key',()=>{
   const s={...discover(raw).sites[0],key:'first-key'}
-  assert.equal(bind([s],()=>raw)[0].key,'first-key')
+  assert.equal(bind([s],raw)[0].key,'first-key')
   for(const edited of [{},{model_providers:{}},doc({...entry,base_url:'https://other.example/v1'}),
     doc({...entry,env_key:'OTHER_API_KEY'}),doc({...entry,requires_openai_auth:true})])
-    assert.equal(bind([s],()=>edited)[0].key,'')
-  assert.equal(bind([s],()=>{throw Error('malformed')})[0].key,'')
-  assert.equal(bind([{...s,disabled:true}],()=>raw)[0].key,'')
+    assert.equal(bind([s],edited)[0].key,'')
+  assert.equal(bind([s],undefined)[0].key,'')
+  assert.equal(bind([{...s,disabled:true}],raw)[0].key,'')
 })
 
 test('inline keys are resolved by the worker, never printed in discovery or parser errors',t=>{
@@ -43,9 +43,9 @@ test('inline keys are resolved by the worker, never printed in discovery or pars
   assert.ok(!result.stdout.includes(token))
   const [s]=JSON.parse(result.stdout).sites
   assert.equal(s.inline,true)
-  const read=()=>doc({base_url:entry.base_url,experimental_bearer_token:token})
-  assert.equal(bind([s],read)[0].key,token)
-  assert.equal(bind([{...s,disabled:true}],read)[0].key,'')
+  const config=doc({base_url:entry.base_url,experimental_bearer_token:token})
+  assert.equal(bind([s],config)[0].key,token)
+  assert.equal(bind([{...s,disabled:true}],config)[0].key,'')
   writeFileSync(file,'experimental_bearer_token="'+token)
   const bad=run()
   assert.notEqual(bad.status,0)

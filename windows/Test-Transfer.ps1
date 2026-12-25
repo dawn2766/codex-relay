@@ -6,6 +6,7 @@ $base=(Resolve-Path -LiteralPath $TestDirectory).Path
 if (Get-ChildItem -LiteralPath $base -Force) {throw 'Test folder must be empty'}
 $assembly=[Reflection.Assembly]::LoadFrom((Join-Path $project 'dist\CodexRelay-Setup-x64.exe'))
 $files=$assembly.GetType('CodexRelay.TransferFiles')
+$entry=$assembly.GetType('CodexRelay.Entry')
 $local=$assembly.GetType('CodexRelay.Local')
 $bundle=$assembly.CreateInstance('CodexRelay.Payload')
 if(!$bundle){throw 'Cannot validate payload'}
@@ -19,36 +20,40 @@ try {
   [IO.File]::WriteAllText($fixture,$original)
   $catalog=$local::Scan($cfg.node,$trial)
   if(!$catalog.official -or $catalog.sites.Count -ne 1 -or $catalog.sites[0].envKey -ne 'NORTH_API_KEY'){throw 'Unexpected discovery'}
-  $next=$files::SetRoute($original,$cfg,$false)
+  $next=$entry::SetRoute($original,$cfg,$false)
   if(!$next.EndsWith($original)) {throw 'Fixture modified'}
-  $files::Commit($fixture,$original,$next)
-  if(!$files::Read($fixture).StartsWith('openai_base_url')){throw 'Could not set entry'}
+  $entry::Commit($fixture,$original,$next)
+  if(!$entry::Read($fixture).StartsWith('openai_base_url')){throw 'Could not set entry'}
   $managed=$local::Scan($cfg.node,$trial)
-  if($managed.Warning($cfg,$next) -or !$managed.Warning($cfg,$next.Replace('127.0.0.1','other.example'))) {throw 'Endpoint warning failed'}
+  if(!$managed.custom -or !$managed.official){throw 'Installed route not detected'}
   $direct=$next.Replace("'openai'","'north'")
-  $files::Commit($fixture,$next,$direct)
+  $entry::Commit($fixture,$next,$direct)
   $bypass=$local::Scan($cfg.node,$trial)
-  if ($bypass.official -or !$bypass.Warning($cfg,$direct)) {throw 'Direct provider not detected'}
-  $files::Commit($fixture,$direct,$next)
-  if($files::SetRoute($next,$cfg,$false) -cne $next){throw 'Config not idempotent'}
+  if ($bypass.official) {throw 'Direct provider not detected'}
+  $entry::Commit($fixture,$direct,$next)
+  if($entry::SetRoute($next,$cfg,$false) -cne $next){throw 'Config not idempotent'}
   $blocked=$false
-  try {$null=$files::SetRoute($next.Replace('127.0.0.1','other.example'),$cfg,$false)}catch{$blocked=$true}
+  try {$null=$entry::SetRoute($next.Replace('127.0.0.1','other.example'),$cfg,$false)}catch{$blocked=$true}
   if(!$blocked){throw 'Other route overwritten'}
-  $files::Commit($fixture,$next,$files::SetRoute($next,$cfg,$true))
-  if($files::Read($fixture) -cne $original){throw 'Restore mismatch'}
+  $entry::Commit($fixture,$next,$entry::SetRoute($next,$cfg,$true))
+  if($entry::Read($fixture) -cne $original){throw 'Restore mismatch'}
   $dummy=Join-Path $base 'new-config.toml'
-  $files::Commit($dummy,'',$files::SetRoute('',$cfg,$false))
-  if(!$files::Read($dummy).StartsWith('openai_base_url')){throw 'Creation failed'}
-  $entry=$assembly.GetType('CodexRelay.Entry')
+  $entry::Commit($dummy,'',$entry::SetRoute('',$cfg,$false))
+  if(!$entry::Read($dummy).StartsWith('openai_base_url')){throw 'Creation failed'}
   $bom=[string][char]0xFEFF + $original
   if($entry::SetRoute($entry::SetRoute($bom,$cfg,$false),$cfg,$true) -cne $bom){throw 'BOM lost'}
   $foreign=$next.Replace('127.0.0.1','other.example')
   if($entry::SetRoute($foreign,$cfg,$true) -cne $foreign){throw 'Foreign setting lost'}
   $cfg.configPath=$fixture
   $later=$next+"# later edit"+[Environment]::NewLine
-  $files::Commit($fixture,$original,$later)
+  $entry::Commit($fixture,$original,$later)
   $env:CODEX_HOME=$trial
-  if(!$entry::Detach($cfg,$base,$false) -or $files::Read($fixture) -cne $later.Substring($next.Length-$original.Length)) {throw 'Removal lost edits after a home directory change'}
+  if(!$entry::Detach($cfg,$base,$false) -or $entry::Read($fixture) -cne $later.Substring($next.Length-$original.Length)) {throw 'Removal lost edits after a home directory change'}
+  if($entry::ShouldStart($cfg,$base)){throw 'Detached relay would open the local port on startup'}
+  $entry::Commit($fixture,$entry::Read($fixture),$next)
+  if(!$entry::ShouldStart($cfg,$base)){throw 'Attached installation would skip startup'}
+  if(!$entry::Detach($cfg,$base,$true) -or !$entry::ShouldStart($cfg,$base)){throw 'Manual exit would not resume'}
+  [void]$entry::Detach($cfg,$base,$false)
   $env:CODEX_HOME=$base
   $link=Join-Path $base 'test.lnk'
   $files::Shortcut($link,$trial,$true,$false)

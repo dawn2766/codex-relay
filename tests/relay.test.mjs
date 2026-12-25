@@ -280,17 +280,15 @@ test('SSE updates after text survive arbitrary byte splits and the original stre
   await r.request()
   assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
 })
-test('third-party telemetry never changes official windows and usage counts once',async t=>{
-  const counts=[]
+test('third-party frames pass through without changing official windows',async t=>{
   const data=frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:99}}})+
     frame('response.output_item.added')+frame('response.completed',{response:{usage:{input_tokens:34,output_tokens:12}}})
-  const r=await setup(t,()=>response(200,[data],true),undefined,{usage:(site,row)=>counts.push([site.id,row])})
+  const r=await setup(t,()=>response(200,[data],true))
   r.quota.configure()
   r.quota.update(rate(10,70,true))
   r.config.mode='north'
   assert.equal(await (await r.request()).text(),data)
   assert.equal(r.quota.decision('alice'),null)
-  assert.deepEqual(counts,[['north',{input_tokens:34,output_tokens:12}]])
 })
 test('strict mode when keys are missing, ordinary manual modes untouched',async t=>{
   const r=await setup(t)
@@ -330,7 +328,9 @@ test('an explicit context limit preserves every item on the next site and leaves
   const r=await setup(t,(_req,n)=>n===1?response(400,{error:{code:'context_length_exceeded'}}):success())
   r.quota.update(rate(100,20))
   await r.request()
-  assert.deepEqual(r.calls[0].body,r.calls[1].body)
+  const [{prompt_cache_key:a,...first},{prompt_cache_key:b,...second}]=r.calls.map(c=>JSON.parse(c.body))
+  assert.notEqual(a,b)
+  assert.deepEqual(first,second)
   await r.request('/responses',{...prompt,input:'short'})
   assert.deepEqual(r.targets(),['a.test','c.test','a.test'])
 })
@@ -345,17 +345,14 @@ test('a late quota event in the first output chunk affects only the following re
   assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
 })
 
-test('large completed frames are forwarded intact and counted once for a paid response',async t=>{
-  const counted=[]
+test('large completed frames are forwarded intact for a paid response',async t=>{
   const big=frame('response.completed',{response:{output:['x'.repeat(170000)],usage:{input_tokens:100,output_tokens:9}}})
-  const r=await setup(t,()=>response(200,[frame('response.created'),big.slice(0,300),big.slice(300)],true),
-    undefined,{usage:(site,u)=>counted.push(u)})
+  const r=await setup(t,()=>response(200,[frame('response.created'),big.slice(0,300),big.slice(300)],true))
   r.config.mode='north'
   assert.equal(await (await r.request()).text(),frame('response.created')+big)
-  assert.deepEqual(counted,[{input_tokens:100,output_tokens:9}])
 })
 
-test('unsent socket reset falls through to the next approved site and preserves an anonymous incident',async t=>{
+test('unsent socket reset falls through to the next approved site with a safe status',async t=>{
   const r=await setup(t,(req,n)=>{
     assert.equal(req.independent,true)
     if(n===1)throw Object.assign(new Error('secret-host/secret-key'),{code:'ECONNRESET',unsent:true})
@@ -364,7 +361,7 @@ test('unsent socket reset falls through to the next approved site and preserves 
   r.quota.update(rate(100,50))
   assert.equal((await r.request()).status,200)
   assert.deepEqual(r.targets(),['a.test','c.test'])
-  assert.deepEqual(r.events[0],['north','connection',0,{reason:'reset',stage:'connect'}])
+  assert.deepEqual(r.events[0],['north','connection',0])
   assert.doesNotMatch(JSON.stringify(r.events),/secret-/)
 })
 
@@ -378,7 +375,7 @@ test('ambiguous POST stops this turn, next turn temporarily skips the affected r
   assert.equal(res.status,400)
   assert.match(await res.text(),/sent: reset.*Delivery uncertain/)
   assert.deepEqual(r.targets(),['a.test'])
-  assert.deepEqual(r.events[0],['north','connection',0,{reason:'reset',stage:'sent'}])
+  assert.deepEqual(r.events[0],['north','connection',0])
   assert.equal((await r.request()).status,200)
   assert.deepEqual(r.targets(),['a.test','c.test'])
 })
@@ -403,7 +400,7 @@ test('API sign-in, signed out and stale unaffiliated inference cannot switch to 
   assert.deepEqual(r.targets(),['chatgpt.com'])
 })
 
-test('a lost upstream stream after output is diagnosed once without replay',async t=>{
+test('a lost upstream stream after output reports one failure without replay',async t=>{
   const r=await setup(t,()=>{
     const result=success()
     result.stream=Readable.from((async function*(){
@@ -418,5 +415,156 @@ test('a lost upstream stream after output is diagnosed once without replay',asyn
   // Pipeline teardown may finish just after the client observes EOF.
   for(let i=0;i<50 && r.events.length<2;i++)await new Promise(resolve=>setTimeout(resolve,10))
   assert.deepEqual(r.targets(),['a.test'])
-  assert.deepEqual(r.events.at(-1),['north','connection',0,{reason:'reset',stage:'stream'}])
+  assert.deepEqual(r.events.at(-1),['north','connection',0])
+})
+
+test('a paid stream ending on keepalives is not success and is never replayed',async t=>{
+  const r=await setup(t,()=>response(200,[frame('response.created'),': ping\n\n'],true))
+  r.quota.update(rate(100,50))
+  const result=await r.request()
+  assert.equal(result.status,400)
+  assert.match(await result.text(),/Delivery uncertain/)
+  assert.deepEqual(r.targets(),['a.test'])
+})
+
+test('a growing conversation keeps its prefix and opaque cache key across switches and worker restarts',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  const tools=[{type:'function',name:'sum',parameters:{type:'object'}}]
+  const start={...prompt,tools,instructions:'stable',prompt_cache_key:'do-not-forward'}
+  const more={...start,input:[...input,{type:'message',role:'user',content:'another turn'}]}
+  await r.request('/responses',start)
+  r.config.mode='studio'
+  await r.request('/responses',more)
+  r.config.mode='auto'
+  r.quota.update(rate(100,40))
+  await r.request('/responses',zstdCompressSync(JSON.stringify(more)),{'content-encoding':'zstd'})
+  const [a,b,c]=r.calls.map(call=>JSON.parse(call.body))
+  assert.match(a.prompt_cache_key,/^[0-9a-f]{64}$/)
+  assert.notEqual(a.prompt_cache_key,b.prompt_cache_key)
+  assert.equal(a.prompt_cache_key,c.prompt_cache_key)
+  assert.deepEqual(c.input.slice(0,a.input.length),a.input)
+  assert.deepEqual(c.tools,a.tools)
+  assert.equal(c.instructions,a.instructions)
+  assert.doesNotMatch(JSON.stringify(r.events)+r.calls.map(req=>JSON.stringify(req.headers)+req.body).join(''),/do-not-forward|private|alice|thread-id|session-id/)
+  const restarted=await setup(t)
+  restarted.config.mode='north'
+  await restarted.request('/responses',more)
+  assert.deepEqual(restarted.calls[0].body,r.calls[2].body)
+})
+
+test('cache grouping isolates account, model, thread and site and never invents retention or a global key',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  const naked={...prompt,prompt_cache_key:undefined}
+  await r.request('/responses',naked)
+  await r.request('/responses',prompt)
+  await r.request('/responses',prompt,{'chatgpt-account-id':'bob'})
+  await r.request('/responses',{...prompt,model:'gpt-5.5'})
+  await r.request('/responses',{...prompt,prompt_cache_key:'another-thread'})
+  await r.request('/responses',naked,{'thread-id':'','session-id':''})
+  const payloads=r.calls.map(c=>JSON.parse(c.body))
+  const keys=payloads.map(p=>p.prompt_cache_key)
+  assert.equal(keys[0],keys[1])
+  assert.equal(new Set(keys.slice(1,5)).size,4)
+  assert.equal(keys[5],undefined)
+  assert.ok(payloads.every(p=>!p.prompt_cache_options && !p.prompt_cache_retention && p.store===false))
+})
+
+test('an explicit cache parameter rejection downgrades only that site and never leaks a key to compact',async t=>{
+  const r=await setup(t,(req,n)=>{
+    if(n===1)return response(400,{error:{code:'unsupported_parameter',param:'prompt_cache_key'}})
+    if(req.url.endsWith('/compact'))return response(200,{output:[{type:'compaction'}]})
+    return success()
+  })
+  r.config.mode='north'
+  assert.equal((await r.request()).status,200)
+  await r.request()
+  r.config.mode='studio'
+  await r.request()
+  await r.request('/responses/compact',prompt)
+  assert.deepEqual(r.calls.map(c=>!!JSON.parse(c.body).prompt_cache_key),[true,false,false,true,false])
+  assert.deepEqual(r.targets(),['a.test','a.test','a.test','c.test','c.test'])
+})
+
+test('only explicit cache field errors permit one retry without the field',async t=>{
+  for(const [status,error] of [
+    [422,{detail:[{type:'extra_forbidden',loc:['body','prompt_cache_key']}]}],
+    [400,{error:{message:"Unknown parameter: 'prompt_cache_key'."}}],
+    [400,{error:{message:"Parameter 'prompt_cache_key' is not supported."}}],
+  ]) {
+    const r=await setup(t,()=>response(status,error))
+    r.config.mode='north'
+    assert.equal((await r.request()).status,400)
+    assert.deepEqual(r.calls.map(c=>!!JSON.parse(c.body).prompt_cache_key),[true,false])
+  }
+})
+
+test('unrelated errors and mixed validation failures never trigger a cache retry',async t=>{
+  for(const [status,error] of [
+    [400,{error:{code:'unsupported_parameter',param:'other',message:'unknown parameter'}}],
+    [400,{error:{message:'Unsupported field: other. Allowed fields include prompt_cache_key.'}}],
+    [422,{detail:[{type:'extra_forbidden',loc:['body','prompt_cache_key']},{type:'missing',loc:['body','model']}]}],
+    [500,{error:{code:'unsupported_parameter',param:'prompt_cache_key'}}],
+  ]) {
+    const r=await setup(t,()=>response(status,error))
+    r.config.mode='north'
+    assert.equal((await r.request()).status,400)
+    assert.equal(r.calls.length,1)
+  }
+})
+
+test('a switch to official during cache negotiation prevents a second paid submission',async t=>{
+  const r=await setup(t,()=>{
+    r.config.mode='official'
+    return response(400,{error:{code:'unsupported_parameter',param:'prompt_cache_key'}})
+  })
+  r.config.mode='north'
+  assert.match(await (await r.request()).text(),/Settings changed/)
+  assert.equal(r.calls.length,1)
+})
+
+test('mode, credentials, account or quota changes cancel a not-yet-dispatched paid request',async t=>{
+  for(const change of [
+    r=>r.config.mode='official',
+    r=>r.config.providers=[],
+    r=>r.quota.update(rate(100,20,false,'another')),
+    r=>r.quota.update({login:'chatgpt'}),
+    r=>r.quota.update(rate(10,20,true)),
+  ]){
+    let allowedAfter
+    const r=await setup(t,req=>{
+      assert.equal(req.allowed(),true)
+      change(r)
+      allowedAfter=req.allowed()
+      throw Object.assign(new Error('changed'),{code:'RELAY_ROUTE_CHANGED'})
+    })
+    r.config.login='chatgpt'
+    r.quota.update(rate(100,10))
+    assert.match(await (await r.request()).text(),/Settings changed/)
+    assert.equal(allowedAfter,false)
+    assert.equal(r.calls.length,1)
+  }
+})
+
+test('switching after a paid stream starts affects only the next request',async t=>{
+  let finish
+  const release=new Promise(resolve=>{finish=resolve})
+  const r=await setup(t,(req,n)=>{
+    if(n!==1)return success()
+    const stream=success()
+    stream.stream=Readable.from((async function*(){
+      yield Buffer.from(frame('response.output_text.delta',{delta:'first'}))
+      await release
+      yield Buffer.from(frame('response.completed'))
+    })())
+    return stream
+  })
+  r.config.mode='north'
+  const first=await r.request()
+  r.config.mode='official'
+  finish()
+  assert.match(await first.text(),/response.completed/)
+  assert.equal((await r.request()).status,200)
+  assert.deepEqual(r.targets(),['a.test','chatgpt.com'])
 })
