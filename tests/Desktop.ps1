@@ -18,3 +18,12 @@ $cfg=@{node=(Get-Command node.exe).Source;executable=$exe;prefix='/0123456789abc
 $env:CODEX_HOME=$base
 & $exe
 if($LASTEXITCODE){throw 'Desktop tests failed'}
+
+$sortTest=Join-Path $base 'PriorityTest.exe'
+$wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
+& $compiler /nologo /optimize+ /codepage:65001 /target:exe /main:CodexRelay.PriorityTest "/out:$sortTest" `
+  "/r:$wpf\WindowsBase.dll" "/r:$wpf\PresentationFramework.dll" "/r:$wpf\PresentationCore.dll" /r:System.Xaml.dll `
+  (Join-Path $root 'windows\Ui.cs') (Join-Path $root 'windows\Reorder.cs') (Join-Path $root 'windows\Models.cs') (Join-Path $PSScriptRoot 'PriorityTest.cs')
+if($LASTEXITCODE){throw 'Priority test compilation failed'}
+& $sortTest
+if($LASTEXITCODE){throw 'Priority tests failed'}

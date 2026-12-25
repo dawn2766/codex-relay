@@ -39,7 +39,7 @@ export function readLimits(executable) {
         send('account/rateLimits/read', 2, {})
       } else if (msg.id === 2 || msg.error) finish(msg.result)
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.0.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.1.0'}})
   })
 }
 
@@ -63,78 +63,169 @@ export function limitError(payload, now = epoch()) {
 export const DEFAULT_RESERVE = Object.freeze({fiveHour:5,week:2})
 const percent = value => Number.isInteger(value) && value>=0 && value<=99 ? value : 0
 
+const FRESH = 180
+const normalizeId = name => typeof name === 'string' && /^[\w-]{1,80}$/.test(name)
+  ? name.toLowerCase().replaceAll('_','-') : ''
+function number(value) {
+  if (typeof value==='number') return value
+  return typeof value==='string' && /^\d+(?:\.\d+)?$/.test(value.trim()) ? Number(value) : NaN
+}
+
+function reading(used,mins,absolute,delay,now) {
+  let reset=number(absolute)
+  if (!Number.isSafeInteger(reset) || !reset) {
+    const seconds=number(delay)
+    reset=Number.isSafeInteger(seconds) && seconds>=0 ? now+seconds : 0
+  }
+  if(reset && (reset<=now || reset>now+9*86400))return null
+  return windowInfo({usedPercent:number(used),windowDurationMins:number(mins),resetsAt:reset})
+}
+
+// Keep each window's own timestamp. A 5h-only response cannot prolong a weekly
+// decision. Late replies from a concurrent call cannot undo a newer reading.
+function merge(old,rows,now,fromResponse) {
+  if(!fromResponse)old=old.filter(w=>w.live)
+  const slots=new Map(old.filter(w=>w.seen<=now && now-w.seen<FRESH &&
+    (!w.reset || w.reset>now)).map(w=>[w.mins,w]))
+  for(const w of rows) {
+    if(!w || w.reset && w.reset<=now)continue
+    const prev=slots.get(w.mins)
+    if(prev) {
+      const delta=w.reset && prev.reset ? w.reset-prev.reset : 0
+      if(delta < -60 && fromResponse)continue
+      if(delta<=60 && prev.used>w.used && (fromResponse || (prev.live && now-prev.seen<60)))continue
+    }
+    slots.set(w.mins,{...w,reset:w.reset || prev?.reset || 0,seen:now,live:fromResponse})
+  }
+  return [...slots.values()]
+}
+
 export class Quota {
   constructor(now = epoch) {
     this.now = now
     this.account = ''
     this.verifiedAccount = ''
+    this.verifiedAt = 0
     this.windows = []
+    this.models = new Map()
     this.updated = 0
     this.until = 0
     this.deniedAt = 0
     this.version = 0
-    // Standalone callers opt in. The desktop supplies its persisted settings.
     this.configure({fiveHour:0,week:0})
   }
   configure(reserve=DEFAULT_RESERVE) {
     this.reserve={300:percent(reserve.fiveHour),10080:percent(reserve.week)}
   }
   cutoff(w) { return this.reserve[w.mins] ?? 0 }
-  live(w) { return !w.reset || w.reset>this.now() }
+  live(w) { return (!w.reset || w.reset>this.now()) && w.seen<=this.now() && this.now()-w.seen<FRESH }
   near() {
     return this.windows.some(w=>this.live(w) && this.cutoff(w)>0 &&
       100-w.used <= this.cutoff(w)+(w.mins===300?10:3))
   }
-  decision(account) {
+  decision(account,model) {
     if(!account || account!==this.account) return null
     if(this.blocked(account)) return {reason:'exhausted',until:this.until}
-    // Do not carry a paid route over a reset or an old account reading.
-    if(!this.updated || this.now()-this.updated>=180 || this.updated>this.now())return null
-    const low=this.windows.filter(w=>this.live(w) && this.cutoff(w)>0 && 100-w.used<=this.cutoff(w))
-    if(!low.length)return null
-    return {reason:'reserve',until:Math.max(...low.map(w=>w.reset || this.updated+180)),
-      triggered:low.map(w=>w.mins)}
+    // A model-specific limit can only restrict its own requests. It cannot
+    // waive an account-wide limit or authorize spending for other models.
+    const scoped=this.models.get(model)
+    if(scoped?.until>this.now() && scoped.deniedAt>this.now()-300)
+      return {reason:'exhausted',until:scoped.until,scoped:true}
+    const low=rows=>rows.filter(w=>this.live(w) && this.cutoff(w)>0 && 100-w.used<=this.cutoff(w))
+    const shared=low(this.windows)
+    const hit=shared.length?shared:low(scoped?.windows??[])
+    if(!hit.length)return null
+    return {reason:'reserve',until:Math.max(...hit.map(w=>w.reset || w.seen+FRESH)),
+      triggered:hit.map(w=>w.mins),scoped:!shared.length}
+  }
+  switchAccount(account) {
+    if(account===this.account)return
+    this.account=account
+    this.models.clear()
+    this.updated=this.deniedAt=this.until=this.verifiedAt=0
+    this.windows=[]
+    this.verifiedAccount=''
+  }
+  verified(account) {
+    const age=this.now()-this.verifiedAt
+    return !!account && account===this.verifiedAccount && age>=0 && age<300
   }
   update(result, atVersion = this.version) {
-    // Ignore polls started before a more recent explicit refusal.
-    if (atVersion !== this.version) return
     const r = result.rateLimitsByLimitId?.codex ?? result.rateLimits
     if (!result.accountId || !r || (r.limitId && r.limitId !== 'codex')) return
-    this.verifiedAccount = result.accountId
+    if(atVersion!==this.version && result.accountId!==this.account)return
+    this.switchAccount(result.accountId)
     const now = this.now()
-    if (this.account !== result.accountId) {
-      this.deniedAt = 0
-      this.until = 0
-    }
-    this.account = result.accountId
-    this.windows = [windowInfo(r.primary),windowInfo(r.secondary)].filter(Boolean)
+    // Only the signed-in Codex RPC verifies identity, never response metadata.
+    this.verifiedAccount = result.accountId
+    this.verifiedAt = now
+    if(atVersion!==this.version)return
+    const rows=[windowInfo(r.primary),windowInfo(r.secondary)].filter(Boolean)
+    this.windows = merge(this.windows,rows,now,false)
     this.updated = now
-    const exhausted = this.windows.filter(w=>w.used>=100 && this.live(w))
-    // Respect the backend's permission bit even if the UI rounded 99.x to 100.
+    const exhausted = rows.filter(w=>w.used>=100 && (!w.reset || w.reset>now))
     if (result.ordinaryUsageAllowed === true) {
       this.until = 0
       this.deniedAt = 0
     } else if (exhausted.length && (result.ordinaryUsageAllowed === false
         || r.rateLimitReachedType === 'rate_limit_reached')) {
       this.until = Math.max(...exhausted.map(w => w.reset || now+60))
+      this.deniedAt=now
     } else if (!this.deniedAt) this.until = 0
   }
-  denied(account, until) {
-    this.version++
-    if (account !== this.account) {
-      this.account = account
-      this.updated = 0
-      this.windows = []
+  observe(account,model,id,rows) {
+    if(!account || account!==this.account || !id || !rows.some(Boolean))return false
+    const now=this.now()
+    if(id==='codex') {
+      this.windows=merge(this.windows,rows,now,true)
+      this.updated=now
+    } else {
+      if(!model || model.length>160)return false
+      const old=this.models.get(model)
+      const entry=old?.id===id?old:{id,windows:[]}
+      entry.windows=merge(entry.windows,rows,now,true)
+      if(!this.models.has(model) && this.models.size>=64)this.models.delete(this.models.keys().next().value)
+      this.models.set(model,entry)
     }
-    this.deniedAt = this.now()
-    this.until = until
+    this.version++
+    return true
+  }
+  observeHeaders(account,model,headers) {
+    const now=this.now()
+    const active=normalizeId(headers['x-codex-active-limit'])
+    let changed=false
+    for(const id of new Set(['codex',active].filter(Boolean))) {
+      const rows=['primary','secondary'].map(slot=>{
+        const get=field=>headers['x-'+id+'-'+slot+'-'+field]
+        return reading(get('used-percent'),get('window-minutes'),get('reset-at'),get('reset-after-seconds'),now)
+      })
+      if(this.observe(account,model,id,rows))changed=true
+    }
+    return changed
+  }
+  observeEvent(account,model,event) {
+    if(event?.type!=='codex.rate_limits')return false
+    const id=normalizeId(event.metered_limit_name??event.limit_name??'codex')
+    const rows=[event.rate_limits?.primary,event.rate_limits?.secondary].map(w=>
+      w && reading(w.used_percent,w.window_minutes,w.reset_at,w.reset_after_seconds,this.now()))
+    return this.observe(account,model,id,rows)
+  }
+  denied(account, until, model) {
+    if(this.account && account!==this.account)return
+    this.switchAccount(account)
+    this.version++
+    const scoped=this.models.get(model)
+    const target=scoped?.windows.some(w=>this.live(w))?scoped:this
+    target.deniedAt=this.now()
+    target.until=until
   }
   blocked(account) {
     return !!account && account === this.account && this.until > this.now()
-      && Math.max(this.deniedAt, this.updated) > this.now() - 300
+      && this.deniedAt<=this.now() && this.deniedAt > this.now() - 300
   }
-  status() {
-    return {windows:this.windows, updated:this.updated,until:0,...this.decision(this.account)}
+  status(model) {
+    return {windows:this.windows.map(({used,mins,reset})=>({used,mins,reset})),
+      updated:this.updated,until:0,...this.decision(this.account,model)}
   }
 }
 
@@ -156,8 +247,16 @@ export function monitor(quota, executable, notify, read=readLimits) {
     // Do not keep starting app servers all week while the PC is idle.
     // An expired snapshot will go to official inference first on return.
     if (now-lastUse >= 600) return
-    const due = quota.decision(quota.account) ? 60 : quota.near() ? 20 : 120
-    if (resetDue(now) || now-last>=due) refresh()
+    if (needsRefresh(now,quota.account,false)) refresh()
+  }
+  function needsRefresh(now,account,foreground) {
+    if(resetDue(now))return true
+    if(now>=last && now-last<10)return false
+    if(!quota.verified(account) || !quota.updated || now-quota.verifiedAt>=240)return true
+    if(quota.decision(account))return now-last>=60
+    const age=quota.near()?(foreground?12:20):(foreground?90:120)
+    const oldest=Math.min(quota.updated,...quota.windows.map(w=>w.seen))
+    return now-Math.max(last,oldest)>=age || now-oldest>=FRESH-5
   }
   function resetDue(now) {
     return [quota.until,...quota.windows.map(w=>w.reset)].some(t=>t>last && t<=now)
@@ -165,11 +264,8 @@ export function monitor(quota, executable, notify, read=readLimits) {
   async function prepare(account) {
     const now=quota.now()
     lastUse=now
-    const due=quota.decision(account)?60:quota.near()?12:90
     if(inFlight) return inFlight
-    if(now-last<10 && !resetDue(now))return
-    if(account!==quota.account || !quota.updated || resetDue(now) ||
-        now-last>=due || now-quota.updated>=175) await refresh()
+    if(needsRefresh(now,account,true))await refresh()
   }
   const timer = setInterval(tick, 10000)
   timer.unref()

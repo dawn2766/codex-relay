@@ -96,3 +96,83 @@ test('closed monitor and old account polls do not overwrite a newer reading',asy
   await pending
   assert.equal(q.decision('acct'),null)
 })
+
+const headers=(used,reset=1200)=>({
+  'x-codex-primary-used-percent':String(used),
+  'x-codex-primary-window-minutes':'300',
+  'x-codex-primary-reset-at':String(reset)
+})
+test('live readings win over older polls without silently renewing identity',()=>{
+  let now=1000
+  const q=new Quota(()=>now)
+  q.configure()
+  q.update(sample(6,40,now))
+  const poll=q.version
+  assert.equal(q.observeHeaders('other','gpt-6',headers(99)),false)
+  q.observeHeaders('acct','gpt-6',headers(96))
+  q.update(sample(10,55,now),poll)
+  assert.deepEqual(q.decision('acct').triggered,[300])
+  q.observeHeaders('acct','gpt-6',headers(94))
+  assert.equal(q.windows.find(w=>w.mins===300).used,96)
+  now=1200
+  q.observeHeaders('acct','gpt-6',headers(3,1600))
+  assert.equal(q.decision('acct'),null)
+  assert.equal(q.observeHeaders('acct','gpt-6',headers(99,1200)),false)
+  now=1301
+  q.observeHeaders('acct','gpt-6',headers(97,1600))
+  assert.equal(q.verified('acct'),false)
+  q.update({...sample(30,70,now),accountId:'new'})
+  assert.equal(q.verified('new'),true)
+  assert.equal(q.observeHeaders('acct','gpt-6',headers(99,1600)),false)
+  assert.equal(q.decision('new'),null)
+})
+test('independent window freshness, unknown limits and malformed percentages',()=>{
+  let now=1000
+  const q=new Quota(()=>now)
+  q.configure()
+  q.update(sample(8,2,now))
+  for(const bad of ['','100.3','-10','98x','Infinity','1e2']) {
+    assert.equal(q.observeHeaders('acct','gpt-6',headers(bad)),false)
+  }
+  now+=100
+  q.observeHeaders('acct','gpt-6',headers(92))
+  assert.deepEqual(q.decision('acct').triggered,[10080])
+  now+=81
+  assert.equal(q.decision('acct'),null)
+})
+test('only a specifically identified model limit affects that model',()=>{
+  const q=new Quota(()=>1000)
+  q.configure()
+  q.update(sample(90,40,1000))
+  const h={'x-codex-active-limit':'codex_special','x-codex-special-primary-used-percent':'95.1',
+    'x-codex-special-primary-window-minutes':'300','x-codex-special-primary-reset-after-seconds':'60'}
+  assert.equal(q.observeHeaders('acct','gpt-6',h),true)
+  assert.equal(q.decision('acct','gpt-6').scoped,true)
+  assert.equal(q.decision('acct','gpt-6').until,1060)
+  assert.equal(q.decision('acct','gpt-5'),null)
+  q.denied('acct',1090,'gpt-6')
+  assert.equal(q.decision('acct','gpt-5'),null)
+  assert.equal(q.decision('acct','gpt-6').reason,'exhausted')
+  q.observeEvent('acct','gpt-5',{type:'codex.rate_limits',metered_limit_name:'codex_other',
+    rate_limits:{secondary:{window_minutes:10080,used_percent:98,reset_at:1900}}})
+  assert.equal(q.decision('acct','gpt-5').scoped,true)
+  assert.equal(q.decision('acct'),null)
+})
+test('foreground skips redundant polls when response readings stay fresh',async t=>{
+  let now=20000,calls=0
+  const q=new Quota(()=>now)
+  q.configure()
+  const watcher=monitor(q,'fake',()=>{},async()=>{calls++;return sample(6,41,now)})
+  t.after(()=>watcher.close())
+  await watcher.prepare('acct')
+  for(let i=0;i<8;i++) {
+    now+=15
+    q.observeHeaders('acct','gpt-6',{...headers(94,20200),'x-codex-secondary-window-minutes':'10080',
+      'x-codex-secondary-used-percent':'59','x-codex-secondary-reset-at':'20900'})
+    await watcher.prepare('acct')
+  }
+  assert.equal(calls,1)
+  now+=80
+  await watcher.prepare('acct')
+  assert.equal(calls,2)
+})

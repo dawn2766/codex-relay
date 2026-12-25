@@ -2,8 +2,9 @@ import http from 'node:http'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
+import { Availability } from './availability.mjs'
 import { readBody, decode, parseJSON, officialHeaders, relayBody, relayHeaders,
-  publicHeaders, inspectStream, isInference } from './protocol.mjs'
+  publicHeaders, inspectStream, isInference, observeFrames } from './protocol.mjs'
 
 const OFFICIAL = 'https://chatgpt.com/backend-api/codex'
 const failure = (res, status, reason) => {
@@ -28,24 +29,35 @@ async function forward(res, remote, official, bytes, leader) {
 
 // The first substantive SSE event commits the stream. Never retry a request
 // after exposing tokens, tool calls, or other output to Codex.
-async function peek(remote) {
+async function peek(remote,onEvent) {
   const {status,headers,stream} = remote
   if (status >= 400 || !isSSE(headers)) {
     const bytes = await readBody(stream, status >= 400 ? 2*1024*1024 : undefined)
     const json = parseJSON(bytes)
     return {bytes, error:status >= 400 || json?.error ? json : null, json}
   }
-  const leader = await inspectStream(stream)
+  const leader = await inspectStream(onEvent ? observeFrames(stream,onEvent) : stream)
   return {leader,error:leader.error}
 }
-function retryable(status, error) {
+function refusal(status, error, compact) {
   const e = error?.response?.error ?? error?.error ?? error
-  if ([401,402,403,404,408,409,422,429].includes(status) || status >= 500) return true
-  return /model.{0,100}(not|unavailable|unsupported|doesn.t)|unsupported[_ -]?model|no available|invalid[_ -]?model|rate.limit|quota|usage.limit|overloaded|不支持|无可用|模型不存在/i
-    .test([e?.code,e?.type,e?.message].join(' '))
+  const detail=[e?.code,e?.type,e?.message].join(' ').slice(0,2048)
+  if([404,405,501].includes(status) ||
+      /model.{0,100}(not.found|not.supported|unsupported|doesn.t.exist)|unsupported[_ -]?model|模型不存在/.test(detail.toLowerCase()) ||
+      (compact && [400,422].includes(status) && /unsupported|not.supported|unknown.endpoint|不支持/i.test(detail)))
+    return 'unsupported'
+  // Context limits depend on the size and exact input of this conversation.
+  // A rejection can try the next site, but must not penalize shorter requests.
+  if(status===413 || /context_length_exceeded|context.window.exceeded|invalid_encrypted_content|unsupported_tool|上下文长度/i.test(detail))
+    return 'context'
+  if ([401,402,403,408,409,422,429].includes(status) || status >= 500 ||
+      /model.{0,100}(not|unavailable|unsupported|doesn.t)|unsupported[_ -]?model|no available|invalid[_ -]?model|rate.limit|quota|usage.limit|overloaded|不支持|无可用/i.test(detail))
+    return 'failed'
+  return 'input'
 }
 
-export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=>{},authorize=async()=>true,bridgePort}) {
+export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=>{},authorize=async()=>true,bridgePort,
+  changed=()=>{},usage=()=>{},availability=new Availability(()=>quota.now())}) {
   if (!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix)) throw new Error('bad_prefix')
   let host = ''
   function check(req) {
@@ -64,7 +76,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const signal = abort.signal
     const raw = await readBody(req)
     const account = req.headers['chatgpt-account-id']
-    const {mode,providers} = settings()
+    const {mode,providers,strictReserve} = settings()
     const compact = path === '/responses/compact'
     let body
     if (req.method === 'POST' && (path === '/responses' || compact)) {
@@ -73,23 +85,42 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     }
     const eligible = isInference(path,req.method,req.headers,body)
     const auto = mode === 'auto'
+    availability.sync(providers)
     const selected = providers.filter(p => p.key && (auto || p.id === mode))
     // Wait for a fresh read after cold start, inactivity, or a reset. An
     // already-running paid request is never migrated to another upstream.
-    if (eligible) await active(account,auto && selected.length>0)
+    const model=body?.model
+    if (eligible) await active(account,auto && (!!strictReserve || selected.length>0),model,path)
     if(signal.aborted)return
-    const decision=quota.decision(account)
+    const decision=quota.decision(account,model)
+    if(eligible && auto && decision && strictReserve && !selected.length) {
+      report('local','reserve',0)
+      return rejectRelay(res,'Reserve protected. Add a working site or select official mode.')
+    }
     const official = !eligible || mode === 'official' || (auto && (!selected.length || !decision))
 
     if (official) {
       const remote = await send({url:OFFICIAL+suffix,method:req.method,
         headers:officialHeaders(req.headers),body:raw,signal})
       if (!eligible) return forward(res,remote,true)
+      quota.observeHeaders(account,model,remote.headers)
       report('official','http',remote.status)
-      const first = await peek(remote)
-      const until = [200,402,403,429].includes(remote.status) && limitError(first.error)
+      let observedLimit=false
+      const first = await peek(remote,event=>{
+        if(quota.observeEvent(account,model,event))changed()
+        // A late refusal changes only future requests. Never replay output.
+        if(['response.failed','error'].includes(event.type)) {
+          const until=limitError(event,quota.now())
+          if(until) {
+            observedLimit=true
+            quota.denied(account,until,model)
+            changed()
+          }
+        }
+      })
+      const until = [200,402,403,429].includes(remote.status) && limitError(first.error,quota.now())
       if (until) {
-        quota.denied(account,until)
+        if(!observedLimit)quota.denied(account,until,model)
         report('official','quota',remote.status)
       }
       if (!until || !auto || !selected.length || settings().mode !== mode)
@@ -118,21 +149,33 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       if (signal.aborted) return
       // Re-check the current allowlist before each disclosure.
       const latest = settings()
-      if (latest.mode !== mode || (auto && decision && !quota.decision(account)) ||
+      if (latest.mode !== mode || (auto && decision && !quota.decision(account,model)) ||
           !latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key))
         return rejectRelay(res,'Settings changed. Please retry.')
-      let remote, first
+      const finish=availability.begin(site,model,path,!auto)
+      if(!finish) {order.push(site.id+' (cooldown)');continue}
+      let remote, first, counted=false,accepted=false,pending
+      function count(data) {
+        if(counted || !data)return
+        if(!accepted) {pending=data;return}
+        counted=true
+        usage(site,data)
+      }
       try {
         remote = await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key),body:payload,signal})
         if (remote.status >= 300 && remote.status < 400) {
           remote.stream.destroy()
+          finish('failed')
           report(site.id,'redirect',remote.status)
           order.push(site.id+' (redirect blocked)')
           continue
         }
-        first = await peek(remote)
+        first = await peek(remote,event=>{
+          if(event?.type==='response.completed')count(event.response?.usage??event.usage)
+        })
       } catch (err) {
         remote?.stream.destroy()
+        finish(signal.aborted?'cancel':'failed')
         if (signal.aborted) return
         report(site.id,'connection',0)
         order.push(site.id+' (connection error)')
@@ -143,17 +186,24 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       const status = remote.status
       const invalid = status < 200 || status >= 300 || first.error ||
         (body.stream && !compact && !isSSE(remote.headers)) ||
-        (first.leader && first.leader.head.length === 0) || (compact && !first.json)
+        (first.leader && first.leader.head.length === 0) ||
+        (compact && (!Array.isArray(first.json?.output) || !first.json.output.length))
       if (invalid) {
         remote.stream.destroy()
+        const cause=refusal(status,first.error,compact)
+        finish(cause,status,remote.headers['retry-after'])
         report(site.id,'rejected',status)
         order.push(site.id+' ('+status+')')
-        if (retryable(status,first.error)) continue
+        if (cause!=='input') continue
         break
       }
+      finish('ok')
       report(site.id,'http',status)
+      accepted=true
+      count(pending??first.json?.usage)
       return forward(res,remote,false,first.bytes,first.leader)
     }
+    if(order.length && order.every(item=>item.endsWith('(cooldown)')))report('local','cooldown',0)
     // Never expose upstream error bodies, ChatGPT-like 401s, or quota headers
     // from another provider to the signed-in client.
     rejectRelay(res,'No successful response for the original model. '+order.join(', '))

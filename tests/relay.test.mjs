@@ -38,11 +38,11 @@ const rate=(a,b,allow=false,accountId='alice',now=Math.floor(Date.now()/1000))=>
     primary:{usedPercent:a,windowDurationMins:300,resetsAt:now+200},
     secondary:{usedPercent:b,windowDurationMins:10080,resetsAt:now+900}}})
 
-async function setup(t, fn=success, authorize=async()=>true) {
+async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const calls=[], events=[]
   const config={mode:'auto',providers:sites}
   const quota=new Quota()
-  const server=createRelay({prefix,quota,settings:()=>config,authorize,report:(...e)=>events.push(e),
+  const server=createRelay({prefix,quota,settings:()=>config,authorize,...extra,report:(...e)=>events.push(e),
     send:async req=>{calls.push(req);return fn(req,calls.length)}})
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
@@ -254,4 +254,103 @@ test('untrusted origins, wrong path and incomplete linked context are denied',as
   assert.throws(()=>parseProviders([{id:'http',baseUrl:'http://other.test',key:'x'}]))
   assert.throws(()=>parseProviders([{id:'bad',baseUrl:'https://a.test?a=1',key:'x'}]))
   assert.deepEqual(r.calls,[])
+})
+
+test('6% to 4% live official header switches on the next request without a poll',async t=>{
+  const r=await setup(t,(_req,n)=>{
+    const res=success()
+    res.headers['x-codex-primary-window-minutes']='300'
+    res.headers['x-codex-primary-used-percent']=n===1?'96':'4'
+    return res
+  })
+  r.quota.configure()
+  r.quota.update(rate(94,55,true))
+  await r.request(); await r.request(); await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test','a.test'])
+  assert.equal(r.quota.windows[0].used,96)
+})
+test('SSE updates after text survive arbitrary byte splits and the original stream is untouched',async t=>{
+  const data=frame('response.output_text.delta',{delta:'你好'})+
+    frame('codex.rate_limits',{rate_limits:{secondary:{window_minutes:10080,used_percent:98}}})+
+    frame('response.completed')
+  const r=await setup(t,(_req,n)=>n===1?response(200,Array.from(Buffer.from(data),b=>Buffer.from([b])),true):success())
+  r.quota.configure()
+  r.quota.update(rate(10,70,true))
+  assert.equal(await (await r.request()).text(),data)
+  await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
+})
+test('third-party telemetry never changes official windows and usage counts once',async t=>{
+  const counts=[]
+  const data=frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:99}}})+
+    frame('response.output_item.added')+frame('response.completed',{response:{usage:{input_tokens:34,output_tokens:12}}})
+  const r=await setup(t,()=>response(200,[data],true),undefined,{usage:(site,row)=>counts.push([site.id,row])})
+  r.quota.configure()
+  r.quota.update(rate(10,70,true))
+  r.config.mode='north'
+  assert.equal(await (await r.request()).text(),data)
+  assert.equal(r.quota.decision('alice'),null)
+  assert.deepEqual(counts,[['north',{input_tokens:34,output_tokens:12}]])
+})
+test('strict mode when keys are missing, ordinary manual modes untouched',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  r.quota.update(rate(96,20,true))
+  r.config.providers=[];r.config.strictReserve=true
+  assert.equal((await r.request()).status,400)
+  await r.request('/audio/speech')
+  r.config.mode='official';await r.request()
+  r.config.mode='auto';r.config.strictReserve=false;await r.request()
+  assert.deepEqual(r.targets(),Array(3).fill('chatgpt.com'))
+})
+test('compaction failure cooldown skips only that endpoint and model, successful recovery is automatic',async t=>{
+  let now=5000
+  const r=await setup(t,(req,n)=>n===1?response(404,{}):
+    req.url.endsWith('/compact')?response(200,{output:[{type:'compaction',encrypted_content:'test'}]}):success())
+  r.quota.now=()=>now
+  r.quota.update(rate(100,40,false,'alice',now))
+  const compact=(model=prompt.model)=>r.request('/responses/compact',{model,input})
+  await compact();await compact();await r.request();await compact('gpt-5')
+  assert.deepEqual(r.targets(),['a.test','c.test','c.test','a.test','a.test'])
+  now+=301
+  r.quota.update(rate(100,40,false,'alice',now))
+  await compact()
+  assert.equal(r.targets().at(-1),'a.test')
+})
+test('reordering updates the actual first choice and never mutates in-flight calls',async t=>{
+  const r=await setup(t)
+  r.quota.update(rate(100,20));await r.request()
+  r.config.providers=[sites[2],sites[1],sites[0]]
+  await r.request()
+  r.config.mode='north';await r.request()
+  assert.deepEqual(r.targets(),['a.test','c.test','a.test'])
+})
+
+test('an explicit context limit preserves every item on the next site and leaves short turns alone',async t=>{
+  const r=await setup(t,(_req,n)=>n===1?response(400,{error:{code:'context_length_exceeded'}}):success())
+  r.quota.update(rate(100,20))
+  await r.request()
+  assert.deepEqual(r.calls[0].body,r.calls[1].body)
+  await r.request('/responses',{...prompt,input:'short'})
+  assert.deepEqual(r.targets(),['a.test','c.test','a.test'])
+})
+test('a late quota event in the first output chunk affects only the following request',async t=>{
+  const stream=frame('response.output_text.delta',{delta:'first'})+
+    frame('response.failed',{response:{error:{code:'usage_limit_reached'}}})
+  const r=await setup(t,(_req,n)=>n===1?response(200,[stream],true):success())
+  r.quota.update(rate(10,50,true))
+  assert.equal(await (await r.request()).text(),stream)
+  assert.deepEqual(r.targets(),['chatgpt.com'])
+  await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
+})
+
+test('large completed frames are forwarded intact and counted once for a paid response',async t=>{
+  const counted=[]
+  const big=frame('response.completed',{response:{output:['x'.repeat(170000)],usage:{input_tokens:100,output_tokens:9}}})
+  const r=await setup(t,()=>response(200,[frame('response.created'),big.slice(0,300),big.slice(300)],true),
+    undefined,{usage:(site,u)=>counted.push(u)})
+  r.config.mode='north'
+  assert.equal(await (await r.request()).text(),frame('response.created')+big)
+  assert.deepEqual(counted,[{input_tokens:100,output_tokens:9}])
 })

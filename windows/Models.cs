@@ -51,7 +51,7 @@ namespace CodexRelay {
   public class Settings {
     public string node,executable,prefix,mode;
     public int port;
-    public bool alwaysOn;
+    public bool alwaysOn,strictReserve;
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
@@ -69,9 +69,12 @@ namespace CodexRelay {
     public Period[] windows;
     public long updated,until;
     public string reason;
+    public bool scoped;
     public int[] triggered;
   }
   public class Activity { public string site,kind; public int code; public long at; }
+  public class Pause {public string id; public long until;}
+  public class Usage {public string id; public long input,output,count,requests;}
   public class State {
     public bool ready,listening,desktop;
     public int pid,controller;
@@ -80,6 +83,8 @@ namespace CodexRelay {
     public Quota quota;
     public long connected;
     public string[] usable;
+    public Pause[] paused;
+    public Usage[] totals;
   }
   public class Discovery {
     public List<Site> sites;
@@ -96,7 +101,7 @@ namespace CodexRelay {
     }
   }
   static class Local {
-    public const string Version="1.0.0";
+    public const string Version="1.1.0";
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");

@@ -44,7 +44,7 @@ namespace CodexRelay {
       </ControlTemplate>");
     static readonly Dictionary<string,string> Paths=new Dictionary<string,string> {
       {"close","M6,6 L18,18 M6,18 L18,6"},{"min","M5,13 L19,13"},
-      {"down","M6,9 L12,15 18,9"},{"up","M6,15 L12,9 18,15"},
+      {"drag","M8,5 L8,5.6 M16,5 L16,5.6 M8,11.7 L8,12.3 M16,11.7 L16,12.3 M8,18.4 L8,19 M16,18.4 L16,19"},
       {"check","M4,12 L9,17 20,6"},{"plus","M12,5 L12,19 M5,12 L19,12"},
       {"refresh","M20,9 A8.4,8.4 0 1 0 20,16 M20,3 L20,9 14,9"},
       {"import","M12,3 L12,15 M7,10 L12,15 17,10 M4,15 L4,20 20,20 20,15"},
@@ -56,6 +56,8 @@ namespace CodexRelay {
       {"gear","M4,7 L8,7 M12,7 L20,7 M4,17 L13,17 M17,17 L20,17 M12,7 A2,2 0 1 1 8,7 A2,2 0 1 1 12,7 M17,17 A2,2 0 1 1 13,17 A2,2 0 1 1 17,17"}
     };
     public readonly StackPanel Body=new StackPanel();
+    protected readonly ScrollViewer Scroller;
+    protected virtual bool CancelGesture(){return false;}
     public readonly Grid Header;
     public readonly TextBlock Heading;
     protected readonly StackPanel Tools=Row();
@@ -95,10 +97,11 @@ namespace CodexRelay {
       DockPanel.SetDock(Header,Dock.Top);
       dock.Children.Add(Header);
       Gap(Body,24,0,24,21);
-      dock.Children.Add(new ScrollViewer{Content=Body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
-            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false});
+      Scroller=new ScrollViewer{Content=Body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
+      dock.Children.Add(Scroller);
       Content=dock;
-      PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape)Close();};
+      PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape){e.Handled=true;if(!CancelGesture())Close();}};
       SourceInitialized+=(s,e)=>{
         var hwnd=new WindowInteropHelper(this).Handle;
         int round=2;
@@ -140,7 +143,7 @@ namespace CodexRelay {
     }
     public static Viewbox Symbol(string key,string color=Gray,double size=17) {
       var canvas=new Canvas{Width=24,Height=24};
-      canvas.Children.Add(new System.Windows.Shapes.Path{Data=Geometry.Parse(Paths[key]),Stroke=B(color),StrokeThickness=2,
+      canvas.Children.Add(new System.Windows.Shapes.Path{Data=Geometry.Parse(Paths[key]),Stroke=B(color),StrokeThickness=key=="drag"?3.5:2,
         StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round});
       return new Viewbox{Width=size,Height=size,Child=canvas,VerticalAlignment=VerticalAlignment.Center};
     }

@@ -28,7 +28,7 @@ $files=[ordered]@{
   'Bridge.ps1'=(Join-Path $PSScriptRoot 'Bridge.ps1')
   'Restore.ps1'=(Join-Path $PSScriptRoot 'Restore.ps1')
 }
-foreach ($module in @('protocol','quota','relay','transport','worker','discover')) {
+foreach ($module in @('protocol','quota','relay','transport','worker','discover','availability')) {
   $files["src\$module.mjs"]=Join-Path $root "src\$module.mjs"
 }
 $manifest=Join-Path $build 'Manifest.cs'

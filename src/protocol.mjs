@@ -45,7 +45,7 @@ export function isInference(path, method, headers, body) {
     body?.model,body?.client_metadata?.source].join(' ')
   if (/voice|audio|realtime|speech|transcri|tts|whisper|dictat|auto-review|guardian|(?:^|[._ -])dots?(?:[._ -]|$)/i.test(origin)
     || body?.audio || body?.modalities?.includes?.('audio')) return false
-  return /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body?.model || '')
+  return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
 }
 
 export function officialHeaders(source) {
@@ -86,7 +86,7 @@ export function relayBody(original, compact) {
 
 export function relayHeaders(key) {
   return {authorization:'Bearer '+key,'content-type':'application/json',
-    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.0'}
+    accept:'text/event-stream, application/json','accept-encoding':'identity','user-agent':'CodexRelay/1.1'}
 }
 
 export function publicHeaders(headers, official) {
@@ -130,5 +130,43 @@ export async function inspectStream(stream) {
         'response.metadata','response.model_info'].includes(event?.type)) return result()
     }
     if (total >= 256*1024) return result()
+  }
+}
+
+// Read metadata without changing the bytes or waiting for a complete event to
+// forward text. Discard oversized frames from this observer only.
+export async function* observeFrames(stream,onEvent) {
+  let frame='',skip=false,content=false,max=128*1024
+  for await(const bytes of stream) {
+    const data=bytes.toString('latin1')
+    let start=0
+    while(start<data.length) {
+      const end=data.indexOf('\n',start)
+      const piece=end<0?data.slice(start):data.slice(start,end+1)
+      start+=piece.length
+      if(!skip && frame.length+piece.length>max) {
+        // Completion events can repeat the entire tool list or generated text.
+        // Give only those frames a larger, still bounded observation budget.
+        if(max===128*1024 && (frame.slice(0,2048)+piece.slice(0,2048)).includes('response.completed'))
+          max=2*1024*1024
+        if(frame.length+piece.length>max) {frame='';skip=true}
+      }
+      if(!skip)frame+=piece
+      if(!content && /[^\r\n]/.test(piece))content=true
+      if(end<0)break
+      const blank=!content
+      content=false
+      if(blank) {
+        if(!skip && /codex\.rate_limits|response\.(?:completed|failed)|"error"/.test(frame)) {
+          const raw=frame.split(/\r?\n/).filter(s=>s.startsWith('data:')).map(s=>s.slice(5).trimStart()).join('\n')
+          const event=parseJSON(Buffer.from(raw,'latin1'))
+          if(event)onEvent(event)
+        }
+        frame=''
+        skip=false
+        max=128*1024
+      }
+    }
+    yield bytes
   }
 }

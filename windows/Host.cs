@@ -79,7 +79,7 @@ namespace CodexRelay {
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
       var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,p.disabled,key=p.ReadKey()}).ToArray();
       Write(new {command="configure",cfg.mode,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
-        cfg.fiveHourReserve,cfg.weekReserve,providers=sites});
+        cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,providers=sites});
     }
     public void Reload() {
       try {cfg=Local.Load();Configure();Publish();} catch { /* retain the last valid configuration */ }
@@ -92,7 +92,7 @@ namespace CodexRelay {
       gate.Target=null;
       var proc=child;
       child=null;
-      state.ready=false;state.pid=0;state.usable=null;
+      state.ready=false;state.pid=0;state.usable=null;state.totals=null;state.paused=null;
       if(proc!=null) {
         try {
           proc.StandardInput.Close();

@@ -8,20 +8,25 @@ using System.Windows.Controls;
 namespace CodexRelay {
   class ReserveDialog : Ui {
     public int FiveHour,Week;
+    public bool Strict;
     public ReserveDialog(Settings config):base("提前切换",510,true) {
       Body.Children.Add(Paragraph("在自动模式下，任一剩余额度达到或低于预留值时，下一次推理将使用备用站点并单独计费。两档都高于预留值后恢复官方。"));
       var five=Field(new TextBox{Text=config.fiveHourReserve.ToString(),MaxLength=2});
       var week=Field(new TextBox{Text=config.weekReserve.ToString(),MaxLength=2});
       Section("5 小时额度   ·   剩余百分比",five);
       Section("每周额度   ·   剩余百分比",week);
+      var strict=Check("达到预留值但没有可用密钥时，暂停推理",config.strictReserve);
+      Body.Children.Add(Gap(strict,0,15));
+      Body.Children.Add(Gap(Paragraph("未勾选时，缺少密钥会继续使用官方额度。"),0,5));
       Body.Children.Add(Gap(Paragraph("输入 0–99。设为 0 只关闭该窗口的提前切换，确认耗尽时仍会使用备用站点。要禁止中转，请选择「仅官方」。"),0,12));
       Body.Children.Add(Gap(Box(Paragraph("预留能降低输入框锁定的概率。单次任务或其他设备仍可能用完额度，已被客户端阻止的消息无法转发。"),Pale,12,10),0,9));
       var save=Btn("保存",()=>{
         if(!Int32.TryParse(five.Text,out FiveHour)||!Int32.TryParse(week.Text,out Week)||
           FiveHour<0||FiveHour>99||Week<0||Week>99){Warn("请填写 0 到 99 之间的整数。");return;}
+        Strict=strict.IsChecked==true;
         DialogResult=true;
       },Teal,White);
-      Body.Children.Add(Gap(Pair(Row(Btn("恢复默认",()=>{five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();})),
+      Body.Children.Add(Gap(Pair(Row(Btn("恢复默认",()=>{five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();strict.IsChecked=false;})),
         Row(Btn("取消",Close),Gap(save,9))),0,19));
     }
   }
