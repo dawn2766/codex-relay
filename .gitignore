@@ -1,0 +1,11 @@
+.local/
+build/
+dist/
+*.log
+*.user
+.env*
+node_modules/
+settings.json
+runtime.json
+auth.json
+config.toml

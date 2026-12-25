@@ -1,0 +1,257 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {once} from 'node:events'
+import {Readable} from 'node:stream'
+import {zstdCompressSync} from 'node:zlib'
+import {createRelay} from '../src/relay.mjs'
+import {Quota,limitError} from '../src/quota.mjs'
+import {parseProviders,relayBody} from '../src/protocol.mjs'
+
+const prefix='/0123456789abcdef0123456789abcdef/codex'
+const chat={'authorization':'Bearer chatgpt-private','chatgpt-account-id':'alice',
+  cookie:'x=session-private','content-type':'application/json','x-codex-turn-metadata':'private',
+  'thread-id':'private','originator':'Codex Desktop'}
+const input=[
+  {type:'additional_tools',role:'developer',tools:[{type:'namespace',name:'functions',tools:[]}]},
+  {type:'message',role:'user',content:[{type:'input_text',text:'earlier'}],
+    internal_chat_message_metadata_passthrough:{hidden:'private'}},
+  {type:'function_call',call_id:'tool1',name:'test',arguments:'{}'},
+  {type:'function_call_output',call_id:'tool1',output:'result'},
+  {type:'message',role:'user',content:[{type:'input_text',text:'continue'}]}
+]
+const prompt={input,model:'gpt-6.3-astra',stream:true,store:true,client_metadata:{identity:'private'},
+  prompt_cache_key:'private',metadata:{id:'private'},reasoning:{effort:'max'}}
+const sites=parseProviders([
+  {id:'north',baseUrl:'https://a.test/v1',key:'a-key'},
+  {id:'orbit',baseUrl:'https://b.test/v1/',key:''},
+  {id:'studio',baseUrl:'https://c.test/v1',key:'c-key'}])
+const hosts=['chatgpt.com','a.test','c.test']
+const response=(status, data, sse=false)=>({status,
+  headers:{'content-type':sse?'text/event-stream':'application/json','x-codex-primary-used-percent':'100',
+    'set-cookie':'problem=1','x-codex-turn-state':'server-private'},
+  stream:Readable.from((Array.isArray(data)?data:[JSON.stringify(data)]).map(x=>Buffer.from(x)))})
+const frame=(type,other={})=>'event: '+type+'\r\ndata: '+JSON.stringify({type,...other})+'\r\n\r\n'
+const success=()=>response(200,[frame('response.created'),frame('response.output_text.delta',{delta:'你好'}),frame('response.completed')],true)
+const noQuota=()=>response(429,{error:{type:'usage_limit_reached',resets_at:Math.floor(Date.now()/1000)+600}})
+const rate=(a,b,allow=false,accountId='alice',now=Math.floor(Date.now()/1000))=>({
+  accountId,ordinaryUsageAllowed:allow,rateLimits:{limitId:'codex',
+    primary:{usedPercent:a,windowDurationMins:300,resetsAt:now+200},
+    secondary:{usedPercent:b,windowDurationMins:10080,resetsAt:now+900}}})
+
+async function setup(t, fn=success, authorize=async()=>true) {
+  const calls=[], events=[]
+  const config={mode:'auto',providers:sites}
+  const quota=new Quota()
+  const server=createRelay({prefix,quota,settings:()=>config,authorize,report:(...e)=>events.push(e),
+    send:async req=>{calls.push(req);return fn(req,calls.length)}})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  const address='http://127.0.0.1:'+server.address().port
+  t.after(()=>{server.close();server.closeAllConnections()})
+  const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
+    {method:'POST',headers:{...chat,...extra}, body:Buffer.isBuffer(body)?body:JSON.stringify(body)})
+  const targets=()=>calls.map(r=>new URL(r.url).hostname)
+  return {events,config,quota,calls,request,targets,address}
+}
+
+test('automatic route preserves official zstd bodies, login and account data',async t=>{
+  const r=await setup(t)
+  const data=zstdCompressSync(JSON.stringify(prompt))
+  const answer=await r.request('/responses',data,{'content-encoding':'zstd'})
+  assert.deepEqual(r.targets(),[hosts[0]])
+  assert.equal(r.calls[0].headers.authorization,chat.authorization)
+  assert.deepEqual(r.calls[0].body,data)
+  assert.equal(answer.headers.get('x-codex-turn-state'),'server-private')
+  assert.match(await answer.text(),/你好/)
+})
+
+test('wrong account, missing key or nested bearer never initiates payment',async t=>{
+  const r=await setup(t, success, async account=>account==='alice')
+  r.config.mode='studio'
+  assert.equal((await r.request('/responses',prompt,{'chatgpt-account-id':'another'})).status,400)
+  assert.equal((await r.request('/responses',{...prompt,instructions:chat.authorization})).status,400)
+  r.config.mode='orbit'
+  assert.equal((await r.request()).status,400)
+  r.config.mode='studio'
+  r.config.providers=[...sites,{id:'elsewhere',baseUrl:'https://elsewhere.test/v1',key:'other-site-fixture'}]
+  assert.equal((await r.request('/responses',{...prompt,instructions:'other-site-fixture'})).status,400)
+  assert.deepEqual(r.calls,[])
+})
+
+test('parallel clients cannot share quota state across accounts or change the destination of an in-flight request',async t=>{
+  let ready,release
+  const wait=new Promise(resolve=>{release=resolve})
+  const sent=new Promise(resolve=>{ready=resolve})
+  const r=await setup(t,async (_req,n)=>{
+    if(n===1) {ready();await wait;return noQuota()}
+    return success()
+  })
+  const underway=r.request()
+  await sent
+  r.config.mode='official'
+  release()
+  assert.equal((await underway).status,429)
+  r.config.mode='auto'
+  await Promise.all([r.request(),r.request('/responses',prompt,{'chatgpt-account-id':'other'})])
+  assert.deepEqual(r.targets().sort(),['a.test','chatgpt.com','chatgpt.com'])
+})
+
+test('third party redirects blocked, ambiguous delivery never retried',async t=>{
+  const r=await setup(t,(_req,n)=>{
+    if(n===1)return response(307,{location:'https://evil.test'})
+    if(n===2)return success()
+    throw Object.assign(new Error('unknown delivery'),{code:'ECONNRESET'})
+  })
+  r.quota.update(rate(100,40))
+  assert.equal((await r.request()).status,200)
+  assert.equal((await r.request()).status,400)
+  assert.deepEqual(r.targets(),['a.test','c.test','a.test'])
+})
+
+test('enabled independent middle provider is tried before the last one, same model retained',async t=>{
+  const r=await setup(t,(_req,n)=>n===1?
+    response(400,{error:{message:"The model 'gpt-6.3-astra' is not supported"}}):success())
+  r.config.providers=sites.map(p=>p.id==='orbit'?{...p,key:'b-key'}:p)
+  r.quota.update(rate(100,30))
+  await r.request()
+  assert.deepEqual(r.targets(),['a.test','b.test'])
+  assert.equal(r.calls[1].headers.authorization,'Bearer b-key')
+  assert.equal(JSON.parse(r.calls[1].body).model,'gpt-6.3-astra')
+})
+
+test('official 429 -> same request on north -> next eligible site, no auth/session leakage',async t=>{
+  const r=await setup(t,(_req,n)=>n===1?noQuota():n===2?
+    response(400,{error:{code:'model_not_found'}}):success())
+  const answer=await r.request('/responses?account=private',zstdCompressSync(JSON.stringify(prompt)),{'content-encoding':'zstd'})
+  assert.deepEqual(r.targets(),hosts)
+  assert.match(await answer.text(),/你好/)
+  for (const [i,req] of r.calls.slice(1).entries()) {
+    assert.equal(req.headers.authorization,'Bearer '+(i?'c':'a')+'-key')
+    assert.doesNotMatch(req.url+JSON.stringify(req.headers)+req.body.toString(),/alice|private|cookie|chatgpt-account-id/)
+    const payload=JSON.parse(req.body)
+    assert.equal(payload.model,prompt.model)
+    assert.equal(payload.store,false)
+    assert.deepEqual(payload.input.map(x=>x.type),input.map(x=>x.type))
+    assert.equal(payload.input[3].call_id,'tool1')
+    assert.equal(payload.input[1].content[0].text,'earlier')
+  }
+  assert.equal(answer.headers.get('x-codex-turn-state'),null)
+  assert.equal(answer.headers.get('x-codex-primary-used-percent'),null)
+  assert.equal(answer.headers.get('set-cookie'),null)
+  assert.doesNotMatch(JSON.stringify(r.events),/private|key|alice|continue/)
+})
+
+test('server-confirmed five-hour or weekly exhaustion, account isolation and automatic recovery',async t=>{
+  const r=await setup(t)
+  r.quota.update(rate(100,20)); await r.request()
+  r.quota.update(rate(2,100)); await r.request()
+  await r.request('/responses',prompt,{'chatgpt-account-id':'bob'})
+  r.quota.update(rate(1,5,true)); await r.request()
+  r.quota.update(rate(100,1,true)); await r.request()
+  r.quota.update(rate(100,1,null)); await r.request()
+  assert.deepEqual(r.targets(),['a.test','a.test','chatgpt.com','chatgpt.com','chatgpt.com','chatgpt.com'])
+})
+
+test('proactive route protects either reserve without an official rejection and respects manual choices',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  for(const windows of [[94,97],[95,97],[20,98],[95,98],[1,99],[1,3]]) {
+    r.quota.update(rate(...windows,true))
+    await r.request()
+  }
+  r.quota.update(rate(95,99,true))
+  r.config.mode='official';await r.request()
+  r.config.mode='studio';await r.request()
+  r.config.mode='auto';r.config.providers=[];await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test','a.test','a.test','a.test','chatgpt.com',
+    'chatgpt.com','c.test','chatgpt.com'])
+})
+
+test('expiry, stale status and out-of-order polling return to official',()=>{
+  let now=1500
+  const q=new Quota(()=>now)
+  const rateAt=(a,b)=>rate(a,b,false,'alice',now)
+  q.update(rateAt(100,100))
+  now+=201
+  assert.ok(q.blocked('alice'))
+  now+=110
+  assert.ok(!q.blocked('alice'))
+  q.update(rateAt(100,20))
+  now+=200
+  assert.ok(!q.blocked('alice'))
+  const v=q.version
+  q.denied('alice',now+90)
+  q.update(rateAt(2,4),v)
+  assert.ok(q.blocked('alice'))
+  now+=91
+  assert.ok(!q.blocked('alice'))
+  assert.equal(limitError({error:{type:'rate_limit_exceeded'}}),null)
+})
+
+test('manual switching takes effect without a new client, never falls through a pinned site',async t=>{
+  const r=await setup(t,(_req,n)=>n===2?response(401,{error:{message:'private'}}):success())
+  r.config.mode='studio';await r.request()
+  const bad=await r.request()
+  assert.equal(bad.status,400)
+  assert.doesNotMatch(await bad.text(),/private/)
+  r.quota.update(rate(100,20));r.config.mode='official';await r.request()
+  r.config.mode='auto';await r.request()
+  assert.deepEqual(r.targets(),['c.test','c.test','chatgpt.com','a.test'])
+})
+
+test('status, authentication, transient 429 and network errors never open paid fallback',async t=>{
+  const r=await setup(t,(_req,n)=>{
+    if (n===5) throw new Error('cannot connect')
+    return response([0,401,429,503,403][n],{error:{code:'rate_limit_exceeded'}})
+  })
+  for(const expected of [401,429,503,403,502])assert.equal((await r.request()).status,expected)
+  assert.deepEqual(r.targets(),Array(5).fill('chatgpt.com'))
+})
+
+test('SSE exhaustion split across chunks is replaced before the first output',async t=>{
+  const fail=frame('response.failed',{response:{error:{code:'usage_limit_reached'}}})
+  const r=await setup(t,(_req,n)=>n===1?response(200,[': hi\n\n',frame('response.created'),fail.slice(0,15),fail.slice(15)],true):success())
+  const body=await (await r.request()).text()
+  assert.deepEqual(r.targets(),hosts.slice(0,2))
+  assert.doesNotMatch(body,/response.failed/)
+  assert.equal(body.match(/event: response.created/g).length,1)
+})
+
+test('after first text or tool event, never replay any part of a failed stream',async t=>{
+  const r=await setup(t,()=>response(200,[frame('response.output_item.added'),
+    frame('error',{error:{code:'usage_limit_reached'}})],true))
+  const body=await (await r.request()).text()
+  assert.match(body,/usage_limit_reached/)
+  assert.deepEqual(r.targets(),['chatgpt.com'])
+})
+
+test('other services, voice, Dots, and unknown models always use official',async t=>{
+  const r=await setup(t)
+  r.config.mode='studio'
+  for(const path of ['/models','/audio/speech','/audio/transcriptions','/realtime','/hosts','/dots','/responses/stats'])
+    await r.request(path)
+  for (const originator of ['dots','codex-dot','speech','voice','codex_guardian','codex_cli_rs','extension']) await r.request('/responses',prompt,{originator})
+  await r.request('/responses',{...prompt,model:'codex-auto-review'})
+  await r.request('/responses',prompt,{'chatgpt-account-id':''})
+  assert.ok(r.targets().every(h=>h==='chatgpt.com'))
+})
+
+test('separate compaction endpoint retains the full ordered context',async t=>{
+  const r=await setup(t,()=>response(200,{output:[{type:'compaction',encrypted_content:'opaque'}]}))
+  r.config.mode='studio'
+  await r.request('/responses/compact',{model:prompt.model,input})
+  assert.equal(r.calls[0].url,'https://c.test/v1/responses/compact')
+  assert.equal(JSON.parse(r.calls[0].body).input.length,input.length)
+})
+
+test('untrusted origins, wrong path and incomplete linked context are denied',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  assert.equal((await fetch(r.address+'/responses')).status,404)
+  assert.equal((await r.request('/responses',prompt,{origin:'https://other.test'})).status,404)
+  assert.equal((await r.request('/responses',{...prompt,previous_response_id:'opaque'})).status,400)
+  assert.throws(()=>relayBody({...prompt,tools:[{type:'mcp',headers:{secret:'hidden'}}]}))
+  assert.throws(()=>parseProviders([{id:'http',baseUrl:'http://other.test',key:'x'}]))
+  assert.throws(()=>parseProviders([{id:'bad',baseUrl:'https://a.test?a=1',key:'x'}]))
+  assert.deepEqual(r.calls,[])
+})

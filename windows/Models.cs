@@ -1,0 +1,172 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+using System.Web.Script.Serialization;
+
+namespace CodexRelay {
+  public class Site {
+    public string id,baseUrl,envKey,secret;
+    public bool inline,imported,disabled;
+    public string ReadKey() {
+      if(disabled || inline) return "";
+      try {
+        if(!String.IsNullOrEmpty(secret))
+          return Encoding.UTF8.GetString(ProtectedData.Unprotect(Convert.FromBase64String(secret),null,DataProtectionScope.CurrentUser));
+        if(!String.IsNullOrWhiteSpace(envKey)) {
+          string value=(Environment.GetEnvironmentVariable(envKey,EnvironmentVariableTarget.User)
+            ?? Environment.GetEnvironmentVariable(envKey,EnvironmentVariableTarget.Machine) ?? "").Trim();
+          return value.All(c=>c>=33 && c<=126)?value:"";
+        }
+      }catch{}
+      return "";
+    }
+    public void Protect(string value) {
+      secret=String.IsNullOrEmpty(value)?"":Convert.ToBase64String(ProtectedData.Protect(
+        Encoding.UTF8.GetBytes(value),null,DataProtectionScope.CurrentUser));
+    }
+    public bool Matches(Site s) {
+      return s!=null && id==s.id && baseUrl==s.baseUrl && envKey==s.envKey && inline==s.inline;
+    }
+    public bool Valid() {
+      Uri uri;
+      return Regex.IsMatch(id??"", @"^[a-zA-Z0-9_-]{1,32}$") &&
+        !new[]{"auto","official","local","openai","chatgpt"}.Contains(id.ToLowerInvariant()) &&
+        Uri.TryCreate(baseUrl,UriKind.Absolute,out uri) &&
+        Regex.IsMatch(baseUrl,@"^https://[a-z0-9.-]+\.[a-z]{2,}(:[0-9]+)?(/[a-z0-9/_.~-]*)?$",RegexOptions.IgnoreCase)
+        && !baseUrl.EndsWith("/responses") && !baseUrl.Contains("..");
+    }
+    public string Source() {
+      if(disabled)return "已停用";
+      if(inline)return "配置文件";
+      if(ReadKey()=="")return "缺少密钥";
+      return !String.IsNullOrEmpty(secret)?"本机加密":"环境变量";
+    }
+  }
+  public class Settings {
+    public string node,executable,prefix,mode;
+    public int port;
+    public bool alwaysOn;
+    public const int DefaultFiveHour=5,DefaultWeek=2;
+    public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
+    public List<Site> providers;
+    public void Validate() {
+      if(providers==null || port<1025 || port>65535 ||
+        fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
+        !Regex.IsMatch(prefix??"", @"^/[0-9a-f]{32,64}/codex$") ||
+        providers.Any(x=>!x.Valid()) || providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
+        throw new InvalidDataException("站点或本机端口配置无效。");
+      if(mode!="auto" && mode!="official" && !providers.Any(s=>s.id==mode && !s.disabled))mode="official";
+    }
+  }
+  public class Period { public double used; public int mins; public long reset; }
+  public class Quota {
+    public Period[] windows;
+    public long updated,until;
+    public string reason;
+    public int[] triggered;
+  }
+  public class Activity { public string site,kind; public int code; public long at; }
+  public class State {
+    public bool ready,listening,desktop;
+    public int pid,controller;
+    public string mode,phase;
+    public Activity last;
+    public Quota quota;
+    public long connected;
+    public string[] usable;
+  }
+  public class Discovery {
+    public List<Site> sites;
+    public bool official,custom;
+    public int omitted;
+    public const string ProviderHelp="请先将 Codex 默认服务商设为 OpenAI。直接选择第三方会跳过 Relay，已添加的站点可以保留。";
+    public string Warning(Settings cfg,string text) {
+      if(!official)return ProviderHelp;
+      string endpoint="http://127.0.0.1:"+cfg.port+cfg.prefix;
+      if(!custom || !Regex.IsMatch(text.TrimStart('\uFEFF'),
+          "(?m)^[ \\t]*openai_base_url[ \\t]*=[ \\t]*[\"']"+Regex.Escape(endpoint)+"[\"'][ \\t]*(?:#.*)?\\r?$"))
+        return "本机入口未接入。需要自动切换时，请重新运行安装程序并检查模型入口。";
+      return "";
+    }
+  }
+  static class Local {
+    public const string Version="1.0.0";
+    public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
+    public static readonly string Config=Path.Combine(Root,"settings.json");
+    public static readonly string Status=Path.Combine(Root,"runtime.json");
+    public static readonly string Scope=@"Local\CodexRelay."+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
+    public static string CodexConfig {
+      get {
+        string dir=Environment.GetEnvironmentVariable("CODEX_HOME");
+        return Path.Combine(String.IsNullOrWhiteSpace(dir)?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex"):dir,"config.toml");
+      }
+    }
+    public static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}}
+    public static string Serialize(object value) {return new JavaScriptSerializer().Serialize(value);}
+    public static T Parse<T>(string data) {return new JavaScriptSerializer().Deserialize<T>(data);}
+    public static Settings Load() {
+      var settings=Parse<Settings>(File.ReadAllText(Config,Encoding.UTF8));
+      settings.Validate();
+      return settings;
+    }
+    public static void Atomic(string path,string value) {
+      var tmp=path+"."+Guid.NewGuid().ToString("N")+".new";
+      try {
+        File.WriteAllText(tmp,value,new UTF8Encoding(false));
+        if(File.Exists(path))File.Replace(tmp,path,null);
+        else File.Move(tmp,path);
+      } finally {if(File.Exists(tmp))File.Delete(tmp);}
+    }
+    public static void Signal(string suffix) {
+      using(var e=new EventWaitHandle(false,EventResetMode.AutoReset,Scope+suffix))e.Set();
+    }
+    public static Settings Change(Action<Settings> edit) {
+      using(var m=new Mutex(false,Scope+".settings")) {
+        try {if(!m.WaitOne(3000))throw new IOException("设置正忙，请稍后重试。");}
+        catch(AbandonedMutexException){}
+        try {
+          var cfg=Load();
+          edit(cfg);
+          cfg.Validate();
+          Atomic(Config,Serialize(cfg));
+          Signal(".configure");
+          return cfg;
+        } finally {m.ReleaseMutex();}
+      }
+    }
+    public static ProcessStartInfo Hidden(string file,string args) {
+      var psi=new ProcessStartInfo(file,args){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Root,
+        RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
+      foreach(string key in new[]{"NODE_OPTIONS","NODE_PATH","NODE_TLS_REJECT_UNAUTHORIZED","NODE_USE_ENV_PROXY","NODE_EXTRA_CA_CERTS"})
+        psi.EnvironmentVariables.Remove(key);
+      return psi;
+    }
+    public static string Run(string file,string args,int seconds) {
+      using(var process=Process.Start(Hidden(file,args))) {
+        var output=process.StandardOutput.ReadToEndAsync();
+        var error=process.StandardError.ReadToEndAsync();
+        if(!process.WaitForExit(seconds*1000)) { process.Kill();throw new IOException("本机检查超时。"); }
+        if(process.ExitCode!=0)throw new IOException("本机检查失败。请检查登录和配置文件。");
+        return (output.Result+"\n"+error.Result).Trim().TrimStart('\uFEFF');
+      }
+    }
+    public static Discovery Scan(string node,string root) {
+      string file=Path.Combine(root,@"src\discover.mjs");
+      return Parse<Discovery>(Run(node,"\""+file+"\"",12));
+    }
+    public static string FindCodex() {
+      var ps=Path.Combine(Environment.SystemDirectory,@"WindowsPowerShell\v1.0\powershell.exe");
+      string script="[Console]::OutputEncoding=[Text.Encoding]::UTF8; (Get-AppxPackage -Name OpenAI.Codex | Sort-Object Version -Descending | Select-Object -First 1).InstallLocation";
+      string dir=Run(ps,"-NoLogo -NoProfile -NonInteractive -Command \""+script+"\"",15);
+      string file=Path.Combine(dir,@"app\resources\codex.exe");
+      if(dir.Length==0 || !File.Exists(file))throw new IOException("请先安装 Windows 版 Codex 桌面应用。");
+      return file;
+    }
+  }
+}

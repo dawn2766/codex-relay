@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="night" x1=".1" x2=".85" y2="1">
+      <stop stop-color="#243952"/><stop offset=".52" stop-color="#111E36"/><stop offset="1" stop-color="#0B1428"/>
+    </linearGradient>
+    <linearGradient id="ice">
+      <stop stop-color="#0D9DAA"/><stop offset=".52" stop-color="#34E0C5"/><stop offset="1" stop-color="#ADFFE8"/>
+    </linearGradient>
+    <linearGradient id="ember">
+      <stop stop-color="#FF7652"/><stop offset=".53" stop-color="#FF9853"/><stop offset="1" stop-color="#FFDA85"/>
+    </linearGradient>
+    <path id="turn" d="M40 121 75 70C82 60 92 55 105 55H148V38Q148 27 158 33L217 74Q224 79 217 85L158 126Q148 132 148 121V103H109Q101 103 96 108L67 140Q56 150 45 142Q34 134 40 121Z"/>
+  </defs>
+  <rect x="5" y="5" width="246" height="246" rx="60" fill="url(#night)" stroke="#32435E" stroke-width="2"/>
+  <use href="#turn" fill="url(#ice)"/>
+  <use href="#turn" transform="rotate(180 128 128)" fill="url(#ember)"/>
+</svg>

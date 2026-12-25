@@ -1,0 +1,120 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text.RegularExpressions;
+using System.Windows;
+using System.Windows.Controls;
+
+namespace CodexRelay {
+  class ReserveDialog : Ui {
+    public int FiveHour,Week;
+    public ReserveDialog(Settings config):base("提前切换",510,true) {
+      Body.Children.Add(Paragraph("在自动模式下，任一剩余额度达到或低于预留值时，下一次推理将使用备用站点并单独计费。两档都高于预留值后恢复官方。"));
+      var five=Field(new TextBox{Text=config.fiveHourReserve.ToString(),MaxLength=2});
+      var week=Field(new TextBox{Text=config.weekReserve.ToString(),MaxLength=2});
+      Section("5 小时额度   ·   剩余百分比",five);
+      Section("每周额度   ·   剩余百分比",week);
+      Body.Children.Add(Gap(Paragraph("输入 0–99。设为 0 只关闭该窗口的提前切换，确认耗尽时仍会使用备用站点。要禁止中转，请选择「仅官方」。"),0,12));
+      Body.Children.Add(Gap(Box(Paragraph("预留能降低输入框锁定的概率。单次任务或其他设备仍可能用完额度，已被客户端阻止的消息无法转发。"),Pale,12,10),0,9));
+      var save=Btn("保存",()=>{
+        if(!Int32.TryParse(five.Text,out FiveHour)||!Int32.TryParse(week.Text,out Week)||
+          FiveHour<0||FiveHour>99||Week<0||Week>99){Warn("请填写 0 到 99 之间的整数。");return;}
+        DialogResult=true;
+      },Teal,White);
+      Body.Children.Add(Gap(Pair(Row(Btn("恢复默认",()=>{five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();})),
+        Row(Btn("取消",Close),Gap(save,9))),0,19));
+    }
+  }
+  class ImportDialog : Ui {
+    public readonly List<Site> Selected=new List<Site>();
+    readonly List<Tuple<Site,CheckBox>> choices=new List<Tuple<Site,CheckBox>>();
+    public ImportDialog(Discovery data,List<Site> existing):base("从 Codex 导入",570,true) {
+      Body.Children.Add(Paragraph("仅识别用户级配置中的独立凭据。请核对域名，勾选允许接收对话并按量计费的站点。"));
+      var entries=new StackPanel();
+      foreach(var p in data.sites) {
+        var before=existing.FirstOrDefault(x=>String.Equals(p.id,x.id,StringComparison.OrdinalIgnoreCase));
+        bool linked=p.Matches(before) && before.imported && !before.disabled;
+        var check=Check(p.id,false);
+        check.IsEnabled=!linked;
+        var box=new StackPanel();
+        string action=linked?"已关联":before!=null?"替换原配置":p.Source();
+        bool missing=action=="缺少密钥";
+        box.Children.Add(Pair(check,Pill(action,linked?Gray:missing?Red:Teal,linked?Pale:missing?"#FFF1E6":Mint)));
+        box.Children.Add(Gap(Txt(p.baseUrl,13,Gray),20,5));
+        string auth=p.inline?"引用 Codex 配置中的独立令牌":"环境变量  "+p.envKey;
+        box.Children.Add(Gap(Txt(auth,12,Gray),20,3));
+        if(before!=null && before.baseUrl!=p.baseUrl)box.Children.Add(Gap(Txt("原地址  "+before.baseUrl,12,Red),20,3));
+        entries.Children.Add(Gap(Box(box),0,10));
+        choices.Add(Tuple.Create(p,check));
+      }
+      if(data.sites.Count==0)entries.Children.Add(Gap(Paragraph("没有发现支持导入的站点。可以返回后手动添加。"),0,14));
+      Body.Children.Add(entries);
+      if(data.omitted!=0) Body.Children.Add(Gap(Paragraph("已跳过 "+data.omitted+" 个使用官方登录、外部认证或不兼容接口的配置。"),0,10));
+      var apply=Btn("关联所选站点",()=>{
+        Selected.AddRange(choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1));
+        if(Selected.Count==0){Warn("请先选择要关联的站点。");return;}
+        if(Selected.Any(p=>existing.Any(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase))) &&
+          MessageBox.Show(this,"同名站点原有的地址、凭据和停用状态将被替换，优先级保持不变。确认继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)
+          {Selected.Clear();return;}
+        DialogResult=true;
+      },Teal,White);
+      apply.IsEnabled=choices.Any(x=>x.Item2.IsEnabled);
+      Body.Children.Add(Gap(Pair(new Border(),Row(Btn("返回",Close),Gap(apply,10))),0,17));
+    }
+    public static void Apply(List<Site> sites,List<Site> selection) {
+      foreach(var p in selection) {
+        int i=sites.FindIndex(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase));
+        if(i<0)sites.Add(p);else sites[i]=p;
+      }
+    }
+  }
+  class Editor : Ui {
+    public Site Result;
+    public Editor(Site old,List<Site> others):base(old==null?"添加备用站点":"编辑备用站点",550,true) {
+      bool add=old==null;
+      var original=old??new Site();
+      var id=Field(new TextBox{Text=original.id??"",MaxLength=32,IsReadOnly=!add});
+      var url=Field(new TextBox{Text=original.baseUrl??"",MaxLength=512});
+      var env=Field(new TextBox{Text=original.envKey??"",MaxLength=100});
+      var key=Field(new PasswordBox{MaxLength=4096});
+      Section("站点 ID",id);
+      Section("HTTPS 根地址   ·   例如 https://api.example.com/v1",url);
+      Section("密钥环境变量   ·   例如 SERVICE_API_KEY",env);
+      Section("或输入独立 API Key   ·   仅在本机加密保存",key);
+      var clear=Check("清除本机密钥，使用环境变量",false);
+      if(!String.IsNullOrEmpty(original.secret))Body.Children.Add(Gap(clear,0,9));
+      var enabled=Check("启用此站点",!original.disabled);
+      Body.Children.Add(Gap(enabled,0,15));
+      if(original.imported) Body.Children.Add(Gap(Paragraph("已关联 Codex。修改地址或凭据将解除关联。"),0,10));
+      Body.Children.Add(Gap(Paragraph("启用后，推理所需的历史、代码和工具结果可能发送到该站并产生费用。请核对地址。"),0,9));
+      var save=Btn("保存站点",()=>{
+        string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
+        var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true};
+        if(!site.Valid() || others.Any(p=>p!=old && String.Equals(p.id,name,StringComparison.OrdinalIgnoreCase))) {
+          Warn("请使用唯一的英文、数字或短横线 ID 和有效的 HTTPS 根地址，不含密钥、参数或 /responses。");return;
+        }
+        bool detach=endpoint!=original.baseUrl || variable!=(original.envKey??"") || token!="" || clear.IsChecked==true;
+        if(detach && variable!="" && (!Regex.IsMatch(variable,@"^[A-Za-z_][A-Za-z0-9_]*_API_KEY$",RegexOptions.IgnoreCase) ||
+            Regex.IsMatch(variable,@"^(OPENAI|CHATGPT|CODEX)_",RegexOptions.IgnoreCase))) {
+          Warn("请使用站点专用的变量名，例如 SERVICE_API_KEY。");return;
+        }
+        if(!add && endpoint!=original.baseUrl && variable!="" && String.Equals(variable,original.envKey,StringComparison.OrdinalIgnoreCase)) {
+          Warn("地址已更改。请使用新的独立环境变量，或清空变量后重新输入密钥。");return;
+        }
+        if(token!="" && !Regex.IsMatch(token,@"^[\x21-\x7e]+$")) {Warn("密钥不能包含空格或换行。");return;}
+        if(!detach) {site.inline=original.inline;site.imported=original.imported;}
+        if(token!="")site.Protect(token);
+        else if(endpoint==original.baseUrl && clear.IsChecked!=true)site.secret=original.secret;
+        if(!site.inline && String.IsNullOrEmpty(site.secret) && variable=="") {
+          Warn("请指定独立的环境变量或密钥。");return;
+        }
+        Result=site;DialogResult=true;
+      },Teal,White);
+      var remove=Btn("移除",()=>{
+        if(MessageBox.Show(this,"从 Relay 移除此站点及本机保存的密钥？Codex 配置和环境变量将保留。",Title,MessageBoxButton.OKCancel)==MessageBoxResult.OK)DialogResult=true;
+      },White,Red);
+      remove.Visibility=add?Visibility.Hidden:Visibility.Visible;
+      Body.Children.Add(Gap(Pair(remove,Row(Btn("取消",Close),Gap(save,9))),0,21));
+    }
+  }
+}

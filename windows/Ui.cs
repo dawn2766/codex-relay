@@ -1,0 +1,183 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Reflection;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
+using System.Windows.Markup;
+using System.Windows.Shapes;
+using System.Windows.Interop;
+using System.Windows.Shell;
+
+namespace CodexRelay {
+  // Shared native WPF controls. All XAML and path geometry are app resources.
+  class Ui : Window {
+    public const string Ink="#14243B",Gray="#5E7086",Teal="#007C71",Mint="#DDF7F0",Pale="#F3F6F9",
+      Soft="#E7ECF2",White="#FFFFFF",Signal="#57E5C1",Amber="#FFB164",Red="#AF412D";
+    static readonly Dictionary<string,Brush> brushes=new Dictionary<string,Brush>();
+    public static Brush B(string color) {
+      Brush b;
+      if(!brushes.TryGetValue(color,out b)) {
+        b=(SolidColorBrush)new BrushConverter().ConvertFromString(color);
+        b.Freeze();brushes[color]=b;
+      }
+      return b;
+    }
+    public static readonly FontFamily Sans=new FontFamily("Segoe UI, Microsoft YaHei UI");
+    static readonly ControlTemplate ButtonTemplate=(ControlTemplate)XamlReader.Parse(@"
+      <ControlTemplate TargetType='Button' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                       xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+        <Grid>
+          <Border Background='{TemplateBinding Background}' CornerRadius='8'
+            BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'/>
+          <Border x:Name='overlay' Background='#FF60758C' CornerRadius='8' Opacity='0'/>
+          <ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='Center' VerticalAlignment='Center'/>
+        </Grid>
+        <ControlTemplate.Triggers>
+          <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='overlay' Property='Opacity' Value='0.10'/></Trigger>
+          <Trigger Property='IsPressed' Value='True'><Setter TargetName='overlay' Property='Opacity' Value='0.19'/></Trigger>
+          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.38'/></Trigger>
+        </ControlTemplate.Triggers>
+      </ControlTemplate>");
+    static readonly Dictionary<string,string> Paths=new Dictionary<string,string> {
+      {"close","M6,6 L18,18 M6,18 L18,6"},{"min","M5,13 L19,13"},
+      {"down","M6,9 L12,15 18,9"},{"up","M6,15 L12,9 18,15"},
+      {"check","M4,12 L9,17 20,6"},{"plus","M12,5 L12,19 M5,12 L19,12"},
+      {"refresh","M20,9 A8.4,8.4 0 1 0 20,16 M20,3 L20,9 14,9"},
+      {"import","M12,3 L12,15 M7,10 L12,15 17,10 M4,15 L4,20 20,20 20,15"},
+      {"edit","M4,20 L9,19 21,7 17,3 5,15 Z M14,6 L18,10"},
+      {"auto","M4,8 L19,8 15,4 M20,16 L5,16 9,20"},
+      {"shield","M12,3 L20,6 20,11 Q19,18 12,21 Q5,18 4,11 L4,6 Z M9,12 L11,14 15,10"},
+      {"pin","M8,4 L16,4 15,11 19,15 5,15 9,11 Z M12,15 L12,21"},
+      {"time","M21,12 A9,9 0 1 0 3,12 A9,9 0 1 0 21,12 M12,7 L12,12 15,14"},
+      {"gear","M4,7 L8,7 M12,7 L20,7 M4,17 L13,17 M17,17 L20,17 M12,7 A2,2 0 1 1 8,7 A2,2 0 1 1 12,7 M17,17 A2,2 0 1 1 13,17 A2,2 0 1 1 17,17"}
+    };
+    public readonly StackPanel Body=new StackPanel();
+    public readonly Grid Header;
+    public readonly TextBlock Heading;
+    protected readonly StackPanel Tools=Row();
+    public Ui(string title,double width,bool small=false) {
+      Title=title;
+      FontFamily=Sans;FontSize=14;Foreground=B(Ink);
+      Width=width;
+      MaxWidth=Math.Max(320,SystemParameters.WorkArea.Width-16);
+      MaxHeight=Math.Max(350,SystemParameters.WorkArea.Height-24);
+      SizeToContent=SizeToContent.Height;
+      WindowStartupLocation=WindowStartupLocation.CenterScreen;
+      WindowStyle=WindowStyle.None;
+      ResizeMode=ResizeMode.CanMinimize;
+      Background=B(Pale);
+      WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=0,ResizeBorderThickness=new Thickness(0),
+        CornerRadius=new CornerRadius(12),GlassFrameThickness=new Thickness(0),UseAeroCaptionButtons=false});
+      UseLayoutRounding=true;
+      TextOptions.SetTextFormattingMode(this,TextFormattingMode.Ideal);
+      RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.HighQuality);
+      var image=new BitmapImage();
+      using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Mark.png")) {
+        image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.StreamSource=stream;image.EndInit();image.Freeze();
+      }
+      Icon=image;
+      var head=Row();
+      if(!small)head.Children.Add(Gap(new Image{Source=image,Width=38,Height=38},0,0,11,0));
+      Heading=Txt(title,small?18:21,Ink,true);
+      head.Children.Add(Heading);
+      if(!small) head.Children.Add(Gap(Txt("v"+Local.Version,11,Gray),9,5,0,0));
+      if(!small) Tools.Children.Add(IconButton("min","最小化",()=>WindowState=WindowState.Minimized));
+      Tools.Children.Add(IconButton("close","关闭",Close));
+      Header=Pair(head,Tools);
+      Header.Background=Brushes.Transparent;
+      Header.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)DragMove();};
+      Gap(Header,24,small?16:19,15,small?12:17);
+      var dock=new DockPanel{Background=B(Pale)};
+      DockPanel.SetDock(Header,Dock.Top);
+      dock.Children.Add(Header);
+      Gap(Body,24,0,24,21);
+      dock.Children.Add(new ScrollViewer{Content=Body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false});
+      Content=dock;
+      PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape)Close();};
+      SourceInitialized+=(s,e)=>{
+        var hwnd=new WindowInteropHelper(this).Handle;
+        int round=2;
+        DwmSetWindowAttribute(hwnd,33,ref round,4);
+      };
+    }
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd,int attr,ref int value,int size);
+    public static T Gap<T>(T c,double l=0,double t=0,double r=0,double b=0) where T:FrameworkElement {
+      c.Margin=new Thickness(l,t,r,b);return c;
+    }
+    public static TextBlock Txt(string text,double size=14,string color=Ink,bool bold=false) {
+      return new TextBlock{Text=text,FontSize=size,Foreground=B(color),FontWeight=bold?FontWeights.SemiBold:FontWeights.Normal,
+        TextTrimming=TextTrimming.CharacterEllipsis,VerticalAlignment=VerticalAlignment.Center};
+    }
+    public static TextBlock Paragraph(string text,string color=Gray) {
+      var p=Txt(text,13,color);
+      p.TextWrapping=TextWrapping.Wrap;p.LineHeight=21;return p;
+    }
+    public static StackPanel Row(params UIElement[] children) {
+      var row=new StackPanel{Orientation=Orientation.Horizontal,VerticalAlignment=VerticalAlignment.Center};
+      foreach(var child in children)row.Children.Add(child);
+      return row;
+    }
+    public static Grid Pair(FrameworkElement left,FrameworkElement right) {
+      var g=new Grid();
+      g.ColumnDefinitions.Add(new ColumnDefinition());
+      g.ColumnDefinitions.Add(new ColumnDefinition{Width=GridLength.Auto});
+      Grid.SetColumn(right,1);
+      g.Children.Add(left);g.Children.Add(right);return g;
+    }
+    public static Border Box(UIElement child,string bg=White,int pad=16,int radius=14,string edge=Soft) {
+      return new Border{Background=B(bg),Child=child,Padding=new Thickness(pad),CornerRadius=new CornerRadius(radius),
+        BorderBrush=B(edge),BorderThickness=new Thickness(bg==edge?0:1)};
+    }
+    public static Border Pill(string value,string color=Teal,string bg=Mint) {
+      var c=Box(Txt(value,12,color,true),bg,0,12,bg);
+      c.Padding=new Thickness(10,4,10,4);c.VerticalAlignment=VerticalAlignment.Center;return c;
+    }
+    public static Viewbox Symbol(string key,string color=Gray,double size=17) {
+      var canvas=new Canvas{Width=24,Height=24};
+      canvas.Children.Add(new System.Windows.Shapes.Path{Data=Geometry.Parse(Paths[key]),Stroke=B(color),StrokeThickness=2,
+        StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round});
+      return new Viewbox{Width=size,Height=size,Child=canvas,VerticalAlignment=VerticalAlignment.Center};
+    }
+    public static Button Btn(string label,Action click,string bg=White,string color=Ink,string icon=null) {
+      var row=Row();
+      if(icon!=null)row.Children.Add(Gap(Symbol(icon,color),0,0,label==""?0:6,0));
+      if(label!="")row.Children.Add(Txt(label,13,color,true));
+      var b=new Button{Template=ButtonTemplate,Content=row,Height=34,Padding=new Thickness(12,0,12,0),Background=B(bg),
+         BorderBrush=B(Soft),BorderThickness=new Thickness(bg==White?1:0),Cursor=Cursors.Hand,VerticalAlignment=VerticalAlignment.Center};
+      b.Click+=(s,e)=>click();
+      System.Windows.Automation.AutomationProperties.SetName(b,label);
+      return b;
+    }
+    public static Button IconButton(string key,string tip,Action click,string color=Gray) {
+      var b=Btn("",click,"Transparent",color,key);
+      b.ToolTip=tip;b.Width=32;b.Height=32;b.Padding=new Thickness(0);
+      System.Windows.Automation.AutomationProperties.SetName(b,tip);
+      return b;
+    }
+    public static Border Separator() {return new Border{Height=1,Background=B(Soft)};}
+    public static CheckBox Check(string label,bool value) {
+      return new CheckBox{Content=Txt(label,13,Ink,true),IsChecked=value,VerticalContentAlignment=VerticalAlignment.Center,
+        VerticalAlignment=VerticalAlignment.Center,Cursor=Cursors.Hand};
+    }
+    public static T Field<T>(T field) where T:Control {
+      field.Background=B(White);field.Padding=new Thickness(10,7,10,7);
+      field.BorderBrush=B("#CED8E3");field.BorderThickness=new Thickness(1);
+      field.FontSize=14;field.VerticalContentAlignment=VerticalAlignment.Center;
+      return field;
+    }
+    protected void Warn(string message) {MessageBox.Show(this,message,"Codex Relay",MessageBoxButton.OK,MessageBoxImage.Warning);}
+    protected void Section(string label,Control field) {
+      Body.Children.Add(Gap(Txt(label,13,Ink,true),0,13,0,6));Body.Children.Add(field);
+    }
+    public static void Modal(Ui owner,Ui child) {
+      child.Owner=owner;child.WindowStartupLocation=WindowStartupLocation.CenterOwner;
+      child.ShowInTaskbar=false;child.ShowDialog();
+    }
+  }
+}
