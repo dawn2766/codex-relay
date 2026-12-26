@@ -143,8 +143,13 @@ $stub=Join-Path $base 'Fixture.cs'
 [IO.File]::WriteAllText($stub,'class Fixture { static void Main() { System.Threading.Thread.Sleep(120000); } }')
 & $compiler /nologo /target:winexe "/out:$fixture" $stub
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
-& $compiler /nologo /target:winexe /define:WATCHER,RELAY_TEST "/out:$watch" (Join-Path $root 'windows\Follow.cs')
-if($LASTEXITCODE){throw 'Watcher compilation failed'}
+function Build-TestWatcher([switch]$Legacy) {
+  $flags='WATCHER,RELAY_TEST'
+  if($Legacy){$flags+=',LEGACY_WINDOWS'}
+  & $compiler /nologo /platform:x64 /optimize+ /target:winexe "/define:$flags" "/out:$watch" (Join-Path $root 'windows\Follow.cs')
+  if($LASTEXITCODE){throw 'Watcher compilation failed'}
+}
+Build-TestWatcher
 function Get-TestRelayProcess([string]$File) {
   Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($File)) -ErrorAction SilentlyContinue |
     Where-Object {$_.Path -eq $File}
@@ -285,15 +290,29 @@ try {
   [IO.File]::WriteAllText($file,$original)
   Start-Sleep -Milliseconds 1300
   if((Get-TestRelayProcess $app) -or (Test-Path -LiteralPath $marker)){throw 'Permanent disconnect was undone'}
+  # Exercise the older Windows fallback with the same entry point, both
+  # when the desktop exists already and when it starts after the helper.
+  Build-TestWatcher -Legacy
   # An untouched default installation can have no config at all. Removing
   # the last owned URL then leaves an empty file on the next desktop start.
   [IO.File]::Delete($file)
   Invoke-TestRelay '--watch'
-  Wait-TestState {Test-Connected} 'first follow with no pre-existing config'
+  Wait-TestState {Test-Connected} 'legacy fallback attaches to a running desktop without pre-existing config'
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   Wait-TestState {Test-Waiting ''} 'default config restored after desktop exit'
-  $desktop=Start-TestDesktop
-  Wait-TestState {Test-Connected} 'unchanged empty config reconnects on the next launch'
+  $otherDir=[IO.Directory]::CreateDirectory((Join-Path $base 'other')).FullName
+  $decoy=Join-Path $otherDir 'RelayFixture.exe'
+  Copy-Item -LiteralPath $fixture -Destination $decoy
+  $unrelated=Start-Process -FilePath $decoy -WorkingDirectory $otherDir -WindowStyle Hidden -PassThru
+  try {
+    Start-Sleep -Milliseconds 1200
+    if(!(Test-Waiting '')){throw 'A same-name process outside the desktop directory activated Relay'}
+    $desktop=Start-TestDesktop
+    Wait-TestState {Test-Connected} 'legacy fallback ignores a namesake and reconnects with unchanged empty config'
+  } finally {
+    if(!$unrelated.HasExited){$unrelated.Kill();[void]$unrelated.WaitForExit(2500)}
+    $unrelated.Dispose()
+  }
   Invoke-TestRelay '--detach'
   Wait-TestState {!(Get-TestRelayProcess $app) -and !(Test-Path -LiteralPath $marker)} 'disconnect after default config follow'
   [IO.File]::WriteAllText($file,$original)

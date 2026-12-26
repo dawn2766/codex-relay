@@ -74,8 +74,9 @@ namespace CodexRelay {
       Render(new ImportDialog(catalog,new List<Site>()),"import");
       Render(new Editor(null,cfg.providers),"editor");
       Render(new ReserveDialog(cfg),"reserve");
+      var version=new Version(Local.Version);
       Render(new UpdateDialog(cfg,new Release{
-        tag_name="v1.10.1",
+        tag_name="v"+version.ToString(2)+"."+(version.Build+1),
         assets=new[]{new Release.Asset{name=Updates.FileName,size=34900000}},
         body="## 更新内容\n\n- 改善连接恢复时的状态提示。\n- 优化长对话中的站点切换。\n- 修复窗口最小化后的显示问题。"
       }),"update");

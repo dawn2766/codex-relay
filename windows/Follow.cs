@@ -25,8 +25,74 @@ namespace CodexRelay {
 #endif
     static readonly int Session=Process.GetCurrentProcess().SessionId;
     static Process desktop;
-    // Enumerate names once per probe. Process.GetProcessesByName builds a
-    // full .NET process/thread snapshot for each name on .NET Framework.
+#if RELAY_TEST
+    static readonly string[] Names={"RelayFixture.exe"};
+#else
+    static readonly string[] Names={"Codex.exe","ChatGPT.exe"};
+#endif
+    // SYSTEM_BASICPROCESS_INFORMATION (winternl.h) uses a counted UTF-16
+    // name inside the snapshot. Only materialize names of a matching length.
+    [StructLayout(LayoutKind.Sequential)]
+    struct BasicProcess {
+      public int next;
+      public IntPtr id,parent;
+      public ulong sequence;
+      public ushort nameBytes,maxNameBytes;
+      public IntPtr name;
+    }
+    [DllImport("ntdll.dll")]
+    static extern int NtQuerySystemInformation(int infoClass,IntPtr buffer,int capacity,out int used);
+#if RELAY_TEST && LEGACY_WINDOWS
+    const int SystemBasicProcessInformation=-1; // Force STATUS_INVALID_INFO_CLASS on newer hosts.
+#else
+    const int SystemBasicProcessInformation=252;
+#endif
+    const int NotImplemented=unchecked((int)0xC0000002);
+    const int InvalidInfoClass=unchecked((int)0xC0000003);
+    const int LengthMismatch=unchecked((int)0xC0000004);
+    static int basicCapacity=64*1024;
+    static bool ReadBasic(IntPtr buffer,int used,ref long started) {
+      int size=Marshal.SizeOf<BasicProcess>();
+      for(int offset=0;offset<=used-size;) {
+        var entry=Marshal.PtrToStructure<BasicProcess>(IntPtr.Add(buffer,offset));
+        if(entry.nameBytes!=0) {
+          long nameOffset=entry.name.ToInt64()-buffer.ToInt64();
+          if(nameOffset<0 || nameOffset>used-entry.nameBytes || (entry.nameBytes&1)!=0)return false;
+          foreach(string name in Names) {
+            if(entry.nameBytes!=name.Length*2)continue;
+            if(String.Equals(name,Marshal.PtrToStringUni(entry.name,name.Length),StringComparison.OrdinalIgnoreCase))
+              Consider(entry.id.ToInt32(),name,ref started);
+          }
+        }
+        if(entry.next==0)return true;
+        if(entry.next<size || entry.next>used-offset)return false;
+        offset+=entry.next;
+      }
+      return false;
+    }
+    // Probe the API itself. Older Windows builds reject this information
+    // class. Switch to Toolhelp in the same tick and remember that choice.
+    static bool TryBasic(ref long started) {
+      for(int attempt=0;attempt<2;attempt++) {
+        int capacity=basicCapacity;
+        if(capacity==0)return false;
+        var buffer=Marshal.AllocHGlobal(capacity);
+        try {
+          int used;
+          int status=NtQuerySystemInformation(SystemBasicProcessInformation,buffer,capacity,out used);
+          if(status==0)return used>0 && used<=capacity && ReadBasic(buffer,used,ref started);
+          if(status==LengthMismatch && used>capacity && used<=16*1024*1024) {
+            basicCapacity=used+16*1024;
+            continue;
+          }
+          if(status==InvalidInfoClass || status==NotImplemented)basicCapacity=0;
+          return false;
+        }catch(EntryPointNotFoundException){basicCapacity=0;return false;}
+        finally {Marshal.FreeHGlobal(buffer);}
+      }
+      return false;
+    }
+    // Compatibility path for Windows without basic process snapshots.
     [StructLayout(LayoutKind.Sequential,CharSet=CharSet.Unicode)]
     struct ProcessEntry {
       public uint size,usage,id;
@@ -42,13 +108,16 @@ namespace CodexRelay {
     static extern bool Process32First(SafeFileHandle snapshot,ref ProcessEntry info);
     [DllImport("kernel32.dll",CharSet=CharSet.Unicode)]
     static extern bool Process32Next(SafeFileHandle snapshot,ref ProcessEntry info);
-    static bool Candidate(string name) {
-#if RELAY_TEST
-      return String.Equals(name,"RelayFixture.exe",StringComparison.OrdinalIgnoreCase);
-#else
-      return String.Equals(name,"ChatGPT.exe",StringComparison.OrdinalIgnoreCase) ||
-        String.Equals(name,"Codex.exe",StringComparison.OrdinalIgnoreCase);
-#endif
+    static void ReadToolhelp(ref long started) {
+      using(var snapshot=CreateToolhelp32Snapshot(2,0)) {
+        var info=new ProcessEntry{size=(uint)Marshal.SizeOf(typeof(ProcessEntry))};
+        if(snapshot.IsInvalid || !Process32First(snapshot,ref info))return;
+        do {
+          foreach(string name in Names)
+            if(String.Equals(info.name,name,StringComparison.OrdinalIgnoreCase))
+              Consider((int)info.id,name,ref started);
+        } while(Process32Next(snapshot,ref info));
+      }
     }
     static bool IsDesktop(Process p,string name) {
       if(p.SessionId!=Session)return false;
@@ -60,31 +129,26 @@ namespace CodexRelay {
         path.EndsWith(@"\app\"+name,StringComparison.OrdinalIgnoreCase);
 #endif
     }
-    // Cache the oldest matching process, not an arbitrary Electron renderer
-    // or resources\codex.exe (which also runs the quota client).
+    // Both snapshots use the same session, path and oldest-process checks.
+    static void Consider(int id,string name,ref long started) {
+      Process p=null;
+      try {
+        p=Process.GetProcessById(id);
+        if(!IsDesktop(p,name))return;
+        long time=p.StartTime.ToUniversalTime().Ticks;
+        if(started==0 || time<started) {
+          if(desktop!=null)desktop.Dispose();
+          desktop=p;started=time;
+        }
+      }catch{}finally {if(p!=null && p!=desktop)p.Dispose();}
+    }
     public static long Desktop() {
       if(desktop!=null) {
         try {if(!desktop.HasExited)return desktop.StartTime.ToUniversalTime().Ticks;}catch{}
         desktop.Dispose();desktop=null;
       }
       long started=0;
-      using(var snapshot=CreateToolhelp32Snapshot(2,0)) {
-        var info=new ProcessEntry{size=(uint)Marshal.SizeOf(typeof(ProcessEntry))};
-        if(snapshot.IsInvalid || !Process32First(snapshot,ref info))return 0;
-        do {
-          if(!Candidate(info.name))continue;
-          Process p=null;
-          try {
-            p=Process.GetProcessById((int)info.id);
-            if(!IsDesktop(p,info.name))continue;
-            long time=p.StartTime.ToUniversalTime().Ticks;
-            if(started==0 || time<started) {
-              if(desktop!=null)desktop.Dispose();
-              desktop=p;started=time;
-            }
-          }catch{}finally {if(p!=null && p!=desktop)p.Dispose();}
-        } while(Process32Next(snapshot,ref info));
-      }
+      if(!TryBasic(ref started))ReadToolhelp(ref started);
       return started;
     }
     public static bool Busy(string name) {
