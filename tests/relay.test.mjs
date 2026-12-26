@@ -548,6 +548,46 @@ test('title metadata, never transcript text, identifies auxiliary work across mo
   assert.equal(r.events.length,1)
 })
 
+test('composer predictions keep their original official identity and never fail over on 429',async t=>{
+  const tag='composer_predictions'
+  const metadata=JSON.stringify({thread_source:tag,request_kind:'turn'})
+  const data=zstdCompressSync(JSON.stringify({...prompt,client_metadata:{'x-codex-turn-metadata':metadata}}))
+  const r=await setup(t,async req=>{
+    const chunks=[]
+    for await(const chunk of req.body)chunks.push(chunk)
+    assert.deepEqual(Buffer.concat(chunks),data)
+    return noQuota()
+  })
+  r.quota.configure()
+  for(const [mode,used] of [['north',96],['auto',96],['auto',20],['official',20]]) {
+    r.config.mode=mode
+    r.quota.update(rate(used,20,true))
+    const res=await r.request('/responses',data,{'content-encoding':'zstd','x-codex-turn-metadata':metadata})
+    assert.equal(res.status,429)
+    assert.equal((await res.json()).error.type,'usage_limit_reached')
+  }
+  assert.deepEqual(r.targets(),Array(4).fill(hosts[0]))
+  assert.ok(r.calls.every(c=>c.headers.authorization===chat.authorization &&
+    c.headers['chatgpt-account-id']===chat['chatgpt-account-id'] && c.headers['x-codex-turn-metadata']===metadata))
+  assert.deepEqual(r.events,[])
+})
+
+test('prediction metadata alone selects official even with pending quota, ordinary messages still use the pinned site',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  const tag='composer_predictions'
+  for(const meta of [{'x-codex-turn-metadata':JSON.stringify({thread_source:tag})},
+    {thread_source:tag},{turn_trigger:tag},{request_kind:tag}]) {
+    const res=await r.request('/responses',{...prompt,client_metadata:meta})
+    assert.equal(res.status,200)
+  }
+  assert.deepEqual(r.targets(),Array(4).fill(hosts[0]))
+  assert.deepEqual(r.events,[])
+  r.config.mode='north'
+  await r.request('/responses',{...prompt,input:'Explain composer_predictions',client_metadata:{thread_source:'user'}})
+  assert.equal(r.targets().at(-1),hosts[1])
+})
+
 test('unrecognized desktop inference cannot silently spend on a pinned or reserve-protected route',async t=>{
   const r=await setup(t)
   for(const [mode,strict] of [['north',false],['auto',true],['auto',false]]) {

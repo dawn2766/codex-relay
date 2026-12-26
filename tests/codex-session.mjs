@@ -103,11 +103,13 @@ try {
   }
   console.log('Single thread: six turns, native recovery before headers and after response.created')
   cfg.mode='first'
-  const before=targets.length
-  const title=await runClient(endpoint,1,(n,id)=>{turn=n;threadId=id},{threadSource:'title_generation'})
-  assert.equal(title[0].status,'completed')
-  assert.deepEqual(targets.slice(before),['chatgpt.com'])
-  console.log('Client-generated title metadata stays official in fixed mode')
+  for(const threadSource of ['title_generation','composer_predictions']) {
+    const before=targets.length
+    const [result]=await runClient(endpoint,1,(n,id)=>{turn=n;threadId=id},{threadSource})
+    assert.equal(result.status,'completed')
+    assert.deepEqual(targets.slice(before),['chatgpt.com'])
+    console.log('Client-generated',threadSource,'stays official in fixed mode')
+  }
   // Supply a confirmed low balance only after a local "waiting for limits"
   // response. Codex should retry the turn with one upstream submission.
   cfg.mode='auto'

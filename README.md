@@ -146,7 +146,7 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 如果主要在 **Windows 版 Codex** 里工作，希望订阅和按量计费的 API 随额度自动交替，选 Codex Relay。需要同时管理 **Claude Code、Codex、Gemini CLI** 等多个工具和供应商时，[CC Switch](https://github.com/farion1231/cc-switch) 覆盖得更广。
 
-两者都能保留官方登录。下表对照 **Codex Relay v1.9.1** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
+两者都能保留官方登录。下表对照 **Codex Relay v1.9.2** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
 
 | 关心的问题 | Codex Relay | CC Switch |
 | --- | --- | --- |
@@ -163,7 +163,9 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 **一直显示「等待确认额度」怎么办？** 在托盘菜单选择「刷新额度与密钥」，检查 ChatGPT 登录和网络。自动选择期间，5 小时与每周额度分别判断是否过期。如果想继续任务，确认计费方式后可手动选择「固定站点」或「仅官方」。
 
-**哪些功能会使用备用 API？** 仅切换可识别的本地 Codex 桌面推理和上下文压缩请求。语音、Dots 和远程连接继续走官方。带有明确用途标记的标题生成等辅助请求也保留官方路径。若客户端没有提供标记，这类请求可能和普通推理无法区分。Relay 不根据对话内容猜测用途。共用配置的 CLI 和 IDE 不使用备用密钥。[Codex Cloud 托管任务](https://help.openai.com/en/articles/20001545-using-codex-cloud)无法借用本机 Relay 续跑。
+**哪些功能会使用备用 API？** 仅切换可识别的本地 Codex 桌面推理和上下文压缩请求。语音、Dots、远程连接和带有明确用途标记的标题生成等辅助请求继续走官方。若客户端没有提供标记，这类请求可能和普通推理无法区分。Relay 不根据对话内容猜测用途。共用配置的 CLI 和 IDE 不使用备用密钥。[Codex Cloud 托管任务](https://help.openai.com/en/articles/20001545-using-codex-cloud)无法借用本机 Relay 续跑。
+
+**输入框里的下一条消息推荐会用备用密钥吗？** 带有 `composer_predictions` 标记的请求只发往 OpenAI，固定站点或达到预留线时也一样。生成推荐不占官方额度、不消耗积分。按 Tab 只会填入草稿，实际发送后才按当前模式处理并正常计费。详见 [OpenAI 输入框推荐说明](https://help.openai.com/en/articles/20001601-composer-predictions)。
 
 **长对话一定能继续吗？** 取决于备用站点的上下文长度、工具和压缩接口。如果请求只包含原服务商才能解析的远程引用，Relay 会停止转发并提示使用官方模式，避免丢失上下文。
 
@@ -224,7 +226,7 @@ npm.cmd run test:client
 
 安装包输出到 `dist\`。构建时校验随附的 Node.js 运行时和许可文件。界面截图由 `tools\Preview.ps1` 使用示例数据生成。
 
-客户端测试会调用 `CODEX_APP_RUNTIME_CLI_PATH` 指向的 Codex，未设置时使用 PATH 中的 `codex`。[直连对照](tests/native-parity.mjs)使用隔离的 `CODEX_HOME`、虚构凭据和本机模拟服务，比较原生自定义服务商与网关路径在正常推理、限流、服务器错误、模型或上下文错误和三种断线时机下的表现。[连续对话测试](tests/codex-session.mjs)检查六轮历史、切站、缓存分组、标题请求与额度刷新后的重试。[服务商切换测试](tests/config-lifecycle.mjs)检查更换默认服务商前后新旧对话的去向。测试不测量真实上游的缓存率或账单。
+客户端测试会调用 `CODEX_APP_RUNTIME_CLI_PATH` 指向的 Codex，未设置时使用 PATH 中的 `codex`。[直连对照](tests/native-parity.mjs)使用隔离的 `CODEX_HOME`、虚构凭据和本机模拟服务，比较原生自定义服务商与网关路径在正常推理、限流、服务器错误、模型或上下文错误和三种断线时机下的表现。[连续对话测试](tests/codex-session.mjs)检查六轮历史、切站、缓存分组、标题生成、输入框推荐和额度刷新后的重试。[服务商切换测试](tests/config-lifecycle.mjs)检查更换默认服务商前后新旧对话的去向。测试不测量真实上游的缓存率或账单。
 
 - [额度判断](src/quota.mjs) 合并 [Codex App Server](https://developers.openai.com/codex/app-server/) 的账号用量和官方响应中的实时读数。
 - [请求路由](src/relay.mjs)、[传输](src/transport.mjs) 与 [站点状态](src/availability.mjs) 负责请求隔离、流式输出和故障恢复。

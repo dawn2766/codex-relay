@@ -96,8 +96,9 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
   assert.equal(await upgrade('/responses','Codex Desktop'),426)
   assert.equal(await upgrade('/realtime','Codex Desktop',''),403)
   const closed=[]
-  for(const [path,origin,source] of [['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop'],
-    ['/responses','Codex Desktop','title_generation']]) {
+  const official=[['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop'],
+    ['/responses','Codex Desktop','title_generation'],['/responses','Codex Desktop','composer_predictions']]
+  for(const [path,origin,source] of official) {
     const {res,socket,head}=await upgrade(path,origin,'acct',source)
     assert.equal(res.headers['sec-websocket-protocol'],'fixture')
     let bytes=head.toString()
@@ -106,7 +107,7 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
     assert.equal(bytes,'helloping')
     closed.push(once(socket,'close'))
   }
-  assert.deepEqual(targets,['/responses','/realtime?voice=1','/responses'].map(p=>'https://chatgpt.com/backend-api/codex'+p))
+  assert.deepEqual(targets,official.map(([path])=>'https://chatgpt.com/backend-api/codex'+path))
   server.closeTunnels()
   await Promise.all(closed)
 })

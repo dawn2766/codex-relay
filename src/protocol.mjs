@@ -44,17 +44,19 @@ export function desktopRequest(headers) {
 // Inspect only routing labels. Words in a user's prompt or tool definitions
 // must never decide which provider receives the conversation.
 const auxiliary=/(?:^|[._ -])(?:voice|audio|realtime|speech|transcriptions?|transcribe|tts|whisper|dictation|auto[._ -]?review|guardian|dots?|(?:thread|generate)?title(?:generation)?|titling|thread[._ -]?name)(?:[._ -]|$)/i
+// Predictions use ordinary chat models. Only an explicit task label identifies them.
+const auxiliaryLabel=value=>value==='composer_predictions' || auxiliary.test(value)
 function auxiliaryTurn(value) {
   const t=typeof value==='string'?parseJSON(value):value
-  return auxiliary.test(t?.thread_source) || auxiliary.test(t?.request_kind)
+  return auxiliaryLabel(t?.thread_source) || auxiliaryLabel(t?.request_kind) || t?.turn_trigger==='composer_predictions'
 }
 export function auxiliaryRequest(headers) {
-  return auxiliary.test(headers['x-codex-subagent']) || auxiliaryTurn(headers['x-codex-turn-metadata'])
+  return auxiliaryLabel(headers['x-codex-subagent']) || auxiliaryTurn(headers['x-codex-turn-metadata'])
 }
 export function classify(body) {
   const meta=body?.client_metadata
-  if ([body?.model,meta?.originator,meta?.source,meta?.thread_source,meta?.request_kind].some(v=>auxiliary.test(v)) ||
-    auxiliaryTurn(meta?.['x-codex-turn-metadata']) || body?.audio ||
+  if (auxiliary.test(body?.model) || auxiliaryLabel(meta?.originator) || auxiliaryLabel(meta?.source) ||
+    auxiliaryTurn(meta) || auxiliaryTurn(meta?.['x-codex-turn-metadata']) || body?.audio ||
     body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
   return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
     ? 'inference':'unknown'
