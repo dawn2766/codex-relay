@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.10.1'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.10.2'}})
   })
 }
 

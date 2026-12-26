@@ -8,6 +8,11 @@ $assembly=[Reflection.Assembly]::LoadFrom((Join-Path $project 'dist\CodexRelay-S
 $files=$assembly.GetType('CodexRelay.TransferFiles')
 $entry=$assembly.GetType('CodexRelay.Entry')
 $local=$assembly.GetType('CodexRelay.Local')
+function Assert-SetupAction($Button,[string]$Expected) {
+  $label=$Button.Content.Children[0].Text
+  $name=[Windows.Automation.AutomationProperties]::GetName($Button)
+  if($label -ne $Expected -or $name -ne $Expected){throw "Expected '$Expected', got '$label' (accessible name '$name')"}
+}
 $bundle=$assembly.CreateInstance('CodexRelay.Payload')
 if(!$bundle){throw 'Cannot validate payload'}
 try {
@@ -30,6 +35,30 @@ try {
   $entry::Commit($fixture,$next,$direct)
   $bypass=$local::Scan($cfg.node,$trial)
   if ($bypass.official -or $bypass.provider -ne 'north') {throw 'Direct provider not detected'}
+  $setup=$assembly.GetType('CodexRelay.TransferSetup')
+  foreach($data in $bypass,$catalog) {
+    $second=$assembly.CreateInstance('CodexRelay.Site')
+    $second.id='south';$second.baseUrl='https://south.example.com/v1';$second.inline=$true
+    $data.sites.Add($second)
+    $dialog=[Activator]::CreateInstance($setup,@($data))
+    try {
+      $button=$setup.GetField('action','Instance,NonPublic').GetValue($dialog)
+      $choices=$setup.GetField('choices','Instance,NonPublic').GetValue($dialog)
+      $none=if($data.official){'安装并接入'}else{'仅安装'}
+      $one=if($data.official){'安装并接入（导入 1 个站点）'}else{'安装并导入 1 个站点'}
+      $two=if($data.official){'安装并接入（导入 2 个站点）'}else{'安装并导入 2 个站点'}
+      Assert-SetupAction $button $none
+      $choices[0].Item2.IsChecked=$true
+      Assert-SetupAction $button $one
+      $choices[1].Item2.IsChecked=$true
+      Assert-SetupAction $button $two
+      $choices[0].Item2.IsChecked=$false
+      Assert-SetupAction $button $one
+      $choices[1].Item2.IsChecked=$false
+      Assert-SetupAction $button $none
+    } finally {$dialog.Close()}
+  }
+  'Verified setup import counts and accessible names for direct and gateway installs'
   $entry::Commit($fixture,$direct,$next)
   if($entry::SetRoute($next,$cfg,$false) -cne $next){throw 'Config not idempotent'}
   $blocked=$false

@@ -76,8 +76,6 @@ namespace CodexRelay {
       direct=direct || !data.official || (!owned && data.custom);
       automatic.Visibility=!direct && previous==""?Visibility.Visible:Visibility.Collapsed;
       follow.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
-      ((TextBlock)((StackPanel)action.Content).Children[0]).Text=previous==""?
-        (direct?"仅安装":"安装并接入"):(direct?"更新并保留直连":"更新并接入");
       note.Text=direct?"保留 Codex 当前连接和跟随设置。可在 Relay 面板开启跟随，切回 OpenAI 并使用 ChatGPT 登录后自动接入。":
         "三种模式共用本机网关，随时可在原对话切换。网关将处理模型请求及认证头。";
       if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp),0,9));
@@ -85,6 +83,8 @@ namespace CodexRelay {
       foreach(var entry in data.sites) {
         if(config.providers.Any(p=>String.Equals(p.id,entry.id,StringComparison.OrdinalIgnoreCase)))continue;
         var check=Check(entry.id,false);
+        check.Checked+=(s,e)=>RefreshAction();
+        check.Unchecked+=(s,e)=>RefreshAction();
         var panel=new StackPanel();
         string source=entry.Source();
         panel.Children.Add(Pair(check,source=="缺少密钥"?Pill(source,Red,"#FFF1E6"):Pill(source)));
@@ -97,7 +97,23 @@ namespace CodexRelay {
       if(choices.Count==0)sites.Children.Add(Gap(Box(Paragraph(previous==""?
         "没有检测到可关联的独立 API。安装后点击「添加」即可配置站点，配置前只走官方。":"未发现新的可关联站点。")),0,9));
       status.Text="Windows x64  ·  当前用户";
+      RefreshAction();
       action.IsEnabled=!owned || data.official;
+    }
+    IEnumerable<Site> SelectedSites() {
+      return choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1);
+    }
+    void RefreshAction() {
+      int count=SelectedSites().Count();
+      string import="导入 "+count+" 个站点";
+      string label;
+      if(previous=="" && direct)label=count==0?"仅安装":"安装并"+import;
+      else {
+        label=previous==""?"安装并接入":direct?"更新并保留直连":"更新并接入";
+        if(count>0)label+="（"+import+"）";
+      }
+      ((TextBlock)((StackPanel)action.Content).Children[0]).Text=label;
+      System.Windows.Automation.AutomationProperties.SetName(action,label);
     }
     async void Restore() {
       if(busy || MessageBox.Show(this,"将关闭网关并恢复直连。保留站点设置和快捷方式，下次登录 Windows 不会自动接入。继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
@@ -111,9 +127,8 @@ namespace CodexRelay {
     }
     async void Install() {
       if(busy)return;
-      var selection=choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1).ToList();
       var plan=Local.Parse<Settings>(Local.Serialize(config));
-      ImportDialog.Apply(plan.providers,selection);
+      ImportDialog.Apply(plan.providers,SelectedSites().ToList());
       plan.alwaysOn=follow.IsChecked!=true;
       if(previous=="" && !direct)plan.mode=automatic.IsChecked==true?"auto":"official";
       busy=true;Body.IsEnabled=false;status.Text="正在检查本机入口…";
