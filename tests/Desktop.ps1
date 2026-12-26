@@ -8,11 +8,11 @@ $wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
 $arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
   "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
   "/resource:$root\assets\relay.png,Mark.png")
-foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow') {
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Updates','UpdateDialog') {
   $arguments+=Join-Path $root "windows\$class.cs"
 }
 $exe=Join-Path $base 'TestHost.exe'
-& $compiler /main:CodexRelay.DesktopTest "/out:$exe" @arguments (Join-Path $PSScriptRoot 'DesktopHost.cs') (Join-Path $PSScriptRoot 'ModeTest.cs')
+& $compiler /main:CodexRelay.DesktopTest "/out:$exe" @arguments (Join-Path $PSScriptRoot 'DesktopHost.cs') (Join-Path $PSScriptRoot 'ModeTest.cs') (Join-Path $PSScriptRoot 'UpdateTest.cs')
 if($LASTEXITCODE){throw 'Desktop test compilation failed'}
 $src=Join-Path $base 'src'
 [void](New-Item -ItemType Directory -Path $src)
@@ -120,7 +120,7 @@ try {
       $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
       try {$state=([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
       if($state.ready -and $state.login -eq 'chatgpt'){$ready=$true;break}
-    } catch [IO.FileNotFoundException] { } # First publish or an atomic replacement.
+    } catch [IO.IOException] { } # First publish or a transient sharing violation during replacement.
     Start-Sleep -Milliseconds 75
   }
   if(!$ready -or ![IO.File]::ReadAllText($file).StartsWith('openai_base_url')){throw 'Explicit connection failed'}

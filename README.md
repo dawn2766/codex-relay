@@ -54,6 +54,26 @@ Relay 从官方响应头和可读取的流式事件中更新额度，五小时�
 2. **接入本机网关。** 运行安装包，核对域名，只勾选允许接收推理请求的站点，也可稍后添加。选择初始模式后点击「安装并接入」。取消勾选「自动选择」会从「仅官方」开始。
 3. **照常打开 Codex。** 默认开启「跟随 Codex」。从原来的图标启动即可。等 Relay 托盘显示当前模式后，新建本地对话，在面板底部「最近推理」核对时间和站点。
 
+### 检查更新
+
+从 v1.10.0 起，Relay 运行时默认每 24 小时最多自动检查一次 GitHub 正式版。发现新版后，托盘会提醒一次，面板右下角也会显示版本号。只运行启动助手时不会联网检查。**使用更早版本的用户需要先手动升级一次。**
+
+- **随时检查**　点击面板右下角或托盘右键菜单中的「检查更新」。即使尚未接入网关，也能从直连面板检查。取消勾选「每 24 小时自动检查一次」即可只保留手动检查。
+- **确认安装**　查看更新说明和文件大小后，点击「下载并安装」才会下载安装包。选择「稍后」不会下载。Relay 会核对文件大小和 GitHub 提供的 SHA-256，校验失败会停止安装。
+- **有任务在运行**　下载和等待连接空闲期间都可以取消。请保留更新窗口，安装完成后会重新打开面板，沿用已有站点、密钥、推理模式和接入状态。
+
+<details>
+<summary>查看更新窗口与联网说明</summary>
+
+<p align="center"><img src="assets/update.png" width="465" alt="软件更新窗口展示版本变化、安装包大小、说明、自动检查开关和确认按钮"><br>
+<sub>图中版本号与更新内容为示例。</sub></p>
+
+检查时直接访问本项目的 [GitHub Releases](https://github.com/dawn2766/codex-relay/releases/latest)，请求会标明 Relay 版本，不包含 Codex 登录凭据、对话、API 密钥或站点配置。网络不可用时自动检查会静默结束，可以稍后手动重试。
+
+</details>
+
+### 选择推理模式
+
 **请在 Relay 面板中切换模式。** 已接入的对话无需重启，下一次请求就会使用新模式，已开始的回复仍由原站点完成。对话历史由 Codex 保管。
 
 | 模式 | 哪些请求会使用备用密钥？ |
@@ -146,7 +166,7 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 如果主要在 **Windows 版 Codex** 里工作，希望订阅和按量计费的 API 随额度自动交替，选 Codex Relay。需要同时管理 **Claude Code、Codex、Gemini CLI** 等多个工具和供应商时，[CC Switch](https://github.com/farion1231/cc-switch) 覆盖得更广。
 
-两者都能保留官方登录。下表对照 **Codex Relay v1.9.3** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
+两者都能保留官方登录。下表对照 **Codex Relay v1.10.0** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
 
 | 关心的问题 | Codex Relay | CC Switch |
 | --- | --- | --- |
@@ -207,6 +227,7 @@ Relay 沿用客户端指定的缓存选项，不补写保留时长、插入缓�
 | 关闭「跟随 Codex」 | 已接入时改为常驻，完全退出 Codex 仍保留网关，下次登录 Windows 时恢复。若正在等待下次启动，关闭开关会直接取消等待 |
 | 长期停用 | 先关闭跟随再点「退出 Relay」，或用安装包移除本机入口。站点和密钥会保留 |
 | 运行安装包 → 移除本机入口 | 恢复直连，保留站点设置和快捷方式。适合异常退出后恢复。下次登录 Windows 不会自动重新接入 |
+| 检查更新 → 下载并安装 | [应用内更新](#检查更新)会等连接空闲后安装，直连状态下更新会继续保持直连 |
 | 运行新版安装包 → 更新并接入 | 请等当前任务结束并保存站点编辑。保留站点、顺序、端口、模式与预留值 |
 | 静默更新已安装的版本 | 运行 `CodexRelay-Setup-x64.exe --upgrade`。若已移除本机入口，只更新程序和卸载信息，保留当前直连配置，不启动网关 |
 | Windows 设置 → 应用 → 已安装的应用 → Codex Relay → 卸载 | 请先完全退出 Codex。移除本机入口、程序和 Relay 保存的站点及密钥，保留用户配置、对话与环境变量 |
@@ -233,6 +254,7 @@ npm.cmd run test:client
 - [额度判断](src/quota.mjs) 合并 [Codex App Server](https://developers.openai.com/codex/app-server/) 的账号用量和官方响应中的实时读数。
 - [请求路由](src/relay.mjs)、[传输](src/transport.mjs) 与 [站点状态](src/availability.mjs) 负责请求隔离、流式输出和故障恢复。
 - [本机入口](windows/Entry.cs)、[启动助手](windows/Follow.cs)、[托盘](windows/Host.cs) 与 [安装器](windows/Deployment.cs) 负责关联启停、配置归属检查和恢复。
+- [应用内更新](windows/Updates.cs) 读取 `dawn2766/codex-relay` 标为 Latest 的正式发布。使用 `v主版本.次版本.修订号` 标签，上传 `CodexRelay-Setup-x64.exe` 并确认 GitHub 返回 SHA-256 后再发布。另附的 `.sha256` 文件供手动校验。
 
 </details>
 

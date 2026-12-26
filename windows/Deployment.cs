@@ -5,7 +5,6 @@ using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Security.Cryptography;
@@ -145,8 +144,7 @@ namespace CodexRelay {
     }
     static void CheckIdle(Settings cfg,string previous) {
       if(Entry.Read(SettingsFile)!=previous)throw new IOException("站点设置已变化，请重新打开安装程序。");
-      if(previous!="" && IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
-        .Any(t=>t.LocalEndPoint.Port==cfg.port && t.State==TcpState.Established))
+      if(previous!="" && Local.HasConnections(cfg.port))
         throw new IOException("有正在使用的连接。请等任务结束后稍候几秒再安装。");
     }
     public static void Install(Payload payload,Settings cfg,string previous,bool updateOnly=false,bool direct=false) {

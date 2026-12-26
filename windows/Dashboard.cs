@@ -28,7 +28,8 @@ namespace CodexRelay {
     readonly RotateTransform chevron=new RotateTransform();
     readonly Border subscription,routingCard,directCard;
     readonly Border indicator;
-    readonly StackPanel bottom;
+    readonly StackPanel bottom,updateLink=Row();
+    readonly UpdateSchedule updateSchedule=new UpdateSchedule();
     readonly TextBlock provider=Txt("",19,White,true),directNote=Paragraph("","#C6D6E8");
     Discovery catalog;
     DateTime lastUser;
@@ -42,19 +43,21 @@ namespace CodexRelay {
     bool saving,closeAfterSave,leaving;
     readonly bool cachePanel;
     readonly DispatcherTimer idle=new DispatcherTimer();
-    readonly Notification published,activate,shutdown;
-    public static void Open(bool warm=false) {
+    readonly Notification published,activate,shutdown,checkUpdates;
+    public static void Open(bool warm=false,bool updates=false) {
       bool created;
       // Keep an early click pending while the first WPF window initializes.
       using(var wake=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".activate"))
+      using(var check=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".updates"))
       using(var mutex=new Mutex(true,Local.Scope+".panel",out created)) {
-        if(!created){if(!warm)wake.Set();return;}
+        if(!created){if(!warm)(updates?check:wake).Set();return;}
         var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
         try {
           var panel=new Dashboard(true,true);
           app.MainWindow=panel;
           if(warm)panel.Prepare();
           else panel.Present();
+          if(updates)panel.Dispatcher.BeginInvoke(new Action(panel.ShowUpdates));
           app.Run();
         } catch {if(!warm)MessageBox.Show("无法加载面板，请检查配置及安装文件。","Codex Relay");}
       }
@@ -160,13 +163,18 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(total,9,1)),Row(import,Gap(add,8))),1,17,1,10));
       Body.Children.Add(Box(list,White,0));
       bottom=Row(Symbol("time",Gray,15),Gap(recent,6));
-      recent.MaxWidth=545;
-      Body.Children.Add(Gap(bottom,2,12,1,0));
+      recent.MaxWidth=400;
+      UpdateLink(null);
+      Body.Children.Add(Gap(Pair(bottom,updateLink),2,8,0,0));
       if(live) {
         shutdown=Listen(".closePanel",ExitPanel);
         activate=Listen(".activate",Present);
+        checkUpdates=Listen(".updates",ShowUpdates);
         published=Listen(".published",()=>{if(IsVisible)Refresh(false);else if(!Local.Running())ExitPanel();});
-        timer.Tick+=(s,e)=>Refresh(false);
+        timer.Tick+=(s,e)=>{
+          Refresh(false);
+          if(Direct && cfg!=null && !Local.Running())updateSchedule.Tick(cfg.checkUpdates,UpdateLink);
+        };
         idle.Tick+=(s,e)=>ExitPanel();
         Closing+=(s,e)=>{
           if(saving){closeAfterSave=true;e.Cancel=true;return;}
@@ -176,13 +184,30 @@ namespace CodexRelay {
             WaitHidden(60);
           }
         };
-        Closed+=(s,e)=>{idle.Stop();timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();};
+        Closed+=(s,e)=>{idle.Stop();timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();checkUpdates.Dispose();};
         Loaded+=(s,e)=>{
+          Updates.Cleanup();
           if(cfg==null || Direct)Refresh(true);
           timer.Start();
           if(!Direct && state.ready && (state.quota==null || Local.Now-state.quota.updated>=60))Local.Signal(".refresh");
         };
       }
+    }
+    void UpdateLink(string version) {
+      bool available=version!=null;
+      var button=Btn(available?"更新至 "+version:"检查更新",ShowUpdates,available?Mint:"Transparent",available?Teal:Gray,"update");
+      button.ToolTip="检查 Codex Relay 新版本";
+      button.Height=29;button.Padding=new Thickness(9,0,9,0);
+      updateLink.Children.Clear();
+      updateLink.Children.Add(button);
+    }
+    void ShowUpdates() {
+      Present();
+      if(leaving || cfg==null || OwnedWindows.Count!=0)return;
+      var dialog=new UpdateDialog(cfg);
+      Modal(this,dialog);
+      if(dialog.HandedOff)ExitPanel();
+      else Refresh(true);
     }
     Notification Listen(string suffix,Action callback) {
       return new Notification(suffix,()=>Dispatcher.BeginInvoke(callback));
@@ -236,10 +261,16 @@ namespace CodexRelay {
       if(seconds<=0)return "—";
       return DateTimeOffset.FromUnixTimeSeconds(seconds).ToLocalTime().ToString(format);
     }
+    DateTime lastUpdate;
     void Refresh(bool force) {
       try {
         var f=File.GetLastWriteTimeUtc(Local.Config);
         var r=File.GetLastWriteTimeUtc(Local.Status);
+        var stamp=File.GetLastWriteTimeUtc(Updates.Cache);
+        if(stamp!=lastUpdate) {
+          lastUpdate=stamp;
+          UpdateLink(Updates.Hint().Available());
+        }
         if(force || f!=lastSettings) {
           var next=Local.Load();
           if(cfg==null || Local.Serialize(cfg.providers)!=Local.Serialize(next.providers)) {

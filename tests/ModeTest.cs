@@ -61,7 +61,7 @@ namespace CodexRelay {
     static T Field<T>(Dashboard panel,string name) {
       return (T)typeof(Dashboard).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(panel);
     }
-    static async Task Wait(Func<bool> condition,int timeout=3000) {
+    internal static async Task Wait(Func<bool> condition,int timeout=3000) {
       var time=Stopwatch.StartNew();
       while(!condition()) {
         if(time.ElapsedMilliseconds>timeout)throw new Exception("Missing panel update");
@@ -179,6 +179,7 @@ namespace CodexRelay {
         throw new Exception("Direct mode incorrectly reports stored, linked or missing credentials");
       var changed=new Site{id="linked",baseUrl="https://changed.example.com/v1",inline=true,imported=true};
       if(read(changed)!="关联已变")throw new Exception("Stale site misreported as a missing key");
+      await UpdateTest.Run();
       Local.Change(c=>c.weekReserve=3,true);
       if(Local.Load().weekReserve!=3)throw new Exception("Failed to save detached preference");
       Follow.OnNextLogin(false);

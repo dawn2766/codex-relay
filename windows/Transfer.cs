@@ -135,11 +135,39 @@ namespace CodexRelay {
       using(var package=new Payload())TransferFiles.Install(package,config,previous,true);
       return 0;
     }
+    // Only a confirmed in-app download requests progress and a return to
+    // the panel. Keep --upgrade by itself noninteractive.
+    static int UpgradeWithProgress() {
+      var app=new Application();
+      var progress=new Ui("正在更新 Codex Relay",428,true);
+      progress.Body.Children.Add(Ui.Paragraph("正在安装 v"+Local.Version+"，请稍候。站点、密钥和推理设置都会保留。"));
+      progress.Body.Children.Add(Ui.Gap(new ProgressBar{IsIndeterminate=true,Height=5,Foreground=Ui.B(Ui.Teal)},0,15));
+      int result=3;
+      bool busy=true;
+      progress.Closing+=(s,e)=>{if(busy)e.Cancel=true;};
+      progress.ContentRendered+=async (s,e)=>{
+        try {
+          result=await Task.Run((Func<int>)Upgrade);
+          if(result==0)TransferFiles.OpenPanel();
+          else progress.Warn("没有找到可更新的安装，请重新运行完整安装程序。");
+        } catch(Exception error) {
+          progress.Warn(result==0?"更新已完成，请从开始菜单打开 Codex Relay。":
+            error is IOException?error.Message:"更新未完成。请稍后重试，或从 GitHub 发布页下载安装包。");
+        } finally {busy=false;progress.Close();}
+      };
+      app.Run(progress);
+      return result;
+    }
     [STAThread] static int Main(string[] args) {
       bool fresh;
       using(var mutex=new Mutex(true,Local.Scope+".Setup",out fresh)) {
-        if(!fresh)return 1;
+        bool notify=args.Contains("--upgrade") && args.Contains("--notify");
+        if(!fresh) {
+          if(notify)MessageBox.Show("另一个安装程序正在运行，请稍后重试。","Codex Relay");
+          return 1;
+        }
         if(args.Contains("--upgrade")) {
+          if(notify)return UpgradeWithProgress();
           try {return Upgrade();}catch{return 3;}
         }
         var app=new Application();

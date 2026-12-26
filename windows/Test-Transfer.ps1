@@ -131,8 +131,13 @@ try {
   }
   $mine=Join-Path $isolated 'personal.txt'
   [IO.File]::WriteAllText($mine,'keep')
+  $other=Join-Path $isolated 'update-keep.exe'
+  [IO.File]::WriteAllText($other,'keep')
+  [IO.File]::WriteAllText((Join-Path $isolated 'update.json'),'fixture')
+  [IO.File]::WriteAllText((Join-Path $isolated 'update-0123456789abcdef0123456789abcdef.exe'),'fixture')
   Remove-RelayFiles $isolated
-  if ((Get-ChildItem -LiteralPath $isolated -Force | Measure-Object).Count -ne 1 -or !(Test-Path -LiteralPath $mine)){throw 'Unsafe uninstall'}
+  if ((Get-ChildItem -LiteralPath $isolated -Force | Measure-Object).Count -ne 2 -or
+      !(Test-Path -LiteralPath $mine) -or !(Test-Path -LiteralPath $other)){throw 'Unsafe uninstall'}
   'Verified uninstall scope, foreign settings, post-install edits, BOM, shortcut icon and AppUserModelID'
 } finally { $bundle.Dispose() }
 if(Test-Path -LiteralPath $trial){throw 'Unexpected staging residue'}

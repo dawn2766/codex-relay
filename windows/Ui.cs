@@ -56,6 +56,8 @@ namespace CodexRelay {
       {"check","M4,12 L9,17 20,6"},{"plus","M12,5 L12,19 M5,12 L19,12"},
       {"refresh","M20,9 A8.4,8.4 0 1 0 20,16 M20,3 L20,9 14,9"},
       {"import","M12,3 L12,15 M7,10 L12,15 17,10 M4,15 L4,20 20,20 20,15"},
+      {"update","M3,11 A9,9 0 0 1 19.8,7.5 L21,10 M21,4 L21,10 15,10 M21,13 A9,9 0 0 1 4.2,16.5 L3,14 M3,20 L3,14 9,14"},
+      {"external","M14,4 L20,4 20,10 M20,4 L10,14 M10,5 L5,5 Q4,5 4,6 L4,19 Q4,20 5,20 L18,20 Q19,20 19,19 L19,14"},
       {"edit","M4,20 L9,19 21,7 17,3 5,15 Z M14,6 L18,10"},
       {"auto","M4,8 L19,8 15,4 M20,16 L5,16 9,20"},
       {"shield","M12,3 L20,6 20,11 Q19,18 12,21 Q5,18 4,11 L4,6 Z M9,12 L11,14 15,10"},
@@ -207,7 +209,7 @@ namespace CodexRelay {
       field.FontSize=14;field.VerticalContentAlignment=VerticalAlignment.Center;
       return field;
     }
-    protected void Warn(string message) {MessageBox.Show(this,message,"Codex Relay",MessageBoxButton.OK,MessageBoxImage.Warning);}
+    public void Warn(string message) {MessageBox.Show(this,message,"Codex Relay",MessageBoxButton.OK,MessageBoxImage.Warning);}
     protected void Section(string label,Control field) {
       System.Windows.Automation.AutomationProperties.SetName(field,label);
       Body.Children.Add(Gap(Txt(label,13,Ink,true),0,13,0,6));Body.Children.Add(field);

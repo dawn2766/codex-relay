@@ -39,10 +39,13 @@ function Remove-RelayFiles([string]$Folder) {
   foreach($relative in @('bin\node.exe','bin\Node-LICENSE.txt','bin\TOML-LICENSE.txt',
       'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\relay.mjs','src\transport.mjs',
       'src\worker.mjs','src\discover.mjs','src\availability.mjs','runtime.json','resume-on-start',
-      'Relay.2.ico','Restore.ps1','CodexRelay.exe','RelayWatch.exe','follow-next','settings.json','Bridge.ps1','Uninstall.ps1')) {
+      'Relay.2.ico','Restore.ps1','CodexRelay.exe','RelayWatch.exe','follow-next','settings.json','update.json','Bridge.ps1','Uninstall.ps1')) {
     $file=Join-Path $Folder $relative
     if(Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
   }
+  Get-ChildItem -LiteralPath $Folder -File -Filter 'update-*.exe' |
+    Where-Object { $_.Name -cmatch '^update-[0-9a-f]{32}\.exe$' } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName }
   foreach($dir in @((Join-Path $Folder 'bin'),(Join-Path $Folder 'src'),$Folder)) {
     if ((Test-Path -LiteralPath $dir -PathType Container) -and !(Get-ChildItem -LiteralPath $dir -Force)) {
       [IO.Directory]::Delete($dir,$false)

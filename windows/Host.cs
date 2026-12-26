@@ -303,17 +303,17 @@ namespace CodexRelay {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int pid);
     static Process panel;
-    static void ShowPanel(bool warm=false) {
+    static void ShowPanel(bool warm=false,bool updates=false) {
       try {
         // The tray receives the click, but the preloaded WPF process owns
         // the window. Pass foreground permission to that process only.
         if(warm && Local.PanelOpen())return;
         if(!warm) {
           if(panel!=null && !panel.HasExited)AllowSetForegroundWindow(panel.Id);
-          if(Local.Signal(".activate"))return;
+          if(Local.Signal(updates?".updates":".activate"))return;
         }
         if(panel!=null)panel.Dispose();
-        panel=Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":"--panel"){
+        panel=Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":updates?"--updates":"--panel"){
           UseShellExecute=false,WorkingDirectory=Local.Root});
         if(!warm && panel!=null)AllowSetForegroundWindow(panel.Id);
       }catch {if(!warm)MessageBox.Show("无法打开面板，请检查安装文件。","Codex Relay");}
@@ -363,6 +363,8 @@ namespace CodexRelay {
       };
       menu.Items.Add(follow);
       menu.Items.Add("刷新额度与密钥",null,(s,e)=>host.Refresh());
+      string available=Updates.Hint().Available();
+      menu.Items.Add(available==null?"检查更新…":"更新至 "+available+"…",null,(s,e)=>ShowPanel(updates:true));
       menu.Items.Add(new ToolStripSeparator());
       menu.Items.Add("退出 Relay 并恢复直连",null,(s,e)=>Retire(host,true));
     }
@@ -393,7 +395,7 @@ namespace CodexRelay {
       bool startup=resuming || args.Contains("--startup"),connect=resuming || args.Contains("--connect");
       if(!connect && !installing) {
         if(Local.Running()) {
-          if(args.Contains("--panel"))Dashboard.Open();
+          if(args.Contains("--panel") || args.Contains("--updates"))Dashboard.Open(updates:args.Contains("--updates"));
           else if(!startup)ShowPanel();
           return;
         }
@@ -419,7 +421,7 @@ namespace CodexRelay {
                 Follow.Arm(false);
               else Follow.Start(Local.Root);
             }
-            if(!startup){Dashboard.Open();return;}
+            if(!startup){Dashboard.Open(updates:args.Contains("--updates"));return;}
             if(!cfg.alwaysOn)return;
             if(!Follow.Due(true))return;
             connect=resuming=true;
@@ -453,6 +455,8 @@ namespace CodexRelay {
             using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming)) {
               tray.Visible=true;
               var alerts=new QuotaAlerts();
+              var updates=new UpdateSchedule();
+              bool updateTip=false;
               var absent=new Stopwatch();
               menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
               // Load WPF only on intent. Hidden windows release themselves
@@ -467,7 +471,7 @@ namespace CodexRelay {
               tray.MouseClick+=(s,e)=>{
                 if(e.Button==MouseButtons.Left)control.BeginInvoke(new Action(()=>ShowPanel()));
               };
-              tray.BalloonTipClicked+=(s,e)=>ShowPanel();
+              tray.BalloonTipClicked+=(s,e)=>ShowPanel(updates:updateTip);
               timer.Tick+=(s,e)=>{
                 if(stop.WaitOne(0) && !host.InUse){Application.ExitThread();return;}
                 if(retire.WaitOne(0))Retire(host,false,false);
@@ -485,7 +489,15 @@ namespace CodexRelay {
                 }
                 if(host.Drained){Application.ExitThread();return;}
                 string warning=alerts.Update(host.Current,host.Config,Local.Now);
-                if(warning!=null)try {tray.ShowBalloonTip(9000,"Codex Relay · 额度提醒",warning,ToolTipIcon.Warning);}catch {}
+                if(warning!=null)try {
+                  updateTip=false;
+                  tray.ShowBalloonTip(9000,"Codex Relay · 额度提醒",warning,ToolTipIcon.Warning);
+                }catch {}
+                if(!host.Detached && host.Current.ready)updates.Tick(host.Config.checkUpdates,version=>{
+                  if(host.Detached || !host.Config.checkUpdates)return;
+                  updateTip=true;
+                  tray.ShowBalloonTip(9000,"Codex Relay · 发现新版本 "+version,"点击查看更新内容，确认后才会下载并安装。",ToolTipIcon.Info);
+                });
                 string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.ready?
                   (host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
                 if(tray.Text!=tip)tray.Text=tip;

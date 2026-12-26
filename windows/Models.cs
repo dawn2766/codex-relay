@@ -60,7 +60,7 @@ namespace CodexRelay {
     public string node,executable,prefix,mode,configPath;
     public int port;
     public bool alwaysOn,strictReserve;
-    public bool quotaAlerts=true;
+    public bool quotaAlerts=true,checkUpdates=true;
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
@@ -175,7 +175,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.9.3";
+    public const string Version="1.10.0";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
         (follow?"本次暂停跟随。下次启动 Codex 时恢复。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
@@ -186,6 +186,10 @@ namespace CodexRelay {
     public static readonly string Scope=Follow.Scope;
     public static string CodexConfig {get{return Follow.ConfigPath;}}
     public static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}}
+    public static bool HasConnections(int port) {
+      return System.Net.NetworkInformation.IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections()
+        .Any(t=>t.LocalEndPoint.Port==port && t.State==System.Net.NetworkInformation.TcpState.Established);
+    }
     public static string Serialize(object value) {return new JavaScriptSerializer().Serialize(value);}
     public static T Parse<T>(string data) {return new JavaScriptSerializer().Deserialize<T>(data);}
     public static T Read<T>(string path) {
