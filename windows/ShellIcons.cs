@@ -30,12 +30,12 @@ namespace CodexRelay {
     }
     public static void Identify(){SetCurrentProcessExplicitAppUserModelID(AppId);}
     public static void Update(string path){SHChangeNotify(0x2000,5,path,IntPtr.Zero);}
-    public static void Link(string file) {
+    public static void Link(string file,bool launch) {
       var iid=typeof(Store).GUID;
       Store store;
       SHGetPropertyStoreFromParsingName(file,IntPtr.Zero,2,ref iid,out store);
       var key=new Key{fmtid=new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3"),id=5};
-      var data=new Value{type=31,data=Marshal.StringToCoTaskMemUni(AppId)};
+      var data=new Value{type=31,data=Marshal.StringToCoTaskMemUni(launch?AppId+".Launch":AppId)};
       try {store.SetValue(ref key,ref data);store.Commit();}
       finally {Marshal.FreeCoTaskMem(data.data);Marshal.ReleaseComObject(store);}
       Update(file);

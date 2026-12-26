@@ -12,7 +12,7 @@ const availability=new Availability(quota.now)
 let recentModel, recentPath
 let config, server, watcher, send, proxy, executable, last = null, stamp, current, recheck, draining=false
 function publish() {
-  const state = {ready:server.listening, pid:process.pid,mode:config.mode,quota:quota.status(recentModel),last,
+  const state = {ready:server.listening, pid:process.pid,revision:current?.revision,mode:config.mode,quota:quota.status(recentModel),last,
     login:quota.login,external:config.external && !current?.waitingForInstall,unavailable:config.unavailable,
     nativeProvider:config.nativeProvider,imports:config.imports,paused:availability.paused(recentModel,recentPath),
     usable:config.usable,unlinked:config.unlinked}

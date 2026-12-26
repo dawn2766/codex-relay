@@ -38,18 +38,56 @@ httpd.listen(0,'127.0.0.1')
 await once(httpd,'listening')
 const url='http://127.0.0.1:'+httpd.address().port
 const config=join(dir,'config.toml')
-writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n'+
+writeFileSync(config,'openai_base_url = "'+url+'/before"\nanalytics.enabled=false\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n'+
   '[model_providers.native]\nname = "Native"\nbase_url = "'+url+'/native"\nwire_api = "responses"\nenv_key = "RELAY_FIXTURE_API_KEY"\n')
 writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
 const env=fixtureEnv(dir)
-const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
+const launch=()=>spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
   {env,cwd:dir,windowsHide:true,timeout:50000,stdio:['pipe','pipe','ignore']})
+let proc=launch()
 const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
+const initialize=()=>rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Relay check',version:'1.0.0'},capabilities:{experimentalApi:true}})
 const start={model:'gpt-6.3-astra',cwd:dir,approvalPolicy:'never',sandbox:'read-only'}
 const ask=id=>rpc('turn/start',20+calls.length,{threadId:id,input:[{type:'text',text:'test'}]})
 let threadId,nativeId,providerChanged=false,resumeStatus
+async function stop() {
+  if(proc.exitCode!==null || proc.signalCode!==null)return
+  const stopped=once(proc,'exit')
+  proc.stdin.end()
+  const timer=setTimeout(()=>proc.kill(),2000)
+  try {await stopped}finally{clearTimeout(timer)}
+}
+// Replay the same saved thread with the endpoint set on opposite sides of
+// thread/resume. Both destinations are on our loopback HTTP fixture.
+async function restart(early) {
+  await stop()
+  const source=readFileSync(config,'utf8').replace(url+'/relay',url+'/after')
+  const ready=source.replace(url+'/after',url+'/relay')
+  assert.ok(ready.includes(url+'/relay'))
+  writeFileSync(config,early?ready:source)
+  const count=calls.length
+  proc=launch()
+  initialize()
+  for await(const line of createInterface({input:proc.stdout})) {
+    const {id,method,params,result,error}=JSON.parse(line)
+    if(error)throw Error('Restart RPC '+id+' failed: '+error.code)
+    if(id===1){rpc('initialized');rpc('thread/resume',2,{threadId})}
+    if(id===2) {
+      assert.equal(result.thread.id,threadId)
+      if(!early)writeFileSync(config,ready)
+      ask(threadId)
+    }
+    if(method==='turn/completed' && params.threadId===threadId) {
+      assert.equal(params.turn.status,'completed')
+      assert.deepEqual(calls.slice(count),[{route:early?'/relay/responses':'/after/responses',previous:true}])
+      console.log('OK  restored thread with history, endpoint ready '+(early?'before':'after')+' resume:',calls[count].route)
+      return
+    }
+  }
+  throw Error('No completed turn after restart')
+}
 try {
-  rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Relay check',version:'1.0.0'},capabilities:{experimentalApi:true}})
+  initialize()
   for await (const line of createInterface({input:proc.stdout})) {
     const {id,method,params,result,error}=JSON.parse(line)
     if(id===8) {
@@ -104,6 +142,7 @@ try {
     }
   }
   console.table(calls)
+  assert.deepEqual(calls[1],{route:'/before/responses',previous:true})
   assert.equal(calls[2]?.route,'/after/responses')
   assert.deepEqual(calls[3],{route:'/after/responses',previous:true})
   assert.deepEqual(calls[4],{route:'/native/responses',previous:false})
@@ -112,14 +151,11 @@ try {
     assert.deepEqual(calls[5],{route:'/after/responses',previous:true})
     assert.equal(calls[6].route,'/native/responses')
     assert.equal(calls[7].route,'/after/responses')
+    await restart(false)
+    await restart(true)
   }
 } finally {
-  proc.stdin.end()
-  if(proc.exitCode===null && proc.signalCode===null) {
-    const stopped=once(proc,'exit')
-    proc.kill()
-    await stopped
-  }
+  await stop()
   httpd.close()
   httpd.closeAllConnections()
   const target=realpathSync(dir)

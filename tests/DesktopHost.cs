@@ -92,8 +92,10 @@ namespace CodexRelay {
           using(host=new Host(control,()=>desktop,1,0.05)) {
             Check(host.Current.pid==0 && host.Current.phase=="sleep","launch without a worker");
             var timer=Stopwatch.StartNew();
-            var first=Probe();Wait(()=>first.IsCompleted);
-            Check(first.Result.Contains("404 Not Found"),"cold start forwards the first request ("+timer.ElapsedMilliseconds+" ms)");
+            var first=Array.ConvertAll(new int[8],unused=>Probe());
+            Wait(()=>Array.TrueForAll(first,t=>t.IsCompleted));
+            Check(Array.TrueForAll(first,t=>t.Result.Contains("404 Not Found")),
+              "eight simultaneous cold requests reach one worker ("+timer.ElapsedMilliseconds+" ms)");
             int pid=host.Current.pid;
             Wait(()=>host.Current.quota!=null && host.Current.quota.reason=="reserve");
             Check(host.Config.fiveHourReserve==5 && host.Config.weekReserve==2 && host.Current.quota.triggered[0]==300 &&

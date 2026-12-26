@@ -74,7 +74,14 @@ try {
   if ($shortcut.IconLocation -notmatch 'Relay\.2\.ico,\s*0$' -or !(Test-Path -LiteralPath (Join-Path $trial 'Relay.2.ico'))) {throw 'Shortcut icon missing'}
   $app=(New-Object -ComObject Shell.Application).NameSpace($base).ParseName('test.lnk').ExtendedProperty('System.AppUserModel.ID')
   if ($app -ne 'Dawn.CodexRelay.Desktop'){throw 'App identity mismatch'}
+  $launch=Join-Path $base 'Codex + Relay.lnk'
+  $files::Shortcut($launch,$trial,$false)
+  if ((New-Object -ComObject WScript.Shell).CreateShortcut($launch).Arguments -ne '--launch') {throw 'Cold start link failed'}
+  $launchId=(New-Object -ComObject Shell.Application).NameSpace($base).ParseName('Codex + Relay.lnk').ExtendedProperty('System.AppUserModel.ID')
+  if ($launchId -ne 'Dawn.CodexRelay.Desktop.Launch'){throw 'Launcher app identity mismatch'}
   . (Join-Path $trial 'Bridge.ps1')
+  Remove-RelayShortcuts @($launch) (Join-Path $trial 'CodexRelay.exe')
+  if(Test-Path -LiteralPath $launch){throw 'Launcher link still present'}
   Remove-RelayShortcuts @($link) (Join-Path $base 'other.exe')
   if(!(Test-Path -LiteralPath $link)){throw 'Removed unrelated link'}
   Remove-RelayShortcuts @($link) (Join-Path $trial 'CodexRelay.exe')

@@ -35,7 +35,23 @@ namespace CodexRelay {
     readonly Action wake;
     volatile bool closing;
     int active;
-    public volatile WorkerLink Target;
+    // Only the controller thread changes targets. Cold arrivals share one
+    // wake-up and resume as soon as the worker has acknowledged its pipe.
+    sealed class Pending {
+      public readonly TaskCompletionSource<bool> Ready=
+        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+      public int requested;
+    }
+    volatile Pending pending=new Pending();
+    volatile WorkerLink target;
+    public WorkerLink Target {
+      get{return target;}
+      set {
+        if(value==null && target!=null && !closing)pending=new Pending();
+        target=value;
+        if(value!=null || closing)pending.Ready.TrySetResult(true);
+      }
+    }
     public int Connections {get{return Volatile.Read(ref active);}}
     public Gateway(int port,Action wakeWorker) {
       wake=wakeWorker;
@@ -64,10 +80,16 @@ namespace CodexRelay {
           KeepLocal(client.Client);
           client.NoDelay=true;
           var deadline=Stopwatch.StartNew();
-          if(Target==null)wake();
           while(!closing && deadline.ElapsedMilliseconds<15000) {
+            var start=pending;
             var target=Target;
-            if(target==null){await Task.Delay(45).ConfigureAwait(false);continue;}
+            if(target==null) {
+              if(Interlocked.Exchange(ref start.requested,1)==0)wake();
+              var ready=start.Ready.Task;
+              var remaining=Math.Max(1,15000-(int)deadline.ElapsedMilliseconds);
+              if(await Task.WhenAny(ready,Task.Delay(remaining)).ConfigureAwait(false)!=ready)return;
+              continue;
+            }
             using(var pipe=new NamedPipeClientStream(".",target.Name,PipeDirection.InOut,
                    PipeOptions.Asynchronous,TokenImpersonationLevel.Identification)) {
               try {await pipe.ConnectAsync(400).ConfigureAwait(false);}

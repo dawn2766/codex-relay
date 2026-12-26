@@ -91,7 +91,7 @@ namespace CodexRelay {
   public class Pause {public string id; public long until;}
   public class State {
     public bool ready,listening,desktop,external,nativeProvider,detached,unavailable;
-    public int pid,controller,imports;
+    public int pid,controller,imports,revision;
     public string mode,phase;
     public string login;
     public Activity last;
@@ -175,10 +175,10 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.8.2";
+    public const string Version="1.9.0";
     public static string ExitHelp(bool follow) {
-      return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。站点和密钥会保留。\n\n"+
-        (follow?"下次启动 Codex 时将自动接入。若要长期停用，请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
+      return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
+        (follow?"本次暂停跟随。下次可从开始菜单「Codex + Relay」启动。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
     }
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
@@ -210,14 +210,8 @@ namespace CodexRelay {
       if(!EventWaitHandle.TryOpenExisting(Scope+suffix,out e))return false;
       using(e)return e.Set();
     }
-    static bool InUse(string name) {
-      Mutex controller;
-      if(!Mutex.TryOpenExisting(Scope+name,out controller))return false;
-      controller.Dispose();
-      return true;
-    }
-    public static bool Running(){return InUse("");}
-    public static bool PanelOpen(){return InUse(".panel");}
+    public static bool Running(){return Follow.Busy("");}
+    public static bool PanelOpen(){return Follow.Busy(".panel");}
     public static void SelectMode(string id) {
       Change(cfg=>{
         var state=Read<State>(Status);

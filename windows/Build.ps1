@@ -15,7 +15,7 @@ try {
   & $compiler '/nologo' '/platform:x64' '/target:winexe' '/codepage:65001' '/optimize+' '/define:WATCHER' "/out:$build\RelayWatch.exe" 'windows\Follow.cs'
   if($LASTEXITCODE){throw 'Follow helper compilation failed'}
   $common+='windows\Follow.cs'
-  $arguments=$common+@('windows\Host.cs','windows\Gateway.cs','windows\Dashboard.cs','windows\Reorder.cs')
+  $arguments=$common+@('windows\Host.cs','windows\Gateway.cs','windows\Dashboard.cs','windows\Reorder.cs','windows\Launch.cs')
   & $compiler "/out:$build\CodexRelay.exe" @arguments
   if($LASTEXITCODE){throw 'Tray compilation failed'}
 } finally {Pop-Location}

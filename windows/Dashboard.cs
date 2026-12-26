@@ -264,7 +264,7 @@ namespace CodexRelay {
       subscription.Visibility=routingCard.Visibility=bottom.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
       bool pending=direct && !connecting && Follow.Pending(Local.Root);
       follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
-      follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启后随 Codex 启动和退出。关闭后网关常驻，登录 Windows 时恢复，直到手动退出。";
+      follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启时，Codex 退出后转发进程休眠，保留本机入口。关闭时转发进程常驻。\n从开始菜单「Codex + Relay」启动，可先确认网关就绪。";
       close.ToolTip=pending?"关闭面板，保留自动接入":direct?"关闭面板":"关闭面板，保留托盘服务";
       quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
@@ -284,9 +284,9 @@ namespace CodexRelay {
           canFollow?(pausedHere?"本次跟随已暂停。":"当前由 Codex 直连。")+"开启跟随后，切回 OpenAI 并使用 ChatGPT 登录时将自动接入。"+disclosure:
           native?"当前由 Codex 直连。请先选择 OpenAI 并使用 ChatGPT 登录，再接入常驻网关。":
           pending && cfg.alwaysOn?"当前保持直连。下次通过 Windows 启动项恢复常驻网关。关闭「登录时接入」可取消。":
-          pausedHere?"已暂停至下次启动 Codex。也可以现在接入，恢复跟随。":
+          pausedHere?"本次跟随已暂停。可以现在恢复，或在完全退出 Codex 后从开始菜单「Codex + Relay」启动。":
           wait?"正在等待自动接入。请确认 Codex 已启动并使用 ChatGPT 登录。":
-          (cfg.alwaysOn?"接入后网关将常驻，直到手动退出。":"使用 ChatGPT 登录后即可接入，随后将跟随 Codex 启停。")+disclosure;
+          (cfg.alwaysOn?"接入后网关将常驻，直到手动退出。":"接入后，Codex 退出时转发进程休眠，保留本机入口。")+disclosure;
         string label=canFollow?(pausedHere?"恢复跟随":"开启跟随"):wait?"重新检查":"接入 Relay";
         ((TextBlock)((StackPanel)enable.Content).Children[1]).Text=label;
         System.Windows.Automation.AutomationProperties.SetName(enable,label);

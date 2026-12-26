@@ -8,7 +8,7 @@ $wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
 $arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
   "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
   "/resource:$root\assets\relay.png,Mark.png")
-foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow') {
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Launch') {
   $arguments+=Join-Path $root "windows\$class.cs"
 }
 $exe=Join-Path $base 'TestHost.exe'
@@ -138,7 +138,22 @@ $fixture=Join-Path $base 'RelayFixture.exe'
 $watch=Join-Path $base 'RelayWatch.exe'
 $marker=Join-Path $base 'follow-next'
 $stub=Join-Path $base 'Fixture.cs'
-[IO.File]::WriteAllText($stub,'class Fixture { static void Main() { System.Threading.Thread.Sleep(120000); } }')
+[IO.File]::WriteAllText($stub,@'
+using System.IO;
+using System.Threading;
+class Fixture {
+  static void Main(string[] args) {
+    if(args.Length>0) {
+      // Capture the endpoint at the very first desktop instruction, not
+      // after the watcher or a test has had time to notice the process.
+      string first=File.ReadAllText("config.toml");
+      string state=File.Exists("runtime.json")?File.ReadAllText("runtime.json"):"{}";
+      File.WriteAllText("at-launch",first+"\n"+state);
+    }
+    Thread.Sleep(120000);
+  }
+}
+'@)
 & $compiler /nologo /target:winexe "/out:$fixture" $stub
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
 & $compiler /nologo /target:winexe /define:WATCHER,RELAY_TEST "/out:$watch" (Join-Path $root 'windows\Follow.cs')
@@ -167,6 +182,13 @@ function Test-Waiting([string]$Expected=$original) {
     !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $Expected -and
     !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
 }
+function Test-Standby {
+  if(!(Test-Path -LiteralPath $status)){return $false}
+  $idle=([IO.File]::ReadAllText($status) | ConvertFrom-Json)
+  return $idle.listening -and !$idle.desktop -and !$idle.pid -and $idle.phase -eq 'sleep' -and
+    !(Get-TestRelayProcess $watch) -and [IO.File]::ReadAllText($file).Contains($cfg.prefix) -and
+    ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
+}
 function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
   $checks=[IO.File]::ReadAllText($log)
   [IO.File]::WriteAllText($file,$Expected)
@@ -186,10 +208,25 @@ function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
 function Start-TestDesktop {
   Start-Process -FilePath $fixture -WorkingDirectory $base -WindowStyle Hidden -PassThru
 }
-function Invoke-TestRelay([string]$Argument) {
+function Invoke-TestRelay([string]$Argument,[int]$ExitCode=0) {
   $proc=Start-Process -FilePath $app -ArgumentList $Argument -WorkingDirectory $base -WindowStyle Hidden -PassThru
-  if(!$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw "Failed $Argument"}
+  if(!$proc.WaitForExit(18000) -or $proc.ExitCode -ne $ExitCode){throw "Failed $Argument"}
   $proc.Dispose()
+}
+function Test-OrderedLaunch([string]$Label) {
+  $proof=Join-Path $base 'at-launch'
+  [IO.File]::Delete($proof)
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  Invoke-TestRelay '--launch'
+  Wait-TestState {Test-Path -LiteralPath $proof} $Label
+  $record=[IO.File]::ReadAllText($proof)
+  $atStart=$record.Substring($record.LastIndexOf([char]10)+1) | ConvertFrom-Json
+  if(!$record.StartsWith("openai_base_url = ""http://127.0.0.1:$port$($cfg.prefix)""") -or
+    !$atStart.ready -or !$atStart.listening -or $atStart.detached -or $atStart.unavailable -or
+    $atStart.login -ne 'chatgpt' -or !$atStart.pid -or $atStart.mode -ne $cfg.mode) {
+    throw "Desktop started before the gateway was ready ($Label)"
+  }
+  "OK  endpoint + worker verified at desktop entry ($($timer.ElapsedMilliseconds) ms including fixture launch)"
 }
 try {
   $desktop=Start-TestDesktop
@@ -198,6 +235,10 @@ try {
   Start-Sleep -Milliseconds 1300
   if(!(Test-Waiting)){throw 'Current desktop was reattached'}
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Add-Type -AssemblyName System.Security
+  $secret=[Security.Cryptography.ProtectedData]::Protect([Text.Encoding]::UTF8.GetBytes('fixture-key'),$null,'CurrentUser')
+  $cfg.providers=@(@{id='north';baseUrl='https://north.example.com/v1';secret=[Convert]::ToBase64String($secret)})
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json -Depth 4))
   $desktop=Start-TestDesktop
   Wait-TestState {Test-Connected} 'new desktop starts the tray, gateway and worker'
   $controller=Get-TestRelayProcess $app
@@ -215,15 +256,72 @@ try {
   Start-Sleep -Milliseconds 1400
   if(!(Test-Waiting)){throw 'Manual quit was undone by a provider change'}
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
-  $desktop=Start-TestDesktop
-  Wait-TestState {Test-Connected} 'restarting after manual quit reconnects automatically'
+  Test-OrderedLaunch 'ordered restart after manual pause'
+  $desktop=Get-TestRelayProcess $fixture
+  Wait-TestState {Test-Connected} 'ordered restart preserves the saved route'
+  $entryStamp=[IO.File]::GetLastWriteTimeUtc($file)
+  $controller=Get-TestRelayProcess $app
+  $worker=Get-Process -Id ([IO.File]::ReadAllText($status) | ConvertFrom-Json).pid
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
-  Wait-TestState {Test-Waiting} 'desktop exit closes gateway, worker and tray and restores config'
-  $watcher=Get-TestRelayProcess $watch
-  $watcher.Kill();[void]$watcher.WaitForExit(2500)
+  Wait-TestState {$worker.HasExited -and (Test-Standby)} 'desktop exit stops the worker with the same endpoint still ready'
+  $controller.Refresh()
+  $used=$controller.TotalProcessorTime
+  Start-Sleep -Milliseconds 2400
+  $controller.Refresh()
+  "Idle controller: $([Math]::Round($controller.PrivateMemorySize64/1MB,1)) MiB private, $(($controller.TotalProcessorTime-$used).TotalMilliseconds) ms CPU over 2400 ms"
+  if(!(Test-Standby)){throw 'Worker restarted while idle'}
+  # No desktop process exists. Only accepting a socket can wake the worker.
+  $timer=[Diagnostics.Stopwatch]::StartNew()
+  $client=[Net.WebRequest]::Create("http://127.0.0.1:$port$($cfg.prefix)/responses")
+  $client.Method='POST'
+  $client.Timeout=6000
+  $client.KeepAlive=$false
+  try {
+    $client.Proxy=$null
+    $client.Headers['Authorization']='Bearer test-chat'
+    $client.Headers['ChatGPT-Account-Id']='test-account'
+    $client.Headers['Originator']='Codex Desktop'
+    $body=[Text.Encoding]::ASCII.GetBytes('{"model":"gpt-6","input":"wake"}')
+    $stream=$client.GetRequestStream()
+    try {$stream.Write($body,0,$body.Length)} finally {$stream.Dispose()}
+    $reader=[IO.StreamReader]::new($client.GetResponse().GetResponseStream())
+    try {$reply=$reader.ReadToEnd()}finally{$reader.Dispose()}
+    if($reply -ne '{"output":["north.example.com"]}'){throw 'First request bypassed the reserve'}
+    "OK  first request after sleep honored the reserve ($($timer.ElapsedMilliseconds) ms)"
+  } finally {$client.Abort()}
+  Wait-TestState {Test-Standby} 'one request wakes the worker, then allows sleep again'
+  Test-OrderedLaunch 'ordered launch from standby'
+  if($controller.HasExited -or [IO.File]::GetLastWriteTimeUtc($file) -ne $entryStamp){throw 'Standby rewrote the endpoint'}
+  $desktop=Get-TestRelayProcess $fixture
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {Test-Standby} 'ordered activation reuses the listener'
+  Invoke-TestRelay '--detach'
+  Wait-TestState {$controller.HasExited -and [IO.File]::ReadAllText($file) -ceq $original} 'detach also works while asleep'
+  Invoke-TestRelay '--launch' 2
+  if((Get-TestRelayProcess $fixture) -or (Test-Path -LiteralPath $marker)){throw 'Launcher overrode a permanent disconnect'}
+  Invoke-TestRelay '--follow-next'
+  Start-Sleep -Milliseconds 1400
+  if(!(Test-Waiting)){throw 'Manual pause without a running desktop reconnected the controller'}
+  $api=Join-Path $base 'api'
+  [IO.File]::WriteAllText($api,'')
+  Invoke-TestRelay '--launch' 2
+  if((Get-TestRelayProcess $fixture) -or !(Test-Waiting)){throw 'Launcher ignored API-key sign-in'}
+  [IO.File]::Delete($api)
+  $blocked.Start()
+  try {
+    Invoke-TestRelay '--launch' 2
+    if((Get-TestRelayProcess $fixture) -or [IO.File]::ReadAllText($file) -cne $original){throw 'Launcher mistook a busy port for readiness'}
+  } finally {$blocked.Stop()}
+  Invoke-TestRelay '--detach'
+  Wait-TestState {!(Get-TestRelayProcess $watch)} 'failed launches keep Codex stopped and preserve direct access'
+  [IO.File]::WriteAllText($marker,'0')
   Invoke-TestRelay '--startup'
-  Wait-TestState {Test-Waiting} 'Windows login resumes an armed watcher without starting the gateway'
+  Wait-TestState {Test-Standby} 'Windows login arms the endpoint before any desktop exists'
+  # A provider switch with no desktop must also release the listener.
   [IO.File]::WriteAllText($file,$foreign)
+  Wait-TestState {Test-Waiting $foreign} 'native provider selected during standby'
+  Invoke-TestRelay '--launch' 2
+  if((Get-TestRelayProcess $fixture) -or [IO.File]::ReadAllText($file) -cne $foreign){throw 'Launcher overrode a native provider'}
   $before=[IO.File]::ReadAllText($log)
   $desktop=Start-TestDesktop
   Start-Sleep -Milliseconds 2300
@@ -245,7 +343,6 @@ try {
   Wait-TestState {Test-Connected} 'atomic replacement restores the entry after temporary config errors'
   [IO.File]::WriteAllText($file,$foreign)
   Wait-TestState {Test-Waiting $foreign} 'provider and URL replacement in one write preserves follow'
-  $api=Join-Path $base 'api'
   [IO.File]::WriteAllText($api,'')
   [IO.File]::WriteAllText($file,$original)
   $before=[IO.File]::ReadAllText($log)
@@ -272,6 +369,9 @@ try {
   $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru
   Wait-TestState {Test-Connected} 'explicit connection works without a wait helper'
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {Test-Standby} 'standby does not depend on the optional wait helper'
+  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
+  try {[void]$event.Set()}finally{$event.Dispose()}
   Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $status) -and
     !(Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($file) -ceq $original} 'missing wait helper does not block direct recovery'
   # Simulate a confirmed Windows session end in resident mode. Until the

@@ -54,7 +54,8 @@ namespace CodexRelay {
     public static readonly string SettingsFile=Path.Combine(Root,"settings.json");
     static readonly string[] Shortcuts={
       Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"Codex Relay.lnk"),
-      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Relay.lnk")
+      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Relay.lnk"),
+      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"Codex + Relay.lnk")
     };
     public static Settings NewSettings(string root,string codex) {
       var listener=new TcpListener(IPAddress.Loopback,0);
@@ -72,9 +73,11 @@ namespace CodexRelay {
         throw new IOException("检测到其他程序的同名快捷方式，已停止安装。");
       }
       bool created=!File.Exists(file);
-      link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":"";
-      link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";link.Description="Codex Relay";
-      try {link.Save();ShellIcons.Link(file);}
+      bool launch=!startup && Path.GetFileName(file)=="Codex + Relay.lnk";
+      link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":launch?"--launch":"";
+      link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";
+      link.Description=launch?"确认 Relay 就绪后启动 Codex":"Codex Relay";
+      try {link.Save();ShellIcons.Link(file,launch);}
       catch {if(created)File.Delete(file);throw;}
     }
     const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexRelay";
@@ -195,7 +198,8 @@ namespace CodexRelay {
           if(tray.HasExited || !Ready(Root,tray.Id,cfg))
             throw new IOException("本机入口未就绪，安装已回滚。请检查端口或安全软件。");
         }
-        for(int i=0;!offline && i<Shortcuts.Length;i++) {
+        // A direct upgrade may add the launcher but never re-enable startup.
+        for(int i=offline?2:0;i<Shortcuts.Length;i++) {
           bool existed=File.Exists(Shortcuts[i]);
           if(existed) {
             string backup=Shortcuts[i]+stamp+".old";
