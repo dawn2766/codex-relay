@@ -83,8 +83,9 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>{server.closeTunnels();server.close()})
-  const upgrade=(path,originator,account='acct')=>new Promise((resolve,reject)=>{
+  const upgrade=(path,originator,account='acct',source='user')=>new Promise((resolve,reject)=>{
     const headers={authorization:'Bearer fixture','chatgpt-account-id':account,originator,
+      'x-codex-turn-metadata':JSON.stringify({thread_source:source}),
       connection:'Upgrade',upgrade:'websocket','sec-websocket-key':'dGhlIHNhbXBsZSBub25jZQ==','sec-websocket-version':'13'}
     const req=http.request('http://127.0.0.1:'+server.address().port+prefix+path,{headers})
     req.on('error',reject)
@@ -95,8 +96,9 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
   assert.equal(await upgrade('/responses','Codex Desktop'),426)
   assert.equal(await upgrade('/realtime','Codex Desktop',''),403)
   const closed=[]
-  for(const [path,origin] of [['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop']]) {
-    const {res,socket,head}=await upgrade(path,origin)
+  for(const [path,origin,source] of [['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop'],
+    ['/responses','Codex Desktop','title_generation']]) {
+    const {res,socket,head}=await upgrade(path,origin,'acct',source)
     assert.equal(res.headers['sec-websocket-protocol'],'fixture')
     let bytes=head.toString()
     socket.write('ping')
@@ -104,7 +106,7 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
     assert.equal(bytes,'helloping')
     closed.push(once(socket,'close'))
   }
-  assert.deepEqual(targets,['https://chatgpt.com/backend-api/codex/responses','https://chatgpt.com/backend-api/codex/realtime?voice=1'])
+  assert.deepEqual(targets,['/responses','/realtime?voice=1','/responses'].map(p=>'https://chatgpt.com/backend-api/codex'+p))
   server.closeTunnels()
   await Promise.all(closed)
 })

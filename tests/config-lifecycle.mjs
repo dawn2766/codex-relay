@@ -22,6 +22,7 @@ const httpd=http.createServer(async(req,res)=>{
   }
   if (!req.url.endsWith('/responses')) {res.writeHead(404);res.end();return}
   const payload=JSON.parse(await decode(raw,req.headers['content-encoding']))
+  assert.equal(req.headers.authorization,req.url.startsWith('/native/')?'Bearer fixture-native':'Bearer local-dummy')
   const n=calls.length+1
   calls.push({route:req.url,previous:JSON.stringify(payload.input).includes('mock-reply-1')})
   res.writeHead(200,{'content-type':'text/event-stream'})
@@ -37,7 +38,8 @@ httpd.listen(0,'127.0.0.1')
 await once(httpd,'listening')
 const url='http://127.0.0.1:'+httpd.address().port
 const config=join(dir,'config.toml')
-writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n')
+writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n'+
+  '[model_providers.native]\nname = "Native"\nbase_url = "'+url+'/native"\nwire_api = "responses"\nenv_key = "RELAY_FIXTURE_API_KEY"\n')
 writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
 const env=fixtureEnv(dir)
 const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
@@ -45,9 +47,9 @@ const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','
 const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
 const start={model:'gpt-6.3-astra',cwd:dir,approvalPolicy:'never',sandbox:'read-only'}
 const ask=id=>rpc('turn/start',20+calls.length,{threadId:id,input:[{type:'text',text:'test'}]})
-let threadId,providerChanged=false,resumeStatus
+let threadId,nativeId,providerChanged=false,resumeStatus
 try {
-  rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Relay check',version:'1.0.0'}})
+  rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Relay check',version:'1.0.0'},capabilities:{experimentalApi:true}})
   for await (const line of createInterface({input:proc.stdout})) {
     const {id,method,params,result,error}=JSON.parse(line)
     if(id===8) {
@@ -67,6 +69,17 @@ try {
     if(id===4){assert.equal(result.thread.id,threadId);ask(threadId)}
     if(id===6) {
       assert.equal(result.thread.modelProvider,'native')
+      nativeId=result.thread.id
+      ask(nativeId)
+    }
+    if(id===9 || id===10) {
+      const text=readFileSync(config,'utf8')
+      assert.ok(text.includes('RELAY_FIXTURE_API_KEY') && text.includes(url+'/after'))
+      if(id===9)rpc('thread/start',6,start)
+      else ask(nativeId)
+    }
+    if(id===11) {
+      assert.equal(result.thread.modelProvider,'openai')
       ask(result.thread.id)
     }
     if(method==='thread/closed' && params.threadId===threadId)
@@ -81,13 +94,12 @@ try {
       else if(calls.length===3)rpc('thread/unsubscribe',5,{threadId})
       else if(calls.length===4) {
         providerChanged=true
-        writeFileSync(config,'model_provider = "native"\n'+readFileSync(config,'utf8')+
-          '\n[model_providers.native]\nname = "Native"\nbase_url = "'+url+'/native"\nwire_api = "responses"\nenv_key = "RELAY_FIXTURE_API_KEY"\n')
-        await delay(1500)
-        rpc('thread/start',6,start)
+        rpc('modelProvider/default/set',9,{providerId:'native'})
       }
       else if(calls.length===5)rpc('thread/unsubscribe',7,{threadId})
-      else if(calls.length===6)break
+      else if(calls.length===6)rpc('modelProvider/default/set',10,{providerId:'openai'})
+      else if(calls.length===7)rpc('thread/start',11,start)
+      else if(calls.length===8)break
       else throw new Error('Unexpected inference')
     }
   }
@@ -96,7 +108,11 @@ try {
   assert.deepEqual(calls[3],{route:'/after/responses',previous:true})
   assert.deepEqual(calls[4],{route:'/native/responses',previous:false})
   assert.ok(['modelProviderMismatch','openai'].includes(resumeStatus))
-  if(resumeStatus==='openai')assert.deepEqual(calls[5],{route:'/after/responses',previous:true})
+  if(resumeStatus==='openai') {
+    assert.deepEqual(calls[5],{route:'/after/responses',previous:true})
+    assert.equal(calls[6].route,'/native/responses')
+    assert.equal(calls[7].route,'/after/responses')
+  }
 } finally {
   proc.stdin.end()
   if(proc.exitCode===null && proc.signalCode===null) {

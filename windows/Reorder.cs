@@ -95,7 +95,9 @@ namespace CodexRelay {
       handle.MouseLeftButtonDown+=(s,e)=>{
         if(Active || grips.Count<2)return;
         var point=e.GetPosition(list);
-        handle.Focus();
+        // Only keyboard navigation should leave a persistent focus ring.
+        // A pointer drag can return to its start without rebuilding rows.
+        if(grips.Any(g=>g.IsKeyboardFocused))Keyboard.ClearFocus();
         if(list.CaptureMouse()){Begin(i,point.Y);e.Handled=true;}
       };
       handle.KeyDown+=(s,e)=>{

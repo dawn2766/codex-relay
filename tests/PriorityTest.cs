@@ -93,6 +93,24 @@ namespace CodexRelay {
         Check(new[]{5,42,54,80,110,240,480}.All(x=>GripAt(box,x,32)==null) &&
           GripAt(box,23,8)==null && GripAt(box,23,56)==null && GripAt(box,23,96)!=null,
           "rank, name, blank space, actions and vertical margins are outside the drag target");
+        var host=new Window{Content=view,ShowActivated=false,ShowInTaskbar=false,Opacity=0,
+          WindowStartupLocation=WindowStartupLocation.Manual,Left=-5000,Top=-5000};
+        host.Show();host.UpdateLayout();
+        try {
+          var down=new MouseButtonEventArgs(Mouse.PrimaryDevice,Environment.TickCount,MouseButton.Left)
+            {RoutedEvent=UIElement.MouseLeftButtonDownEvent};
+          handle.RaiseEvent(down);
+          Check(down.Handled && list.Active && !handle.IsKeyboardFocused,
+            "a mouse press captures the row without claiming keyboard focus");
+          list.Finish(false);
+          list.Begin(0,32);
+          list.Preview(new Point(23,112));
+          list.Finish(list.Preview(new Point(23,37)));
+          Check(writes==0 && !list.Active && !box.IsMouseCaptured && !handle.IsKeyboardFocused &&
+            handle.BorderBrush!=Ui.B(Ui.Teal) && !box.ForceCursor &&
+            box.Children.Cast<Border>().All(b=>((TranslateTransform)b.RenderTransform).Y==0),
+            "returning to the same slot clears the focus ring, capture and preview without saving");
+        } finally {host.Content=null;host.Close();}
         list.Begin(0,32);
         list.Finish(list.Preview(new Point(80,33)));
         Check(writes==0 && !list.Active,"a click is not a reorder");

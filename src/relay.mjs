@@ -3,7 +3,7 @@ import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {readBody,decode,parseJSON,officialHeaders,preparePayload,relayHeaders,desktopAgent,cacheRoute,
-  publicHeaders,hasOutput,desktopRequest,classify,observeFrames} from './protocol.mjs'
+  publicHeaders,hasOutput,desktopRequest,auxiliaryRequest,classify,observeFrames} from './protocol.mjs'
 
 const OFFICIAL='https://chatgpt.com/backend-api/codex'
 const LIMIT=64*1024
@@ -131,15 +131,15 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report('local','login',0)
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
-    const desktop=modelRequest && desktopRequest(headers)
+    const desktop=modelRequest && desktopRequest(headers) && !auxiliaryRequest(headers)
     const auto=mode==='auto'
     // A transient TOML edit disables paid routing. Never silently redirect
     // a pinned desktop turn to the subscription while settings are unreadable.
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
       (!s.unavailable || (!desktop && s.login==='chatgpt' && !!account))
     if(!canUseOfficial(cfg))return localError(res,400,'Cannot read the Codex configuration. Check config.toml and retry.')
-    const official=body=>send({url:OFFICIAL+suffix,method:req.method,headers:officialHeaders(headers),
-      body,signal,allowed:()=>canUseOfficial(settings())})
+    const official=(body,allowed=()=>canUseOfficial(settings()))=>send({url:OFFICIAL+suffix,
+      method:req.method,headers:officialHeaders(headers),body,signal,allowed})
     if(!desktop)return forward(res,await official(req),true)
     const selected=mode==='official'?[]:providers.filter(p=>p.key && p.key!==headers.authorization.slice(7) && (auto || p.id===mode))
     if(mode==='official' || (auto && !strictReserve && !selected.length)) {
@@ -154,22 +154,30 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     let body
     try{body=parseJSON(await decode(raw,headers['content-encoding']))}catch{}
     if(signal.aborted)return
-    const kind=classify(headers,body)
+    const kind=classify(body)
     if(kind!=='inference') {
-      if(kind==='unknown' && (!auto || strictReserve)) {
+      if(kind==='unknown') {
         report('local','unsupported',0)
         return localError(res,400,'Cannot identify this desktop request. No provider was contacted.')
       }
-      const remote=await official(raw)
-      if(kind==='unknown')report('official','http',remote.status)
-      return forward(res,remote,true)
+      return forward(res,await official(raw),true)
     }
     const {model}=body
     await active(account,auto,model,path)
     if(signal.aborted)return
-    if(!canUseOfficial(settings()))return disconnected(res)
+    const current=settings()
+    if(!canUseOfficial(current))return disconnected(res)
+    if(current.mode!==mode)return changedRoute(res)
+    if(auto && !quota.canRoute(account,model)) {
+      report('local','pending',0)
+      return localError(res,503,'Waiting for current subscription limits. No inference was sent.')
+    }
     if(auto && !quota.decision(account,model)) {
-      const remote=await official(raw)
+      // A parallel response may reach the reserve during DNS/TLS setup.
+      const remote=await official(raw,()=>{
+        const s=settings()
+        return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
+      })
       quota.observeHeaders(account,model,remote.headers)
       report('official','http',remote.status)
       const source=remote.stream
@@ -284,7 +292,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     res.once('finish',()=>{if(!server.listening)req.socket.end()})
     route(req,res).catch(err=>{
       if(res.destroyed)return
-      if(err.code==='RELAY_ROUTE_CHANGED')return disconnected(res)
+      if(err.code==='RELAY_ROUTE_CHANGED')return settings().external?disconnected(res):
+        localError(res,503,'The route changed before sending. Please retry.')
       report('local','transport',0)
       localError(res,err.message==='body_too_large'?413:502,'Upstream connection interrupted.')
     })
@@ -299,7 +308,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     if(!url || req.method!=='GET' || req.headers.upgrade?.toLowerCase()!=='websocket')return reject(404)
     // A persistent Responses stream retains remote history and cannot switch
     // providers mid-thread. Keep HTTP fallback for switchable desktop turns.
-    if(url.path==='/responses' && !/^(?:codex_cli_rs|codex_vscode)$/i.test(req.headers.originator??''))return reject(426)
+    if(url.path==='/responses' && !auxiliaryRequest(req.headers) &&
+      !/^(?:codex_cli_rs|codex_vscode)$/i.test(req.headers.originator??''))return reject(426)
     const allowed=()=>{
       const s=settings()
       return !s.external && !s.unavailable && !signedOut(s)

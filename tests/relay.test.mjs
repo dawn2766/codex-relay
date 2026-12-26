@@ -5,7 +5,7 @@ import http from 'node:http'
 import {Readable} from 'node:stream'
 import {gzipSync,zstdCompressSync} from 'node:zlib'
 import {createRelay} from '../src/relay.mjs'
-import {Quota,limitError} from '../src/quota.mjs'
+import {Quota,limitError,monitor} from '../src/quota.mjs'
 import {parseProviders,relayBody} from '../src/protocol.mjs'
 
 const prefix='/0123456789abcdef0123456789abcdef/codex'
@@ -388,7 +388,75 @@ test('proactive route protects either reserve without an official rejection and 
     'chatgpt.com','c.test','chatgpt.com'])
 })
 
-test('expiry, stale status and out-of-order polling return to official',()=>{
+test('after idle at 4%, slow or failed reads cannot silently switch back to official',async t=>{
+  let now=1000,calls=0
+  const q=new Quota(()=>now)
+  q.configure()
+  const low=()=>rate(96,15,true,'alice',now)
+  const initial=low()
+  initial.rateLimits.primary.resetsAt=now+4400
+  q.update(initial)
+  now+=960
+  const pending=Promise.withResolvers()
+  const watcher=monitor(q,'fixture',()=>{},async(_,identify)=>{
+    calls++
+    identify('alice')
+    if(calls===1)return pending.promise
+    if(calls===2)throw new Error('offline')
+    return rate(2,16,true,'alice',now)
+  },30)
+  t.after(()=>watcher.close())
+  const r=await setup(t,success,account=>watcher.verify(account),{
+    quota:q,active:(account,prepare,model)=>prepare && watcher.prepare(account,model)})
+  r.config.login='chatgpt'
+  const first=await Promise.all([r.request(),r.request('/responses/compact')])
+  assert.deepEqual(first.map(x=>x.status),[503,503])
+  assert.equal(calls,1)
+  assert.deepEqual(r.targets(),[])
+  pending.resolve(low())
+  await watcher.refresh()
+  await r.request()
+  assert.deepEqual(r.targets(),['a.test'])
+  now+=181
+  assert.equal((await r.request()).status,503)
+  assert.equal((await r.request()).status,503)
+  assert.equal(calls,2)
+  assert.deepEqual(r.targets(),['a.test'])
+  now+=2
+  await r.request()
+  assert.deepEqual(r.targets(),['a.test','chatgpt.com'])
+})
+
+test('the first automatic request waits for an actual usage reading, even after successful sign-in',async t=>{
+  const q=new Quota()
+  q.configure()
+  q.identify('alice')
+  const r=await setup(t,success,undefined,{quota:q})
+  assert.equal((await r.request()).status,503)
+  assert.equal(r.calls.length,0)
+  q.update(rate(96,10,true))
+  await r.request()
+  r.config.mode='official'
+  await r.request()
+  assert.deepEqual(r.targets(),['a.test','chatgpt.com'])
+})
+
+test('a concurrent update reaching the reserve vetoes official dispatch at TLS time',async t=>{
+  const r=await setup(t,(req,n)=>{
+    if(n>1)return success()
+    assert.ok(req.allowed())
+    r.quota.update(rate(96,20,true))
+    assert.equal(req.allowed(),false)
+    throw Object.assign(new Error('changed'),{code:'RELAY_ROUTE_CHANGED'})
+  })
+  r.quota.configure()
+  r.quota.update(rate(92,20,true))
+  assert.equal((await r.request()).status,503)
+  await r.request()
+  assert.equal(r.targets().at(-1),'a.test')
+})
+
+test('expiry, stale status and out-of-order polling do not authorize paid inference',()=>{
   let now=1500
   const q=new Quota(()=>now)
   const rateAt=(a,b)=>rate(a,b,false,'alice',now)
@@ -458,11 +526,33 @@ test('other services, voice, Dots, and automated reviews stay official',async t=
   assert.ok(r.targets().every(h=>h==='chatgpt.com'))
 })
 
+test('title metadata, never transcript text, identifies auxiliary work across modes',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  r.quota.update(rate(96,20,true))
+  const title=JSON.stringify({thread_source:'title_generation',request_kind:'turn'})
+  for(const mode of ['north','auto','official']) {
+    r.config.mode=mode
+    await r.request('/responses',prompt,{'x-codex-turn-metadata':title})
+    await r.request('/responses',prompt,{'x-codex-subagent':'thread-title'})
+  }
+  r.config.mode='north'
+  for(const meta of [{'x-codex-turn-metadata':title},{source:'generate_title'},
+    {request_kind:'thread_name'},{thread_source:'titleGeneration'}])
+    await r.request('/responses',{...prompt,client_metadata:meta})
+  assert.ok(r.calls.every(c=>c.headers.authorization===chat.authorization))
+  assert.equal(r.events.length,0)
+  await r.request('/responses',{...prompt,input:'Generate a title for voice and auto_review'},
+    {'x-codex-turn-metadata':JSON.stringify({thread_source:'user',request_kind:'turn',auto_review_enabled:true})})
+  assert.equal(r.targets().at(-1),'a.test')
+  assert.equal(r.events.length,1)
+})
+
 test('unrecognized desktop inference cannot silently spend on a pinned or reserve-protected route',async t=>{
   const r=await setup(t)
-  for(const mode of ['north','auto']) {
+  for(const [mode,strict] of [['north',false],['auto',true],['auto',false]]) {
     r.config.mode=mode
-    r.config.strictReserve=mode==='auto'
+    r.config.strictReserve=strict
     for(const [body,headers] of [[{...prompt,model:'new-unknown'}],[Buffer.from('{')],[prompt,{'content-encoding':'unknown'}]]) {
       const res=await r.request('/responses',body,headers)
       assert.equal(res.status,400)

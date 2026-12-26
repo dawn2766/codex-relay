@@ -73,15 +73,32 @@ namespace CodexRelay {
     internal void Present() {
       if(leaving)return;
       idle.Stop();
-      if(OwnedWindows.Count>0){OwnedWindows[0].Activate();return;}
+      if(OwnedWindows.Count>0){BringForward(OwnedWindows[0]);return;}
       if(!IsVisible) {
         Refresh(false);
         Show();
         timer.Start();
       }
-      if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
-      if(ShowActivated)Activate();
+      BringForward(this);
     }
+    static void BringForward(Window window) {
+      if(window.WindowState==WindowState.Minimized)window.WindowState=WindowState.Normal;
+      var handle=new WindowInteropHelper(window).Handle;
+      // An unplugged display can leave a cached panel outside the desktop.
+      if(MonitorFromWindow(handle,0)==IntPtr.Zero) {
+        Rect work=SystemParameters.WorkArea;
+        window.Left=work.Left+Math.Max(0,(work.Width-window.ActualWidth)/2);
+        window.Top=work.Top+Math.Max(0,(work.Height-window.ActualHeight)/2);
+      }
+      if(window.ShowActivated && !window.Activate() && !window.Topmost) {
+        // Explorer can retain keyboard focus after a tray click. Raise the
+        // requested window without leaving it pinned over other programs.
+        window.Topmost=true;
+        window.Topmost=false;
+      }
+    }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr MonitorFromWindow(IntPtr window,uint flags);
     void ExitPanel(){
       if(OwnedWindows.Count!=0)return;
       leaving=true;Close();
@@ -291,6 +308,8 @@ namespace CodexRelay {
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
       warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
+      if(cfg.mode=="auto" && q!=null && q.pending && (cfg.strictReserve || available!=null))
+        next="等待确认额度";
       if(state.ready && state.login!="chatgpt")next="等待确认登录";
       if(state.unavailable) {
         next="等待配置恢复";
@@ -315,9 +334,9 @@ namespace CodexRelay {
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
-        a.kind=="connection"?"上游连接中断":
+        a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
-      recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
+      recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg;
     }
     void RenderSites(bool direct,Pause[] paused) {
       var controls=((StackPanel)import.Content).Children;

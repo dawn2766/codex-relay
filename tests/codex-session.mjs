@@ -102,6 +102,29 @@ try {
       assert.ok(JSON.stringify(paid[i][field])===JSON.stringify(previous[field]),field+' changed')
   }
   console.log('Single thread: six turns, native recovery before headers and after response.created')
+  cfg.mode='first'
+  const before=targets.length
+  const title=await runClient(endpoint,1,(n,id)=>{turn=n;threadId=id},{threadSource:'title_generation'})
+  assert.equal(title[0].status,'completed')
+  assert.deepEqual(targets.slice(before),['chatgpt.com'])
+  console.log('Client-generated title metadata stays official in fixed mode')
+  // Supply a confirmed low balance only after a local "waiting for limits"
+  // response. Codex should retry the turn with one upstream submission.
+  cfg.mode='auto'
+  quota.configure()
+  const count=targets.length
+  let waiting=0
+  relay.on('request',(req,res)=>res.once('finish',()=>{
+    if(res.statusCode!==503)return
+    waiting++
+    quota.update({accountId:account,rateLimits:{limitId:'codex',
+      primary:{windowDurationMins:300,usedPercent:96,resetsAt:quota.now()+1800}}})
+  }))
+  const resumed=await runClient(endpoint,1,(n,id)=>{turn=n;threadId=id})
+  assert.equal(waiting,1)
+  assert.equal(resumed[0].status,'completed')
+  assert.deepEqual(targets.slice(count),['first.test'])
+  console.log('Client retried pending quota and sent exactly one inference at 4% remaining')
 } finally {
   relay.close()
   relay.closeAllConnections()

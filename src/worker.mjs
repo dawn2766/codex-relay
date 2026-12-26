@@ -72,7 +72,7 @@ function configure(msg,confirm=false) {
     active:(account,prepare,model,path)=>{
       recentModel=model
       recentPath=path
-      return prepare ? watcher?.prepare(account) : watcher?.active()
+      return prepare ? watcher?.prepare(account,model) : watcher?.active()
     },
     authorize:account=>watcher?.verify(account)})
   server.on('error', () => process.exit(2))

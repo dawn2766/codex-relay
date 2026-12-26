@@ -15,7 +15,7 @@ export function fixtureEnv(dir) {
   return env
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -44,7 +44,7 @@ export async function runClient(url, turns, before, {native=false,priority=false
       if(error)throw new Error('RPC '+id+' failed: '+error.code)
       if(id===1) {
         rpc('initialized')
-        rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider,cwd:dir,
+        rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider,cwd:dir,threadSource,
           ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
       }
       if(id===2){threadId=result.thread.id;next()}

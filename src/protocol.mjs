@@ -41,13 +41,21 @@ export function desktopRequest(headers) {
     /^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(headers.originator || '')
 }
 
-// Unknown requests must never grant permission to use an independent key.
-// Keep auxiliary services separate from an undecodable desktop inference.
-export function classify(headers,body) {
-  const origin=[headers.originator,body?.client_metadata?.originator,headers['x-codex-subagent'],
-    body?.model,body?.client_metadata?.source].join(' ')
-  if (/voice|audio|realtime|speech|transcri|tts|whisper|dictat|auto[._ -]?review|guardian|(?:^|[._ -])dots?(?:[._ -]|$)/i.test(origin)
-    || body?.audio || body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
+// Inspect only routing labels. Words in a user's prompt or tool definitions
+// must never decide which provider receives the conversation.
+const auxiliary=/(?:^|[._ -])(?:voice|audio|realtime|speech|transcriptions?|transcribe|tts|whisper|dictation|auto[._ -]?review|guardian|dots?|(?:thread|generate)?title(?:generation)?|titling|thread[._ -]?name)(?:[._ -]|$)/i
+function auxiliaryTurn(value) {
+  const t=typeof value==='string'?parseJSON(value):value
+  return auxiliary.test(t?.thread_source) || auxiliary.test(t?.request_kind)
+}
+export function auxiliaryRequest(headers) {
+  return auxiliary.test(headers['x-codex-subagent']) || auxiliaryTurn(headers['x-codex-turn-metadata'])
+}
+export function classify(body) {
+  const meta=body?.client_metadata
+  if ([body?.model,meta?.originator,meta?.source,meta?.thread_source,meta?.request_kind].some(v=>auxiliary.test(v)) ||
+    auxiliaryTurn(meta?.['x-codex-turn-metadata']) || body?.audio ||
+    body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
   return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
     ? 'inference':'unknown'
 }

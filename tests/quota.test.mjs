@@ -11,10 +11,10 @@ function sample(left5,left7,now,allowed=true) {
 
 test('reserve is inclusive on either window, even with ordinary usage still allowed',()=>{
   let now=1000
-  const q=new Quota(()=>now)
-  q.configure(DEFAULT_RESERVE)
   for(const [a,b,expected] of [[6,3,[]],[5,20,[300]],[4,3,[300]],[80,2,[10080]],[80,1,[10080]],
     [5,2,[300,10080]],[null,2,[10080]],[6,null,[]],[88,50,[]]]) {
+    const q=new Quota(()=>now)
+    q.configure(DEFAULT_RESERVE)
     q.update(sample(a,b,now))
     assert.deepEqual(q.decision('acct')?.triggered??[],expected)
     assert.equal(q.decision('other'),null)
@@ -57,11 +57,57 @@ test('custom percentages, unrecognized windows and invalid readings',()=>{
   assert.deepEqual(q.decision('acct').triggered,[300])
   q.configure({fiveHour:-1,week:120})
   assert.equal(q.decision('acct'),null)
+  q.switchAccount('')
   q.configure()
   const invalid=sample(2,-1,1000)
   invalid.rateLimits.primary.windowDurationMins=60
   q.update(invalid)
   assert.equal(q.decision('acct'),null)
+  assert.equal(q.canRoute('acct'),false)
+})
+
+test('a partial poll preserves an independent reserve without renewing its authorization',()=>{
+  let now=1000
+  const q=new Quota(()=>now)
+  q.configure()
+  q.update(sample(50,2,now))
+  now+=160
+  q.update(sample(40,null,now))
+  assert.deepEqual(q.decision('acct').triggered,[10080])
+  assert.equal(q.canRoute('acct'),true)
+  now+=21
+  q.update(sample(39,null,now))
+  assert.equal(q.decision('acct'),null)
+  assert.equal(q.canRoute('acct'),false)
+  assert.equal(q.status().pending,true)
+  assert.deepEqual(q.status().windows.map(w=>w.mins),[300])
+  q.update(sample(38,50,now))
+  assert.equal(q.canRoute('acct'),true)
+  assert.equal(q.status().pending,false)
+  assert.equal(q.decision('acct'),null)
+})
+
+test('after idle, a valid refresh completing in time protects the very first request',async t=>{
+  let now=10000,calls=0
+  const q=new Quota(()=>now)
+  q.configure()
+  q.update(sample(4,80,now))
+  now+=960
+  const usage=Promise.withResolvers()
+  const watcher=monitor(q,'unused',()=>{},async(_,identify)=>{
+    calls++
+    identify('acct')
+    return usage.promise
+  })
+  t.after(()=>watcher.close())
+  const arrivals=Array.from({length:8},()=>watcher.prepare('acct'))
+  assert.equal(calls,1)
+  assert.equal(q.canRoute('acct'),false)
+  usage.resolve(sample(4,79,now))
+  await Promise.all(arrivals)
+  assert.equal(q.canRoute('acct'),true)
+  assert.equal(q.decision('acct').reason,'reserve')
+  assert.equal(q.canRoute('other'),false)
 })
 
 test('first request joins startup poll and reset boundary is refreshed, including after idle',async t=>{

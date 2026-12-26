@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.8.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.8.1'}})
   })
 }
 
@@ -99,13 +99,13 @@ function reading(used,mins,absolute,delay,now) {
 // Keep each window's own timestamp. A 5h-only response cannot prolong a weekly
 // decision. Late replies from a concurrent call cannot undo a newer reading.
 function merge(old,rows,now,fromResponse) {
-  if(!fromResponse)old=old.filter(w=>w.live)
-  const slots=new Map(old.filter(w=>w.seen<=now && now-w.seen<FRESH &&
-    (!w.reset || w.reset>now)).map(w=>[w.mins,w]))
+  // A partial poll cannot erase the other window. Retain its timestamp,
+  // even when stale, so a missing reading cannot masquerade as recovery.
+  const slots=new Map(old.filter(w=>w.seen<=now && (!w.reset || w.reset>now)).map(w=>[w.mins,w]))
   for(const w of rows) {
     if(!w || w.reset && w.reset<=now)continue
     const prev=slots.get(w.mins)
-    if(prev) {
+    if(prev && now-prev.seen<FRESH) {
       const delta=w.reset && prev.reset ? w.reset-prev.reset : 0
       if(delta < -60 && fromResponse)continue
       if(delta<=60 && prev.used>w.used && (fromResponse || (prev.live && now-prev.seen<60)))continue
@@ -135,6 +135,15 @@ export class Quota {
   }
   cutoff(w) { return this.reserve[w.mins] ?? 0 }
   live(w) { return (!w.reset || w.reset>this.now()) && w.seen<=this.now() && this.now()-w.seen<FRESH }
+  canRoute(account,model) {
+    if(!this.reserve[300] && !this.reserve[10080])return true
+    if(!this.verified(account))return false
+    if(this.decision(account,model))return true
+    // Unknown is not the same as replenished. A stale reading can neither
+    // authorize a paid route nor release a previously protected window.
+    return this.windows.some(w=>this.live(w)) &&
+      this.windows.every(w=>!this.cutoff(w) || this.live(w))
+  }
   near() {
     return this.windows.some(w=>this.live(w) && this.cutoff(w)>0 &&
       100-w.used <= this.cutoff(w)+(w.mins===300?10:3))
@@ -260,12 +269,12 @@ export class Quota {
       && this.deniedAt<=this.now() && this.deniedAt > this.now() - 300
   }
   status(model) {
-    return {windows:this.windows.map(({used,mins,reset})=>({used,mins,reset})),
-      updated:this.updated,until:0,...this.decision(this.account,model)}
+    return {windows:this.windows.filter(w=>this.live(w)).map(({used,mins,reset})=>({used,mins,reset})),
+      updated:this.updated,pending:!this.canRoute(this.account,model),until:0,...this.decision(this.account,model)}
   }
 }
 
-export function monitor(quota, executable, notify, read=readLimits, waitMs=1200) {
+export function monitor(quota, executable, notify, read=readLimits, waitMs=6500) {
   let inFlight,identity,last=0,lastUse=0,closed=false
   async function refresh() {
     if(closed)return
@@ -280,20 +289,22 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=1200)
       notify()
     })
       .then(result => {if(!closed)quota.update(result,version)})
-      .catch(() => {}) // No fresh evidence -> ask official inference first.
+      .catch(() => {}) // Keep the original timestamps on failed reads.
       .finally(() => { identity.resolve();inFlight=null;if(!closed)notify() })
     return inFlight
   }
   function tick() {
     const now = quota.now()
     // Do not keep starting app servers all week while the PC is idle.
-    // An expired snapshot will go to official inference first on return.
+    // The next switchable request joins a fresh poll on return.
     if (now-lastUse >= 600 || quota.login==='api' || quota.login==='signedOut') return
     if (!quota.verified(quota.account) && now>=last && now-last<60) return
     if (needsRefresh(now,quota.account,false)) refresh()
   }
   function needsRefresh(now,account,foreground) {
     if(resetDue(now))return true
+    // A failed cold poll must not outlast the client's entire retry window.
+    if(foreground && now-last>=2 && !quota.canRoute(account))return true
     if(now>=last && now-last<10)return false
     if(!quota.verified(account) || !quota.updated || now-quota.verifiedAt>=240)return true
     if(quota.decision(account))return now-last>=60
@@ -304,16 +315,13 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=1200)
   function resetDue(now) {
     return [quota.until,...quota.windows.map(w=>w.reset)].some(t=>t>last && t<=now)
   }
-  async function prepare(account) {
+  async function prepare(account,model) {
     const now=quota.now()
     lastUse=now
     if(!inFlight && !needsRefresh(now,account,true))return
     const pending=inFlight || refresh()
-    // A routine poll must not stall a healthy official turn. Join on cold
-    // start, near the reserve or a reset, but bound the wait. The RPC can
-    // still finish in the background. Only confirmed usage permits fallback.
-    if(quota.verified(account) && !quota.near() && !quota.decision(account) &&
-      quota.windows.length && quota.windows.every(w=>quota.live(w)))return
+    // An already protected or healthy turn need not wait for a routine poll.
+    if(quota.canRoute(account,model) && (!quota.near() || quota.decision(account,model)))return
     let timer
     try {
       await Promise.race([pending,new Promise(resolve=>{timer=setTimeout(resolve,waitMs)})])

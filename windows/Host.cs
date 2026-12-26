@@ -300,11 +300,22 @@ namespace CodexRelay {
   static class Program {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern bool AllowSetForegroundWindow(int pid);
+    static Process panel;
     static void ShowPanel(bool warm=false) {
-      if(warm?Local.PanelOpen():Local.Signal(".activate"))return;
       try {
-        Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":"--panel"){
-          UseShellExecute=false,WorkingDirectory=Local.Root}).Dispose();
+        // The tray receives the click, but the preloaded WPF process owns
+        // the window. Pass foreground permission to that process only.
+        if(warm && Local.PanelOpen())return;
+        if(!warm) {
+          if(panel!=null && !panel.HasExited)AllowSetForegroundWindow(panel.Id);
+          if(Local.Signal(".activate"))return;
+        }
+        if(panel!=null)panel.Dispose();
+        panel=Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":"--panel"){
+          UseShellExecute=false,WorkingDirectory=Local.Root});
+        if(!warm && panel!=null)AllowSetForegroundWindow(panel.Id);
       }catch {if(!warm)MessageBox.Show("无法打开面板，请检查安装文件。","Codex Relay");}
     }
     static void ChangeMode(Host host,string mode) {
@@ -444,7 +455,11 @@ namespace CodexRelay {
                 if(host.Detached || !host.Current.ready || (hover.IsRunning && hover.ElapsedMilliseconds<15000))return;
                 hover.Restart();ShowPanel(true);
               };
-              tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)ShowPanel();};
+              // Let the shell finish dismissing the tray overflow before
+              // asking the panel process to come to the front.
+              tray.MouseClick+=(s,e)=>{
+                if(e.Button==MouseButtons.Left)control.BeginInvoke(new Action(()=>ShowPanel()));
+              };
               tray.BalloonTipClicked+=(s,e)=>ShowPanel();
               timer.Tick+=(s,e)=>{
                 if(stop.WaitOne(0) && !host.InUse){Application.ExitThread();return;}
@@ -474,7 +489,7 @@ namespace CodexRelay {
               SessionEndedEventHandler endSession=(s,e)=>host.EndSession();
               SystemEvents.SessionEnded+=endSession;
               try {Application.Run();}
-              finally {SystemEvents.SessionEnded-=endSession;}
+              finally {SystemEvents.SessionEnded-=endSession;if(panel!=null)panel.Dispose();}
               timer.Stop();tray.Visible=false;
             }
           }

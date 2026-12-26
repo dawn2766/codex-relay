@@ -96,6 +96,9 @@ namespace CodexRelay {
       var latency=new List<double>();
       var feedback=new List<double>();
       await Wait(()=>routes.IsEnabled && status.Text.Contains("north"));
+      if(panel.Left<0 || panel.Top<0 || panel.Topmost || !panel.IsVisible)
+        throw new Exception("First tray activation failed to bring the off-screen window back");
+      Console.WriteLine("OK  first tray activation presents preloaded window on the desktop");
       var original=Local.Read<State>(Local.Status);
       var route=Entry.Read(Local.CodexConfig);
       var stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
@@ -142,6 +145,12 @@ namespace CodexRelay {
         throw new Exception("Hidden panel still active");
       Local.Signal(".activate");
       await Wait(()=>panel.IsVisible && status.Text.Contains("已固定 north"));
+      panel.WindowState=WindowState.Minimized;
+      Local.Signal(".activate");
+      await Wait(()=>panel.IsVisible && panel.WindowState==WindowState.Normal);
+      if(panel.Topmost || !Field<DispatcherTimer>(panel,"timer").IsEnabled ||
+        Field<DispatcherTimer>(panel,"idle").IsEnabled)throw new Exception("Incorrect panel state after tray activation");
+      Console.WriteLine("OK  tray signal restores minimized panel, stops expiry and resumes live updates");
       Console.WriteLine("OK  fixed site toggle, refresh, same-site no-op, route, hide and tray reopen");
       if(Local.Read<State>(Local.Status).pid!=original.pid || Entry.Read(Local.CodexConfig)!=route ||
          File.GetLastWriteTimeUtc(Local.CodexConfig)!=stamp)
@@ -175,7 +184,7 @@ namespace CodexRelay {
     public static void Direct(){Run(true);}
     public static void Run(bool direct=false) {
       if(!direct)CheckQuotaAlerts();
-      var panel=new Dashboard(true,true){ShowInTaskbar=false,ShowActivated=false,
+      var panel=new Dashboard(true,true){ShowInTaskbar=false,ShowActivated=false,Opacity=0,
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=-10000};
       var frame=new DispatcherFrame();
       Exception error=null;
@@ -195,7 +204,7 @@ namespace CodexRelay {
       else {
         panel.Prepare();
         if(panel.IsVisible || Field<DispatcherTimer>(panel,"timer").IsEnabled)throw new Exception("Warmup should stay idle");
-        panel.Present();
+        if(!Local.Signal(".activate"))throw new Exception("Preloaded panel missed first tray click");
       }
       Dispatcher.PushFrame(frame);
       if(error!=null)throw error;
