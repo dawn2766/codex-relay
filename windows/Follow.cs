@@ -100,7 +100,7 @@ namespace CodexRelay {
         using(var stream=new FileStream(Path.Combine(Root,Marker),FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
         using(var reader=new StreamReader(stream)) {
           long value;
-          if(Int64.TryParse(reader.ReadToEnd(),out value))return value;
+          if(Int64.TryParse(reader.ReadLine(),out value))return value;
         }
       }catch(IOException){}catch(UnauthorizedAccessException){}
       return Int64.MinValue;
@@ -162,6 +162,21 @@ namespace CodexRelay {
       }catch {Environment.ExitCode=1;}
     }
 #else
+    // Reuse the desktop already identified by Desktop(). Only trust an
+    // adjacent CLI in a package directly under the system WindowsApps folder.
+    public static string DesktopCli() {
+      var app=desktop;
+      try {
+        if(app==null || app.HasExited)return null;
+        string dir=Path.GetDirectoryName(app.MainModule.FileName);
+        string package=Path.GetDirectoryName(dir);
+        string store=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),"WindowsApps");
+        if(String.Equals(Path.GetDirectoryName(package),store,StringComparison.OrdinalIgnoreCase) &&
+           Path.GetFileName(package).StartsWith("OpenAI.Codex_",StringComparison.OrdinalIgnoreCase))
+          return Path.Combine(dir,@"resources\codex.exe");
+      } catch { /* A desktop restart can race the lookup. */ }
+      return null;
+    }
     public static bool Paused() {
       if(!Pending(Root))return false;
       long skip=Skip();
@@ -174,9 +189,18 @@ namespace CodexRelay {
       long current=Desktop();
       return skip>=0 && current!=0 && current!=skip;
     }
+    static void SaveIntent(string root,long skip) {
+      // A missing or empty config is a valid initial OpenAI configuration.
+      // Distinguish it from a file truncated later during a provider switch.
+      Local.Atomic(Path.Combine(root,Marker),skip+"\n"+File.GetLastWriteTimeUtc(ConfigPath).Ticks);
+    }
+    public static bool UnchangedConfig() {
+      var lines=File.ReadAllLines(Path.Combine(Root,Marker));
+      return lines.Length==2 && lines[1]==File.GetLastWriteTimeUtc(ConfigPath).Ticks.ToString();
+    }
     public static void OnNextLogin(bool resident) {
       // No process launch while Windows is ending the session.
-      Local.Atomic(Path.Combine(Root,Marker),resident?"-1":"0");
+      SaveIntent(Root,resident?-1:0);
     }
     public static void Start(string root) {
       if(!Pending(root))return;
@@ -192,9 +216,8 @@ namespace CodexRelay {
     }
     public static void Arm(bool skipCurrent,string root=null) {
       root=root??Root;
-      string file=Path.Combine(root,Marker);
-      Local.Atomic(file,(skipCurrent?Desktop():0).ToString());
-      try {Start(root);} catch {File.Delete(file);throw;}
+      SaveIntent(root,skipCurrent?Desktop():0);
+      try {Start(root);} catch {File.Delete(Path.Combine(root,Marker));throw;}
     }
     public static void Disable(string root) {
       File.Delete(Path.Combine(root,Marker));

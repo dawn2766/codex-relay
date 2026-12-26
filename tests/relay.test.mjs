@@ -165,6 +165,16 @@ test('validation errors stay local to one site and explicit refusals allow a new
   }
 })
 
+test('only explicit provider exhaustion can advance a 429 to another site',async t=>{
+  for(const [error,advance] of [[{type:'insufficient_quota'},true],[{code:'usage_limit_reached'},true],
+    [{type:'rate_limit_exceeded'},false],[{type:'insufficient_quota',code:'rate_limit_exceeded'},false]]) {
+    const r=await setup(t,(_req,n)=>n===1?response(429,{error}):success())
+    r.quota.update(rate(100,20))
+    assert.equal((await r.request()).status,advance?200:429)
+    assert.deepEqual(r.targets(),advance?['a.test','c.test']:['a.test'])
+  }
+})
+
 test('partial or billable results never negotiate a different cache field or provider',async t=>{
   const cacheError={param:'prompt_cache_key',code:'unsupported_parameter'}
   const quotaError={code:'usage_limit_reached'}
@@ -289,6 +299,21 @@ test('detaching during quota refresh or TLS setup prevents a new official reques
   })
   assert.match(await (await s.request()).text(),/disconnected/)
   assert.equal(s.calls.length,1)
+})
+
+test('a changed mode or newly protected route stops official uploads before dispatch',async t=>{
+  for(const [mode,edit] of [['official',c=>c.mode='north'],['auto',c=>c.strictReserve=true],
+    ['auto',c=>c.providers=sites]]) {
+    const r=await setup(t,req=>{
+      assert.ok(req.allowed())
+      edit(r.config)
+      assert.equal(req.allowed(),false)
+      throw Object.assign(new Error('changed'),{code:'RELAY_ROUTE_CHANGED'})
+    })
+    Object.assign(r.config,{mode,providers:[]})
+    assert.equal((await r.request()).status,503)
+    assert.deepEqual(r.targets(),[hosts[0]])
+  }
 })
 
 test('wrong account, missing key or nested bearer never initiates payment',async t=>{
@@ -657,6 +682,22 @@ test('SSE updates after text survive arbitrary byte splits and the original stre
   await r.request()
   assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
 })
+test('direct official streams update the next automatic turn even without a key',async t=>{
+  const data=frame('response.output_text.delta',{delta:'first'})+
+    frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:96}}})+frame('response.completed')
+  for(const [mode,strict] of [['auto',true],['auto',false],['official',false]]) {
+    const r=await setup(t,()=>response(200,[data],true))
+    r.quota.configure()
+    r.quota.update(rate(94,55,true))
+    Object.assign(r.config,{mode,strictReserve:strict,providers:[]})
+    assert.equal(await (await r.request()).text(),data)
+    r.config.mode='auto'
+    if(!strict)r.config.providers=sites
+    assert.equal((await r.request()).status,strict?400:200)
+    assert.deepEqual(r.targets(),strict?[hosts[0]]:[hosts[0],hosts[1]])
+  }
+})
+
 test('third-party frames pass through without changing official windows',async t=>{
   const data=frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:99}}})+
     frame('response.output_item.added')+frame('response.completed',{response:{usage:{input_tokens:34,output_tokens:12}}})
@@ -692,6 +733,18 @@ test('compaction failure cooldown skips only that endpoint and model, successful
   await compact()
   assert.equal(r.targets().at(-1),'a.test')
 })
+test('a delayed refusal from a replaced site never pauses the new binding',async t=>{
+  const r=await setup(t,(_req,n)=>{
+    if(n!==1)return success()
+    r.config.providers=[{...sites[0],baseUrl:'https://replacement.test/v1'},sites[2]]
+    return response(404,{error:{code:'model_not_found'}})
+  })
+  r.quota.update(rate(100,20))
+  await r.request()
+  await r.request()
+  assert.deepEqual(r.targets(),['a.test','c.test','replacement.test'])
+})
+
 test('reordering updates the actual first choice and never mutates in-flight calls',async t=>{
   const r=await setup(t)
   r.quota.update(rate(100,20));await r.request()
@@ -949,7 +1002,9 @@ test('mode, credentials, account or quota changes cancel a not-yet-dispatched pa
     })
     r.config.login='chatgpt'
     r.quota.update(rate(100,10))
-    assert.match(await (await r.request()).text(),/Settings changed/)
+    const res=await r.request()
+    assert.equal(res.status,503)
+    assert.match(await res.text(),/Settings changed/)
     assert.equal(allowedAfter,false)
     assert.equal(r.calls.length,1)
   }

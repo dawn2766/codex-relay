@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.9.2'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.9.3'}})
   })
 }
 
@@ -98,19 +98,21 @@ function reading(used,mins,absolute,delay,now) {
 
 // Keep each window's own timestamp. A 5h-only response cannot prolong a weekly
 // decision. Late replies from a concurrent call cannot undo a newer reading.
-function merge(old,rows,now,fromResponse) {
+function merge(old,rows,now,{liveVersion=0,pollVersion=Infinity}) {
   // A partial poll cannot erase the other window. Retain its timestamp,
   // even when stale, so a missing reading cannot masquerade as recovery.
   const slots=new Map(old.filter(w=>w.seen<=now && (!w.reset || w.reset>now)).map(w=>[w.mins,w]))
   for(const w of rows) {
     if(!w || w.reset && w.reset<=now)continue
     const prev=slots.get(w.mins)
+    // A newer response wins only for the window it actually reported.
+    if(prev?.liveVersion>pollVersion)continue
     if(prev && now-prev.seen<FRESH) {
       const delta=w.reset && prev.reset ? w.reset-prev.reset : 0
-      if(delta < -60 && fromResponse)continue
-      if(delta<=60 && prev.used>w.used && (fromResponse || (prev.live && now-prev.seen<60)))continue
+      if(delta < -60 && liveVersion)continue
+      if(delta<=60 && prev.used>w.used && (liveVersion || (prev.liveVersion && now-prev.seen<60)))continue
     }
-    slots.set(w.mins,{...w,reset:w.reset || prev?.reset || 0,seen:now,live:fromResponse})
+    slots.set(w.mins,{...w,reset:w.reset || prev?.reset || 0,seen:now,liveVersion})
   }
   return [...slots.values()]
 }
@@ -204,10 +206,20 @@ export class Quota {
     }
     this.identify(result.accountId)
     const now = this.now()
-    if(atVersion!==this.version)return
-    const rows=[windowInfo(r.primary),windowInfo(r.secondary)].filter(Boolean)
-    this.windows = merge(this.windows,rows,now,false)
+    const windows=limit=>[windowInfo(limit.primary),windowInfo(limit.secondary)].filter(Boolean)
+    const rows=windows(r)
+    this.windows=merge(this.windows,rows,now,{pollVersion:atVersion})
+    // Only refresh model bindings previously established by the official response.
+    if(this.models.size) {
+      const limits=new Map(Object.entries(result.rateLimitsByLimitId??{}).map(([id,limit])=>[normalizeId(id),limit]))
+      for(const entry of this.models.values()) {
+        const limit=limits.get(entry.id)
+        if(limit && (!limit.limitId || normalizeId(limit.limitId)===entry.id))
+          entry.windows=merge(entry.windows,windows(limit),now,{pollVersion:atVersion})
+      }
+    }
     this.updated = now
+    if(atVersion!==this.version)return // An older poll cannot clear a concurrent refusal.
     const exhausted = rows.filter(w=>w.used>=100 && (!w.reset || w.reset>now))
     if (result.ordinaryUsageAllowed === true) {
       this.until = 0
@@ -221,18 +233,18 @@ export class Quota {
   observe(account,model,id,rows) {
     if(!account || account!==this.account || !id || !rows.some(Boolean))return false
     const now=this.now()
+    if(id!=='codex' && (!model || model.length>160))return false
+    const liveVersion=++this.version
     if(id==='codex') {
-      this.windows=merge(this.windows,rows,now,true)
+      this.windows=merge(this.windows,rows,now,{liveVersion})
       this.updated=now
     } else {
-      if(!model || model.length>160)return false
       const old=this.models.get(model)
       const entry=old?.id===id?old:{id,windows:[]}
-      entry.windows=merge(entry.windows,rows,now,true)
+      entry.windows=merge(entry.windows,rows,now,{liveVersion})
       if(!this.models.has(model) && this.models.size>=64)this.models.delete(this.models.keys().next().value)
       this.models.set(model,entry)
     }
-    this.version++
     return true
   }
   observeHeaders(account,model,headers) {
@@ -309,7 +321,7 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=6500)
     if(!quota.verified(account) || !quota.updated || now-quota.verifiedAt>=240)return true
     if(quota.decision(account))return now-last>=60
     const age=quota.near()?(foreground?12:20):(foreground?90:120)
-    const oldest=Math.min(quota.updated,...quota.windows.map(w=>w.seen))
+    const oldest=Math.min(quota.updated,...quota.windows.filter(w=>quota.cutoff(w)).map(w=>w.seen))
     return now-Math.max(last,oldest)>=age || now-oldest>=FRESH-5
   }
   function resetDue(now) {

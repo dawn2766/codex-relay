@@ -58,16 +58,16 @@ namespace CodexRelay {
         throw new IOException("Codex 配置目录已更改，未启动网关。");
       if(connect) {
         if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
-        if(!File.Exists(cfg.executable))cfg.executable=resolvedCodex=findCodex();
         var requested=cfg;
-        var commit=Entry.PrepareConnection(requested,Local.Root,resuming);
+        var commit=Entry.PrepareConnection(requested,findCodex,resuming);
+        resolvedCodex=requested.executable;
         connectEntry=()=>{
           if(!resuming)return commit();
           if(!CanResume(requested))return false;
           if(commit())return true;
           // Codex can save its own preferences during launch. Recheck the
           // new file, login and consent once without starting another worker.
-          var retryCommit=Entry.PrepareConnection(requested,Local.Root,true);
+          var retryCommit=Entry.PrepareConnection(requested,findCodex,true);
           return CanResume(requested) && retryCommit();
         };
         detached=waitingForInstall=true;

@@ -11,8 +11,9 @@ const home = process.env.CODEX_HOME || join(homedir(),'.codex')
 const path = join(home,'config.toml')
 
 export function loadUser() {
-  if (!existsSync(path)) return {}
-  return parse(readFileSync(path,'utf8').replace(/^\uFEFF/,''))
+  if (!existsSync(path)) return
+  const text=readFileSync(path,'utf8').replace(/^\uFEFF/,'')
+  if(text.trim())return parse(text)
 }
 
 // File replacements can precede the tray's next configuration check.
@@ -73,6 +74,6 @@ export function bind(entries,config={},available=discover(config).sites) {
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-  try { process.stdout.write(JSON.stringify(discover(loadUser()))) }
+  try { process.stdout.write(JSON.stringify(discover(loadUser()??{}))) }
   catch { process.exitCode=1 } // Parser errors can contain credential-bearing lines.
 }

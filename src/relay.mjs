@@ -16,7 +16,7 @@ const localError=(res,status,message)=>{
   res.end(JSON.stringify({error:{type:'codex_relay_error',message:'CodexRelay: '+message}}))
 }
 const disconnected=res=>localError(res,400,'Relay is disconnected. Reload the conversation with its original provider.')
-const changedRoute=res=>localError(res,400,'Settings changed. Please retry.')
+const changedRoute=res=>localError(res,503,'Settings changed. Please retry.')
 
 async function forward(res,remote,official) {
   res.writeHead(remote.status,publicHeaders(remote.headers,official))
@@ -94,9 +94,11 @@ function rejection(status,json,compact) {
   if(hasOutput(json))return 0
   const e=json?.error??json
   if(status===401)return 60
-  if([402,429].includes(status) && ['insufficient_quota','billing_hard_limit_reached','quota_exhausted'].includes(e?.code))return 60
+  const code=e?.code??e?.type
+  if([402,429].includes(status) && ['insufficient_quota','billing_hard_limit_reached','quota_exhausted',
+    'usage_limit_reached','usage_limit_exceeded'].includes(code))return 60
   if([400,404,422].includes(status)) {
-    if(['model_not_found','unsupported_model','model_not_supported'].includes(e?.code))return 300
+    if(['model_not_found','unsupported_model','model_not_supported'].includes(code))return 300
     if(!e?.code && /^(?:(?:the )?model (?:['"\x60]?[\w.-]+['"\x60]? )?(?:is not supported|not found|does not exist)\b|模型不存在)/i.test(e?.message??''))return 300
   }
   return compact && [404,405,501].includes(status) && (!e?.code || e.code==='endpoint_not_found')?300:0
@@ -112,6 +114,35 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const suffix=req.url.slice(prefix.length),path=suffix.split('?')[0]
     if(!/^\/[a-z0-9_./:-]+$/i.test(path) || path.includes('..') || path.includes('//'))return
     return {path,suffix}
+  }
+
+  // All desktop modes share the same passive quota readings. Only an
+  // automatic turn with an eligible backup may wait for an opening refusal.
+  async function checkOfficial(remote,account,model,canSwitch=false) {
+    const {headers,status}=remote
+    quota.observeHeaders(account,model,headers)
+    report('official','http',status)
+    if(![200,402,403,429].includes(status))return false
+    const refused=data=>{
+      const until=limitError(data,quota.now())
+      if(!until)return false
+      quota.denied(account,until,model)
+      changed()
+      return true
+    }
+    if(!isSSE(headers)) {
+      if(!canSwitch)return false
+      const data=parseJSON(await smallReply(remote))
+      return !hasOutput(data) && refused(data)
+    }
+    if(headers['content-encoding'] && headers['content-encoding']!=='identity')return false
+    const observe=event=>{
+      if(quota.observeEvent(account,model,event))changed()
+      return canSwitch && (event?.type==='response.failed' || event?.type==='error') && refused(event)
+    }
+    if(canSwitch)return officialOpening(remote,observe)
+    remote.stream=observeFrames(remote.stream,observe)
+    return false
   }
 
   async function route(req,res) {
@@ -141,12 +172,15 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const official=(body,allowed=()=>canUseOfficial(settings()))=>send({url:OFFICIAL+suffix,
       method:req.method,headers:officialHeaders(headers),body,signal,allowed})
     if(!desktop)return forward(res,await official(req),true)
-    const selected=mode==='official'?[]:providers.filter(p=>p.key && p.key!==headers.authorization.slice(7) && (auto || p.id===mode))
+    const eligible=p=>p.key && p.key!==headers.authorization.slice(7) && (auto || p.id===mode)
+    const selected=mode==='official'?[]:providers.filter(eligible)
     if(mode==='official' || (auto && !strictReserve && !selected.length)) {
       active(account,false,undefined,path)
-      const remote=await official(req)
-      quota.observeHeaders(account,undefined,remote.headers)
-      report('official','http',remote.status)
+      const remote=await official(req,()=>{
+        const s=settings()
+        return canUseOfficial(s) && s.mode===mode && (!auto || (!s.strictReserve && !s.providers.some(eligible)))
+      })
+      await checkOfficial(remote,account)
       return forward(res,remote,true)
     }
 
@@ -178,30 +212,10 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         const s=settings()
         return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
       })
-      quota.observeHeaders(account,model,remote.headers)
-      report('official','http',remote.status)
       const source=remote.stream
-      let retry=false
-      if(selected.length && [200,402,403,429].includes(remote.status)) {
-        const observe=event=>{
-          if(quota.observeEvent(account,model,event))changed()
-          if(!['response.failed','error'].includes(event.type))return false
-          const until=limitError(event,quota.now())
-          if(!until)return false
-          quota.denied(account,until,model)
-          changed()
-          return true
-        }
-        if(isSSE(remote.headers)) {
-          if(!remote.headers['content-encoding'] || remote.headers['content-encoding']==='identity')
-            retry=await officialOpening(remote,observe)
-        } else {
-          const data=parseJSON(await smallReply(remote))
-          const until=!hasOutput(data) && limitError(data,quota.now())
-          if(until){quota.denied(account,until,model);retry=true}
-        }
-      }
-      if(!retry || !canUseOfficial(settings()) || settings().mode!==mode)return forward(res,remote,true)
+      if(!await checkOfficial(remote,account,model,selected.length>0))return forward(res,remote,true)
+      const latest=settings()
+      if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
       source.destroy()
       report('official','quota',remote.status)
     }
@@ -265,12 +279,9 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         const bytes=await smallReply(remote)
         const json=parseJSON(bytes)
         const hold=next && bytes && rejection(status,json,compact)
-        if(hold) {
-          availability.mark(site,model,path,hold)
-          report(site.id,'rejected',status)
-          continue
-        }
+        if(hold && allowed())availability.mark(site,model,path,hold)
         report(site.id,'rejected',status)
+        if(hold)continue
         // A site's credentials and quota must not log Codex out of ChatGPT
         // or masquerade as exhaustion of the user's subscription.
         if(status===401 || status===407 || limitError(json,quota.now())) {
@@ -292,8 +303,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     res.once('finish',()=>{if(!server.listening)req.socket.end()})
     route(req,res).catch(err=>{
       if(res.destroyed)return
-      if(err.code==='RELAY_ROUTE_CHANGED')return settings().external?disconnected(res):
-        localError(res,503,'The route changed before sending. Please retry.')
+      if(err.code==='RELAY_ROUTE_CHANGED')return settings().external?disconnected(res):changedRoute(res)
       report('local','transport',0)
       localError(res,err.message==='body_too_large'?413:502,'Upstream connection interrupted.')
     })

@@ -224,6 +224,8 @@ namespace CodexRelay {
             Local.Atomic(Local.CodexConfig,"");
             var missing=SlowRequest();
             Wait(()=>missing.IsCompleted && host.Current.unavailable);
+            Delay(1100);
+            Check(!host.Retiring && host.Current.unavailable,"a slow save cannot cancel follow or dispatch a request");
             Local.Atomic(Local.CodexConfig,valid);
             Wait(()=>host.Current.CanSelect());
             Check(missing.IsFaulted && host.Current.pid==worker && Entry.Owned(host.Config),"briefly empty config does not retire or forward");
@@ -257,13 +259,14 @@ namespace CodexRelay {
           var log=Path.Combine(Local.Root,"login-count");
           var before=File.ReadAllText(log);
           blocked=false;
-          try {using(new Host(control,()=>desktop,connect:true)){} }catch(IOException){blocked=true;}
+          settings.executable=Path.Combine(Local.Root,"prior-app-version.exe");
+          Local.Atomic(Local.Config,Local.Serialize(settings));
+          try {using(new Host(control,()=>desktop,connect:true,lookup:()=>{throw new Exception("unnecessary CLI lookup");})){} }catch(IOException){blocked=true;}
           Check(blocked && !Listening() && before==File.ReadAllText(log),"external default refused before login checks");
           ModeTest.Direct();
           Check(!File.Exists(Local.Status) && !Listening() && before==File.ReadAllText(log) && Entry.Read(Local.CodexConfig)==native,
             "standalone dashboard has no listener or login poll, and preserves the native config");
           settings.providers.RemoveRange(1,2);
-          settings.executable=Path.Combine(Local.Root,"prior-app-version.exe");
           Local.Atomic(Local.Config,Local.Serialize(settings));
           Local.Atomic(Local.CodexConfig,Entry.SetRoute("model_provider = 'openai'\n",settings,false));
           int lookups=0;

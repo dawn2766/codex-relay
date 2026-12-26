@@ -285,6 +285,18 @@ try {
   [IO.File]::WriteAllText($file,$original)
   Start-Sleep -Milliseconds 1300
   if((Get-TestRelayProcess $app) -or (Test-Path -LiteralPath $marker)){throw 'Permanent disconnect was undone'}
+  # An untouched default installation can have no config at all. Removing
+  # the last owned URL then leaves an empty file on the next desktop start.
+  [IO.File]::Delete($file)
+  Invoke-TestRelay '--watch'
+  Wait-TestState {Test-Connected} 'first follow with no pre-existing config'
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {Test-Waiting ''} 'default config restored after desktop exit'
+  $desktop=Start-TestDesktop
+  Wait-TestState {Test-Connected} 'unchanged empty config reconnects on the next launch'
+  Invoke-TestRelay '--detach'
+  Wait-TestState {!(Get-TestRelayProcess $app) -and !(Test-Path -LiteralPath $marker)} 'disconnect after default config follow'
+  [IO.File]::WriteAllText($file,$original)
   # A damaged installation must still restore the original endpoint.
   [IO.File]::Move($watch,$watch+'.missing')
   $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru

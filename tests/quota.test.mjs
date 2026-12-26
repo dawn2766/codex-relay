@@ -240,6 +240,53 @@ test('live readings win over older polls without silently renewing identity',()=
   assert.equal(q.observeHeaders('acct','gpt-6',headers(99,1600)),false)
   assert.equal(q.decision('new'),null)
 })
+test('concurrent live readings supersede only their own window in a poll',()=>{
+  const q=new Quota(()=>1000)
+  q.configure()
+  q.update(sample(18,3,1000))
+  const poll=q.version
+  q.observeHeaders('acct','gpt-6',headers(94))
+  q.update(sample(35,2,1000),poll)
+  assert.deepEqual(q.windows.map(w=>w.used),[94,98])
+  assert.deepEqual(q.decision('acct').triggered,[10080])
+})
+
+test('polled model limits refresh only an explicitly identified model and never mask account usage',()=>{
+  let now=1000
+  const q=new Quota(()=>now)
+  q.configure()
+  q.update(sample(60,60,now))
+  const poll=q.version
+  q.observeEvent('acct','gpt-6',{type:'codex.rate_limits',metered_limit_name:'codex_special',
+    rate_limits:{primary:{window_minutes:300,used_percent:96,reset_at:1500}}})
+  const data=sample(60,2,now)
+  data.rateLimitsByLimitId={codex_special:{primary:{windowDurationMins:300,usedPercent:10,resetsAt:1500}}}
+  q.update(data,poll)
+  assert.deepEqual(q.decision('acct','gpt-5').triggered,[10080])
+  assert.equal(q.models.get('gpt-6').windows[0].used,96)
+  now+=181
+  data.rateLimitsByLimitId.codex_special.primary.usedPercent=97
+  q.update({...sample(50,50,now),rateLimitsByLimitId:data.rateLimitsByLimitId})
+  assert.equal(q.decision('acct','gpt-6')?.scoped,true)
+  assert.equal(q.decision('acct','gpt-5'),null)
+})
+
+test('expired missing readings for a disabled reserve do not trigger a poll every tick',async t=>{
+  let now=5000,calls=0
+  const q=new Quota(()=>now)
+  q.configure({fiveHour:5,week:0})
+  q.update(sample(60,30,now))
+  const w=monitor(q,'fake',()=>{},async()=>{calls++;return sample(60,null,now)})
+  t.after(()=>w.close())
+  now+=181
+  await w.refresh()
+  for(let i=0;i<8;i++) {
+    now+=10
+    await w.prepare('acct')
+  }
+  assert.equal(calls,1)
+})
+
 test('independent window freshness, unknown limits and malformed percentages',()=>{
   let now=1000
   const q=new Quota(()=>now)
