@@ -336,6 +336,19 @@ namespace CodexRelay {
       }
       catch {MessageBox.Show("无法安全恢复配置，Relay 会继续运行。请检查 config.toml 后重试。","Codex Relay");}
     }
+    internal static ContextMenuStrip CreateTrayMenu(NotifyIcon tray,Host host) {
+      var menu=new ContextMenuStrip();
+      tray.ContextMenuStrip=menu;
+      // NotifyIcon positions the menu on right-button release, before Opening.
+      // Finish layout on press so the first popup uses the current site list.
+      tray.MouseDown+=(s,e)=>{
+        if(e.Button!=MouseButtons.Right)return;
+        menu.SuspendLayout();
+        try {BuildMenu(menu,host);}
+        finally {menu.ResumeLayout();}
+      };
+      return menu;
+    }
     static void BuildMenu(ContextMenuStrip menu,Host host) {
       while(menu.Items.Count>0)menu.Items[0].Dispose();
       menu.Items.Add("打开 Codex Relay",null,(s,e)=>ShowPanel());
@@ -448,17 +461,16 @@ namespace CodexRelay {
           using(var pause=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".pause"))
           using(var control=new Control())
           using(var icon=ShellIcons.Tray())
-          using(var menu=new ContextMenuStrip())
-          using(var tray=new NotifyIcon{Icon=icon,Text="Codex Relay",ContextMenuStrip=menu})
+          using(var tray=new NotifyIcon{Icon=icon,Text="Codex Relay"})
           using(var timer=new System.Windows.Forms.Timer{Interval=500}) {
             var handle=control.Handle;
-            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming)) {
+            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming))
+            using(var menu=CreateTrayMenu(tray,host)) {
               tray.Visible=true;
               var alerts=new QuotaAlerts();
               var updates=new UpdateSchedule();
               bool updateTip=false;
               var absent=new Stopwatch();
-              menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
               // Load WPF only on intent. Hidden windows release themselves
               // after a short idle period and never run the gateway.
               var hover=new Stopwatch();

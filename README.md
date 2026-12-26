@@ -168,7 +168,7 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 如果主要在 **Windows 版 Codex** 里工作，希望订阅和按量计费的 API 随额度自动交替，选 Codex Relay。需要同时管理 **Claude Code、Codex、Gemini CLI** 等多个工具和供应商时，[CC Switch](https://github.com/farion1231/cc-switch) 覆盖得更广。
 
-两者都能保留官方登录。下表对照 **Codex Relay v1.10.2** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
+两者都能保留官方登录。下表对照 **Codex Relay v1.10.3** 的自动模式和 **CC Switch v4.0.62** 的 Codex 官方账号路由。
 
 | 关心的问题 | Codex Relay | CC Switch |
 | --- | --- | --- |

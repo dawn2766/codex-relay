@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Reflection;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +24,34 @@ namespace CodexRelay {
       }
     }
     static void Delay(int ms) {var t=Stopwatch.StartNew();Wait(()=>t.ElapsedMilliseconds>=ms,ms+1000);}
+    static void CheckTrayMenu() {
+      // Exercise the framework's tray layout without moving the user's cursor.
+      const BindingFlags flags=BindingFlags.Instance|BindingFlags.NonPublic;
+      var down=typeof(NotifyIcon).GetMethod("OnMouseDown",flags);
+      var show=typeof(ContextMenuStrip).GetMethod("ShowInTaskbar",flags);
+      var area=Screen.PrimaryScreen.WorkingArea;
+      int x=area.Right-80,y=area.Bottom-80;
+      using(var tray=new NotifyIcon())
+      using(var menu=Program.CreateTrayMenu(tray,host)) {
+        menu.Opacity=0;
+        Action open=()=>{
+          down.Invoke(tray,new object[]{new MouseEventArgs(MouseButtons.Right,1,0,0,0)});
+          show.Invoke(tray.ContextMenuStrip,new object[]{x,y});
+          if(!menu.Visible || menu.Right!=x || menu.Bottom!=y)
+            throw new Exception("Tray menu missed its anchor: "+menu.Bounds+" at "+x+","+y);
+          menu.Close();
+        };
+        open();
+        var first=menu.Bounds;
+        var site=new Site{id=new string('W',20)};
+        host.Config.providers.Add(site);
+        open();
+        Check(menu.Width>first.Width && menu.Height>first.Height,"tray menu grows above the same click");
+        host.Config.providers.Remove(site);
+        open();
+        Check(menu.Bounds==first,"tray menu returns to its first-open bounds");
+      }
+    }
     static Task<string> Probe() {
       return Task.Run(()=>{
         using(var sock=new TcpClient("127.0.0.1",host.Config.port)) {
@@ -98,6 +127,7 @@ namespace CodexRelay {
               "eight simultaneous cold requests reach one worker ("+timer.ElapsedMilliseconds+" ms)");
             int pid=host.Current.pid;
             Wait(()=>host.Current.quota!=null && host.Current.quota.reason=="reserve");
+            CheckTrayMenu();
             Check(host.Config.fiveHourReserve==5 && host.Config.weekReserve==2 && host.Current.quota.triggered[0]==300 &&
               host.Current.quota.triggered[1]==10080,
               "previous settings pick up default reserves in the live worker");
