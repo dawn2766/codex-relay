@@ -1,0 +1,321 @@
+# Codex Relay user guide
+
+[简体中文](guide.md) · **English**
+
+[Home](../README.en.md) · [Download and install](#download-and-install) · [Automatic switching](#automatic-switching) · [Everyday use](#everyday-use) · [Data and privacy](#data-and-privacy) · [Troubleshooting](#limitations-and-troubleshooting) · [Updates and uninstall](#updates-and-uninstall) · [Build from source](#build-and-test-from-source)
+
+## Download and install
+
+**[Download the Windows x64 installer](https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe)** · [Release notes and checksum files](https://github.com/dawn2766/codex-relay/releases/latest)
+
+Bring your own third-party endpoint compatible with the **Responses API** and a separate API key. The installer includes the runtime; you do not need to install Node.js separately. The current release is not code-signed and does not include a provider, an API key, or free quota.
+
+> [!IMPORTANT]
+> **Third-party API usage is billed separately.** Relay uses the endpoint's own key and does not send your ChatGPT sign-in token to it. To continue a conversation, the endpoint may receive the full conversation, code, attachments, tool definitions, and tool results. When Relay switches endpoints automatically, multiple providers you authorized may receive the same content. Enable only providers you trust. Select **Official only** (仅官方) for sensitive projects.
+
+1. **Stay signed in with your subscription.** [Sign in with ChatGPT](https://developers.openai.com/codex/auth/) in Codex for Windows and choose **OpenAI** under **Settings → Model provider**.
+2. **Connect Relay.** Run the installer, review the domain names, and select only fallback endpoints you trust. Leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, then click **Install and connect** (安装并接入).
+3. **Set up the third-party API.** If you did not import an endpoint during installation, open Relay from the system tray and click **Add** (添加). Enter the API base URL and its separate key. Alternatively, click **Import from Codex** (从 Codex 导入) to link an existing configuration.
+4. **Verify the connection.** Once the tray shows the current mode, start a new **local** conversation in Codex and send a message. Open **Latest inference** (最近推理) in Relay and check the time and destination. If quota is plentiful, you should see **Official** (官方).
+
+**Connect before quota runs out.** If Codex has already disabled sending, Relay receives no request and cannot re-enable the composer. If you use CC Switch or a similar tool, turn off its Codex routing first so the tools do not compete to set the model endpoint.
+
+<details>
+<summary>How do I configure an endpoint and its API key?</summary>
+
+The provider must support HTTPS, the Responses API, your chosen model, and the features your task uses: streaming, tool calls, and the context compaction endpoint.
+
+- **Import from Codex** finds providers that can be linked from your user-level `config.toml`. Nothing is added until you select and confirm it. Relay supports a separate `env_key` or an existing `experimental_bearer_token`. If the URL or key source changes, Relay pauses the link; review it and import it again.
+- **Add manually** takes an API base URL such as `https://north.example.com/v1`. Choose either an environment variable or a manually entered key. Windows encrypts manual keys with the current user's DPAPI. If you switch to an environment variable, saving removes the old key. Relay will not fall back to that key if the variable is missing.
+
+This example keeps the key in an environment variable. In Windows, open **Edit environment variables for your account** and create a user variable named `NORTH_API_KEY` whose value is the key issued by the provider. Replace the example domain with the real one, then add the following entry to your Codex user configuration:
+
+```toml
+[model_providers.north]
+name = "North"
+base_url = "https://north.example.com/v1"
+wire_api = "responses"
+env_key = "NORTH_API_KEY"
+```
+
+Click **Import from Codex** and confirm the link. After changing the variable's value, select **Refresh quota and keys** (刷新额度与密钥) from the tray menu. With environment variables, Relay stores only the variable name in its settings.
+
+</details>
+
+<details>
+<summary>Installer and settings screenshots</summary>
+
+<p align="center"><img src="../assets/setup.png" width="550" alt="Reviewing individual fallback endpoints during installation"></p>
+<p align="center"><img src="../assets/direct.png" width="565" alt="Direct mode showing the default Codex provider, gateway status, and the key source for each fallback endpoint"></p>
+<p align="center"><img src="../assets/reserve.png" width="460" alt="Separate reserve thresholds for the two quota windows"></p>
+<p align="center"><img src="../assets/import.png" width="490" alt="Choosing which Codex providers to link"></p>
+<p align="center"><img src="../assets/editor.png" width="490" alt="Adding a Responses API-compatible endpoint"></p>
+
+</details>
+
+<details>
+<summary>Optional: How do I check the installer with SHA-256?</summary>
+
+A SHA-256 checksum lets you check whether the downloaded installer matches the file in the release. You do not install the `.sha256` file. A matching checksum alone does not authenticate the publisher.
+
+Download the [checksum file](https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe.sha256) from the same release. Open PowerShell in your download directory and compare the 64-character hexadecimal strings printed by these commands. Letter case does not matter. If they differ, do not install the file; download it again.
+
+```powershell
+Get-FileHash -Algorithm SHA256 -LiteralPath .\CodexRelay-Setup-x64.exe | Select-Object -ExpandProperty Hash
+Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
+```
+
+</details>
+
+## Automatic switching
+
+By default, **Automatic** switches to a third-party API when **5% of five-hour quota** or **2% of weekly quota** remains. Once both windows are above their respective reserve thresholds and the subscription is available again, the next inference request goes back to OpenAI.
+
+| Five-hour quota remaining | Weekly quota remaining | Next inference request in Automatic mode |
+| ---: | ---: | --- |
+| 32% | 10% | Uses the ChatGPT subscription |
+| **5%** | 8% | Reserve reached; tries fallback APIs in order |
+| 100% | **2%** | Five-hour quota has reset but weekly quota is still low; continues using the API |
+| 76% | 100% | Both windows have recovered; returns to the subscription |
+
+To use more of your subscription quota before switching, open **Reserves and alerts** (预留与提醒). Each threshold can be set to **0–99%**. Setting a window to **0** disables early switching for that window. Even with both thresholds at zero, Relay still tries a fallback API if OpenAI explicitly reports that quota is exhausted. **An ordinary rate limit or network failure does not trigger a switch from the subscription to a paid API.**
+
+<details>
+<summary>What if a quota reading is stale, a reply has started, or no fallback key is available?</summary>
+
+- **Stale reading.** With a reserve enabled and a usable fallback key, the next inference request waits for a quota refresh. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
+- **Reply already underway.** Relay reads quota from official response headers and streaming events. It forwards that same request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. It does not switch providers or resend a reply that has already started streaming.
+- **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
+- **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
+
+</details>
+
+## Everyday use
+
+### Choose an inference mode
+
+**To switch within the same conversation, use the Relay panel or tray menu.** Leave **OpenAI** as the default provider in Codex. All three modes share a single local endpoint, so the change takes effect on the next request without a restart.
+
+| What you want to do | Mode | Next local inference request |
+| --- | --- | --- |
+| Use the subscription first and an API only when quota runs low | **Automatic** (自动选择) | Tries fallback endpoints in your preferred order when a reserve is reached or exhaustion is confirmed |
+| Keep project data away from third parties | **Official only** (仅官方) | Uses only the ChatGPT subscription; never calls a third-party API, even when quota runs out |
+| Use one API directly or save subscription quota for another task | **Fixed endpoint** (固定站点) | Uses the selected endpoint until you switch manually; reports failure if the endpoint is unavailable |
+
+The upper-right corner of the panel shows the active mode. **Latest inference** at the bottom shows the time, endpoint, and result of the last request. **Switching endpoints does not change the model name.** Make sure your fallback supports the original model. Automatic mode skips disabled endpoints and those without a usable key, and prefers endpoints that support the original model.
+
+<details>
+<summary>Reordering endpoints, choosing a fixed endpoint, and managing notifications</summary>
+
+- **Open and move the panel.** Click the tray icon to open it. Drag a blank area at the top of the window, its icon, or its title to move it. Hovering over the tray icon preloads the panel; Relay releases it if you do not open it within 15 seconds. When Relay is connected, clicking × pauses panel refreshes. Reopening within 60 seconds reuses the window.
+- **Fixed endpoint.** Click the button to expand the list. Check the name and domain before choosing an endpoint. To collapse the list, click the button again, press `Esc`, or click elsewhere in the panel. Opening or closing the list, or selecting the same endpoint again, does not change routing.
+- **Fallback order.** Drag the six-dot handle to the left of an endpoint, or focus the handle with the keyboard and press `Alt + ↑ / ↓`. Dropping it in its original position does not save a change.
+- **Notification frequency.** During a single run, each window triggers one alert while its quota stays below the reserve. Relay alerts again if quota recovers and then drops back to the threshold. Confirmed exhaustion triggers a separate alert. Windows notification permissions and Do Not Disturb can suppress pop-ups.
+
+</details>
+
+<details>
+<summary>How does Follow Codex work?</summary>
+
+| When | What runs on your computer |
+| --- | --- |
+| You sign in to Windows | The startup entry checks the last Follow setting. If it is waiting for Codex, only the startup helper, `RelayWatch.exe`, runs. No port is opened. |
+| You start Codex normally | The helper detects the desktop process and asks Relay to check the provider and sign-in state. Once the forwarding process is ready, Relay sets the local endpoint and the helper exits. |
+| You fully exit Codex | After about two seconds, Relay removes its local endpoint, releases the port, and closes the tray application. Replies already in flight can finish. Only the startup helper remains, waiting for the next launch. |
+
+While waiting for Codex, the helper checks the process list once per second. It automatically uses lightweight process snapshots on Windows versions that support them. On older systems it falls back to the original method within the same check. Once it finds Codex, it tracks that process directly rather than repeatedly scanning the list.
+
+The startup helper checks only processes, the Follow flag, and configuration file modification times. It does not read API keys, conversations, or quota. Leave **Codex Relay** enabled in Windows Startup apps. Codex is still running when minimized to the tray, and reopening it quickly reuses the existing connection.
+
+</details>
+
+<details>
+<summary>What if I change the default provider in Codex settings?</summary>
+
+With **Follow Codex** enabled, you can switch back and forth under **Codex Settings → Model provider** without restarting or keeping the Relay panel open.
+
+| Action or state | What Relay does |
+| --- | --- |
+| Select a third-party provider, or start Codex with one selected | Codex connects directly. Relay removes its endpoint and stops accepting new requests. Replies already in flight can finish. |
+| Switch back to OpenAI | After confirming that you are signed in with ChatGPT and that no other gateway controls the endpoint, Relay reconnects using the previous inference mode. An open panel updates automatically. |
+| You are signed in with an API key, not signed in, or using another model endpoint | Relay leaves the direct connection alone. It checks again when sign-in or configuration recovers. Relay does not switch accounts for you. |
+
+If you kept a direct connection at first install, or an earlier version lost the Follow state, click **Enable Follow** (开启跟随) once in the third-party direct-connection panel. If OpenAI is selected, you can click **Connect Relay** (接入 Relay). The note beside the button explains where data goes and how it is billed. You do not need to reconfirm each automatic reconnection.
+
+Changing the default provider does not migrate conversations that are already loaded. If the first installation offers only **Install only** (仅安装), check your ChatGPT sign-in, the default provider, and whether another tool already controls the model endpoint.
+
+</details>
+
+## Data and privacy
+
+**What can a third-party endpoint see?** Relay sends the selected endpoint the context that Codex supplies for the inference request. Code, attachments, and tool output may contain sensitive information. Check the provider's data retention policy first. Priority service, cache retention, and retries can all affect cost. The provider's bill is the source of truth.
+
+**Does the third party get my subscription credentials?** Relay builds the third-party request with a separate API key. It removes the official sign-in token, cookies, account identifiers, and original session identifiers. For ordinary third-party inference it sets `store=false`. Both routes keep the Codex `User-Agent`, which may include the client version, OS, and architecture. Relay omits that field from third-party requests if it is absent, malformed, or contains a known sensitive identifier.
+
+**What does Relay store locally?** The local service must process official requests and authentication headers. Its runtime state file records only the current mode, quota, endpoint availability, and status of the latest inference request. It does not log request bodies, replies, authentication headers, or API keys. Windows encrypts manually entered keys with the current user's DPAPI. With environment variables, Relay settings store only the variable name.
+
+<details>
+<summary>How does another provider pick up an existing conversation?</summary>
+
+| Scenario | How Relay handles it |
+| --- | --- |
+| Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
+| Relay connected, Official only | Preserves the request body, compression, and client identifier sent by Codex. Relay forwards data as it uploads and passes the reply back as it arrives. |
+| Relay connected, Automatic | Checks subscription quota. Only desktop inference requests that might switch endpoints require reading the full input. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
+| Fallback API in use | Uses the endpoint's separate key and isolates your official account identity. Preserves instructions, tool order, reasoning effort, and the service tier specified by the client. Streams responses as they arrive and leaves retries to Codex. |
+
+Desktop inference that can switch endpoints uses **HTTP streaming**. When Codex reuses a WebSocket, later requests may contain only new content and the previous response ID. A new endpoint cannot retrieve the previous endpoint's history. When establishing these connections, Relay lets Codex fall back to HTTP so that Codex supplies the context. The trade-off is that each turn of a long conversation may upload more data. Once you exit Relay and reload any conversation that used the old endpoint, the transport choice is entirely up to Codex again.
+
+</details>
+
+<details>
+<summary>How does caching work, and why can switching endpoints affect cost?</summary>
+
+A cache on one endpoint usually cannot be reused on another. Even on the same endpoint, tool definitions, model parameters, context compaction, request intervals, and upstream routing can affect the result. For a useful comparison, keep the endpoint, model, and conversation fixed. Look separately at the first turn, consecutive turns, and turns after compaction. If the upstream reports usage, divide total `cached_tokens` across the turns by total `input_tokens` across those turns. The cache-read ratio and the amount billed are different measures: the bill also depends on read and write prices.
+
+Relay leaves cache information on official requests intact. For ordinary inference forwarded to a fallback endpoint, it replaces `prompt_cache_key` only if Codex supplied one. The replacement is a stable, anonymous value scoped to the account, endpoint, and model. Matching `session-id` and `thread-id` request headers use the same anonymous value. Switching back to the same endpoint or restarting Relay produces the same key for the same combination.
+
+Relay honors the client's cache options. It does not add a retention period, insert cache breakpoints, or pre-warm the upstream cache. If the provider rejects a parameter, Codex receives the error. Codex itself may generate different tool instructions for built-in and custom providers, so the first turn after switching endpoints may need to rebuild the cache. See [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching/).
+
+</details>
+
+## Limitations and troubleshooting
+
+**What still works after subscription quota runs out?**
+
+Relay switches only the **local conversation inference and context compaction requests it can identify from Codex for Windows**. Cloud sync, cross-device collaboration, Dot, and subscription-only plugins still use the original account's permissions, subject to the Codex version, workspace settings, and official service limits. Tools that need a model call, including GPT web search, also depend on support from the third-party API and model.
+
+Voice, remote connections, Dot, and requests such as title generation with an explicit purpose marker continue to use the official service. Without a marker, some auxiliary requests may be indistinguishable from ordinary inference. Relay does not inspect the conversation to guess its purpose. The CLI and IDE do not use fallback keys even if they share the configuration. [Hosted Codex Cloud tasks](https://help.openai.com/en/articles/20001545-using-codex-cloud) cannot use the local Relay to continue running.
+
+<details>
+<summary>Why does my existing conversation still report insufficient quota after I connect Relay?</summary>
+
+Check **Latest inference** at the bottom of the Relay panel. If the timestamp has not changed, the conversation may have resumed before Relay connected and may still be using a direct connection. Reopen it after it unloads in the background, or start a new local conversation once Relay is ready.
+
+If you changed the default provider, you can branch a conversation from history under the target provider and continue with the earlier context. See [how Codex starts or resumes a thread](https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread).
+
+**Why can quota run out even with a reserve?** The threshold determines where the *next* inference request goes. Requests already in flight, concurrent tasks, older conversations not using Relay, and delayed quota readings can all take usage past the reserve. With no usable fallback key, Relay keeps using OpenAI by default. To pause instead, choose that option under **Reserves and alerts**. If Codex has already disabled sending, no request reaches Relay and it cannot re-enable the composer.
+
+</details>
+
+<details>
+<summary>What if the panel is stuck on “Waiting for quota confirmation”?</summary>
+
+Choose **Refresh quota and keys** (刷新额度与密钥) from the tray menu. Check your ChatGPT sign-in and network connection. In Automatic mode, Relay checks the freshness of the five-hour and weekly readings separately. To continue the task, confirm which billing route you want and manually select **Fixed endpoint** or **Official only**.
+
+</details>
+
+<details>
+<summary>Can every long conversation continue?</summary>
+
+It depends on the fallback endpoint's context window, tool support, and compaction endpoint. If a request contains only remote references that the original provider can resolve, Relay stops forwarding and prompts you to use Official only so that context is not lost.
+
+</details>
+
+<details>
+<summary>Can I switch from API key sign-in to a subscription by choosing Official only?</summary>
+
+Sign in with ChatGPT in Codex first. Relay does not switch accounts or rewrite your default provider. If it detects API key sign-in, a sign-out, or a change to a different provider, the gateway stops accepting new requests and keeps your endpoint configuration. The UI distinguishes a configured key source, a missing key, and a changed provider link. A configured key source describes only local state; the provider's response determines whether the key actually works.
+
+</details>
+
+<details>
+<summary>Do next-message suggestions in the composer use a fallback key?</summary>
+
+Requests marked `composer_predictions` go only to OpenAI, even in Fixed endpoint mode or when a reserve threshold has been reached. Generating suggestions does not consume official quota or credits. Pressing Tab only fills in a draft. Once you actually send it, the current routing mode and normal billing apply. See [OpenAI's guide to composer predictions](https://help.openai.com/en/articles/20001601-composer-predictions).
+
+</details>
+
+<details>
+<summary>What if the fallback returns HTTP 429 or the connection drops?</summary>
+
+Codex handles ordinary rate limits with its own retry policy. In Automatic mode, Relay tries the next authorized endpoint for exhausted balance or quota only if the provider explicitly reports exhaustion and the response shows no output or sign of billing. Fixed endpoint mode does not switch automatically.
+
+Stay in the original conversation first and let [Codex retry](https://developers.openai.com/codex/config-reference). Relay neither sends extra retries to the same endpoint nor sets a retry count.
+
+- **Ordinary errors.** Relay preserves the original status, error code, and retry hints where possible for rate limits, server failures, and context length limits. If the connection drops before response headers arrive, the gateway returns HTTP 502. If it drops mid-stream, the client receives an interrupted stream.
+- **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. Fixed endpoint mode stays with the selected endpoint.
+- **Identity isolation.** Authentication and quota errors from a fallback are not treated as expiration of your official account. The gateway blocks redirects, errors that contain the endpoint's key, and unusually large error bodies.
+- **Retries may be billed twice.** The upstream may already have processed a request when the connection dropped. If failures persist, check the provider's records before retrying.
+
+</details>
+
+<details>
+<summary>What if the panel says “Waiting for configuration to recover”?</summary>
+
+While saving `config.toml`, an editor may temporarily lock or empty the file. Relay pauses new desktop inference and rechecks automatically; replies already in flight can finish. If the message persists, check the file format and permissions. If the port is in use, a runtime file is missing, or the forwarding process fails to start three times in a row, Relay tries to remove its own endpoint to restore a direct connection.
+
+</details>
+
+<details>
+<summary>Does the Codex application itself need to be modified?</summary>
+
+The installer sets `openai_base_url` in the [Codex user configuration](https://developers.openai.com/codex/config-advanced/) and leaves the application files and sign-in data intact. If another model endpoint is already configured, Relay preserves it and does not connect automatically. If **Latest inference** stops updating after a Codex update, try restoring a direct connection first.
+
+</details>
+
+<details>
+<summary>Will shutting down affect the next startup?</summary>
+
+When Windows confirms shutdown, restart, or sign-out, Relay tries to remove its own local endpoint so Codex can connect directly even before the gateway starts. At the next Windows sign-in, Follow mode waits for Codex. In always-on mode, Relay checks sign-in and provider settings immediately and connects only if those checks pass. Disabling the Windows startup entry prevents automatic recovery. An abrupt power loss, a missing shutdown notification, or a locked configuration file can leave the local endpoint in place. Reopen Relay or remove the endpoint with the installer.
+
+</details>
+
+## Updates and uninstall
+
+| Action | Result |
+| --- | --- |
+| Close the panel with × | Keeps the current connection and Follow settings. When Relay is connected, reopen the panel from the tray. |
+| With Follow enabled, choose **Exit Relay** (退出 Relay) | Returns to a direct connection for this session and exits after in-flight requests finish. Switching providers while Follow is paused will not reopen Relay. Follow resumes the next time Codex starts. If Codex is connecting directly to a third party, reopening Relay manually can also resume Follow. |
+| Turn off **Follow Codex** | If Relay is connected, it becomes always-on: the gateway stays up after Codex fully exits and is restored at the next Windows sign-in. If Relay is waiting for the next Codex launch, turning off Follow cancels the wait. |
+| Disable Relay long-term | Turn off Follow and choose **Exit Relay**, or remove the local endpoint with the installer. Endpoint settings and keys are retained. |
+| Run the installer → **Remove local endpoint** (移除本机入口) | Restores a direct connection. Keeps provider settings and shortcuts. Useful after an abnormal exit. Relay will not reconnect automatically at the next Windows sign-in. |
+| **Check for updates** → **Download and install** | The [in-app updater](#check-for-updates) waits for connections to become idle before installing. Updating in direct mode preserves the direct connection. |
+| Run a newer installer → **Update and connect** (更新并接入) | Wait for the current task to finish and save any endpoint edits first. Existing endpoints, their order, the port, mode, and reserve thresholds are retained. |
+| Silently upgrade an installed version | Run `CodexRelay-Setup-x64.exe --upgrade`. If you previously removed the local endpoint, this updates only the application and uninstall information, preserves direct mode, and does not start the gateway. |
+| Windows **Settings → Apps → Installed apps → Codex Relay → Uninstall** | Fully exit Codex first. Uninstall removes the local endpoint, application, and endpoints and keys saved by Relay. Codex user configuration, conversations, and environment variables are preserved. |
+
+Force-ending the process in Task Manager can leave the local endpoint in place. Restart Relay, or run the installer and choose **Remove local endpoint**. Uninstall through Windows rather than deleting the application directory; deleting it also discards the settings needed to identify the original endpoint.
+
+### Check for updates
+
+Starting with v1.10.0, Relay checks GitHub for a stable release at most once every 24 hours by default while Relay is running. The tray notifies you once about a new release, and the panel shows the version in the lower-right corner. The startup helper alone does not check online. **Users of earlier versions must upgrade manually once.**
+
+- **Check at any time.** Click **Check for updates** (检查更新) in the lower-right corner of the panel or the tray icon's context menu. You can check from the direct-connection panel even if the gateway is not connected. Clear **Check automatically every 24 hours** (每 24 小时自动检查一次) for manual checks only.
+- **Confirm the installation.** Review the release notes and file size. The installer downloads only after you click **Download and install** (下载并安装). **Later** (稍后) downloads nothing. Relay verifies the size and GitHub's SHA-256 digest and stops installation if verification fails.
+- **If a task is running.** You can cancel during download or while waiting for connections to become idle. Leave the update window open. After installation the panel reopens with your existing endpoints, keys, inference mode, and connection state.
+
+<details>
+<summary>Update dialog and network access</summary>
+
+<p align="center"><img src="../assets/update.png" width="465" alt="Update dialog showing the version change, installer size, release notes, automatic check setting, and confirmation button"><br>
+<sub>The version number and release notes shown are examples.</sub></p>
+
+Update checks contact this project's [GitHub Releases](https://github.com/dawn2766/codex-relay/releases/latest) directly. The request identifies the Relay version but does not include Codex credentials, conversations, API keys, or provider settings. If the network is unavailable, an automatic check ends silently; you can try again manually later.
+
+</details>
+
+## Build and test from source
+
+Open Windows PowerShell at the root of the repository. Building requires Windows x64, .NET Framework 4.8 / WPF, and Node.js 24.16.0. The full local TLS tests also require OpenSSL.
+
+```powershell
+npm.cmd ci --ignore-scripts --no-audit --no-fund
+npm.cmd test
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File .\windows\Build-Transfer.ps1
+npm.cmd run test:windows
+npm.cmd run test:client
+```
+
+The installer is written to `dist\`. The build verifies the bundled Node.js runtime and license files. The UI screenshots are generated with sample data using `tools\Preview.ps1`.
+
+The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PATH`, or `codex` on PATH if it is unset. The [direct-connection parity tests](../tests/native-parity.mjs) use an isolated `CODEX_HOME`, fictitious credentials, and local mock services to compare a native custom provider with the gateway. They cover successful inference, rate limits, server errors, model or context errors, and disconnects at three different stages. The [conversation tests](../tests/codex-session.mjs) check six turns of history, endpoint switching, cache grouping, title generation, composer predictions, and retries after a quota refresh. The [provider-switching tests](../tests/config-lifecycle.mjs) check where new and existing conversations go before and after changing the default provider. These tests do not measure a real upstream provider's cache hit rate or bill.
+
+- [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
+- [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.
+- The [local endpoint](../windows/Entry.cs), [startup helper](../windows/Follow.cs), [tray application](../windows/Host.cs), and [installer](../windows/Deployment.cs) manage connecting and disconnecting, checking configuration ownership, and restoring connections.
+- The [in-app updater](../windows/Updates.cs) reads the stable release marked Latest in `dawn2766/codex-relay`. Use a `vMAJOR.MINOR.PATCH` tag, upload `CodexRelay-Setup-x64.exe`, and confirm that GitHub returns a SHA-256 digest before publishing. Include the separate `.sha256` file for manual verification.
+
+---
+
+<sub>Codex Relay is an independent community project and is not affiliated with OpenAI. Compatibility depends on the Codex version and each provider's support for the Responses API.</sub>

@@ -1,6 +1,7 @@
 <div align="center">
   <img src="assets/relay.png" width="76" alt="Codex Relay">
   <h1>Codex Relay</h1>
+  <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
   <p>Codex 还在跑任务，订阅额度只剩 5%。要守着电脑切 API 吗？</p>
   <p><strong>不用退出 ChatGPT 订阅账号。第三方 API 自动接手，额度恢复后自动切回订阅。</strong></p>
   <p>
