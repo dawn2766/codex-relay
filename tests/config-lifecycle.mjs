@@ -10,6 +10,7 @@ import {once} from 'node:events'
 import {setTimeout as delay} from 'node:timers/promises'
 import assert from 'node:assert/strict'
 import {decode,readBody} from '../src/protocol.mjs'
+import {fixtureEnv} from './codex-client.mjs'
 
 const dir=mkdtempSync(join(tmpdir(),'codexrelay-check-'))
 const calls=[]
@@ -38,8 +39,7 @@ const url='http://127.0.0.1:'+httpd.address().port
 const config=join(dir,'config.toml')
 writeFileSync(config,'openai_base_url = "'+url+'/before"\nthread_unload_delay_secs = 1\ncli_auth_credentials_store = "file"\n')
 writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
-const env={...process.env,CODEX_HOME:dir,RELAY_FIXTURE_API_KEY:'native-dummy'}
-for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])delete env[key]
+const env=fixtureEnv(dir)
 const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
   {env,cwd:dir,windowsHide:true,timeout:50000,stdio:['pipe','pipe','ignore']})
 const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')

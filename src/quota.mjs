@@ -3,7 +3,7 @@ import { createInterface } from 'node:readline'
 
 // Use the logged-in app server's public RPC. Never open auth.json, the keyring,
 // or a session database. A short-lived client also picks up account changes.
-export function readLimits(executable) {
+export function readLimits(executable,identity) {
   return new Promise((resolve, reject) => {
     const proc = spawn(executable, ['app-server', '--stdio'], {
       windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -11,7 +11,7 @@ export function readLimits(executable) {
     })
     const input = createInterface({input:proc.stdout})
     const timer = setTimeout(() => finish(), 18000)
-    let closed = false
+    let closed=false,workspace
     function finish(result) {
       if (closed) return
       closed = true
@@ -39,12 +39,22 @@ export function readLimits(executable) {
         send('account/read', 2, {refreshToken:false})
       } else if(msg.id===2 && msg.result && Object.hasOwn(msg.result,'account')) {
         const type=msg.result.account?.type
-        if(type==='chatgpt')send('account/rateLimits/read',3,{})
-        else finish({login:type?'api':'signedOut'})
-      } else if(msg.id===3)finish({...msg.result,login:'chatgpt'})
+        if(type!=='chatgpt')return finish({login:type?'api':'signedOut'})
+        workspace=msg.result.workspaceRouting?.chatgptAccountId
+        if(typeof workspace==='string' && workspace)identity?.(workspace)
+        send('account/rateLimits/read',3,{})
+      } else if(msg.id===3) {
+        // Some older app servers only supply the workspace in this RPC.
+        // A failed usage read does not invalidate a separate identity read.
+        if(!msg.result)return finish(workspace?undefined:{login:'chatgpt'})
+        const {accountId}=msg.result
+        if(workspace && accountId && accountId!==workspace)return finish({login:'chatgpt'})
+        if(workspace && !msg.result.rateLimitsByLimitId?.codex && !msg.result.rateLimits)return finish()
+        finish({...msg.result,accountId:accountId||workspace,login:'chatgpt'})
+      }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.7.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.8.0'}})
   })
 }
 
@@ -156,6 +166,12 @@ export class Quota {
     const age=this.now()-this.verifiedAt
     return !!account && account===this.verifiedAccount && age>=0 && age<300
   }
+  identify(account) {
+    this.switchAccount(account)
+    this.login='chatgpt'
+    this.verifiedAccount=account
+    this.verifiedAt=this.now()
+  }
   update(result, atVersion = this.version) {
     if(result.login) {
       this.login=result.login
@@ -177,12 +193,8 @@ export class Quota {
       this.verifiedAccount=''
       return
     }
-    this.switchAccount(result.accountId)
-    this.login='chatgpt'
+    this.identify(result.accountId)
     const now = this.now()
-    // Only the signed-in Codex RPC verifies identity, never response metadata.
-    this.verifiedAccount = result.accountId
-    this.verifiedAt = now
     if(atVersion!==this.version)return
     const rows=[windowInfo(r.primary),windowInfo(r.secondary)].filter(Boolean)
     this.windows = merge(this.windows,rows,now,false)
@@ -254,16 +266,22 @@ export class Quota {
 }
 
 export function monitor(quota, executable, notify, read=readLimits, waitMs=1200) {
-  let inFlight, last = 0, lastUse = 0, closed=false
+  let inFlight,identity,last=0,lastUse=0,closed=false
   async function refresh() {
     if(closed)return
     if (inFlight) return inFlight
     last = quota.now()
     const version = quota.version
-    inFlight = read(executable)
+    identity=Promise.withResolvers()
+    inFlight = read(executable,account=>{
+      if(closed)return
+      quota.identify(account)
+      identity.resolve()
+      notify()
+    })
       .then(result => {if(!closed)quota.update(result,version)})
       .catch(() => {}) // No fresh evidence -> ask official inference first.
-      .finally(() => { inFlight = null; if(!closed)notify() })
+      .finally(() => { identity.resolve();inFlight=null;if(!closed)notify() })
     return inFlight
   }
   function tick() {
@@ -305,7 +323,15 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=1200)
   timer.unref()
   return {
     refresh,prepare,
+    async verify(account) {
+      if(closed || !account)return false
+      if(!quota.verified(account)) {
+        if(!inFlight)refresh()
+        await identity.promise
+      }
+      return !closed && quota.verified(account)
+    },
     active() { lastUse = quota.now(); tick() },
-    close() {closed=true;clearInterval(timer)}
+    close() {closed=true;identity?.resolve();clearInterval(timer)}
   }
 }

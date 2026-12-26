@@ -41,13 +41,15 @@ export function desktopRequest(headers) {
     /^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(headers.originator || '')
 }
 
-export function isInference(headers,body) {
-  if (typeof body?.model!=='string' || body.model.length>160 || !/^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)) return false
-  const origin = [headers.originator,body?.client_metadata?.originator,headers['x-codex-subagent'],
+// Unknown requests must never grant permission to use an independent key.
+// Keep auxiliary services separate from an undecodable desktop inference.
+export function classify(headers,body) {
+  const origin=[headers.originator,body?.client_metadata?.originator,headers['x-codex-subagent'],
     body?.model,body?.client_metadata?.source].join(' ')
-  if (/voice|audio|realtime|speech|transcri|tts|whisper|dictat|auto-review|guardian|(?:^|[._ -])dots?(?:[._ -]|$)/i.test(origin)
-    || body.audio || body.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return false
-  return true
+  if (/voice|audio|realtime|speech|transcri|tts|whisper|dictat|auto[._ -]?review|guardian|(?:^|[._ -])dots?(?:[._ -]|$)/i.test(origin)
+    || body?.audio || body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
+  return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
+    ? 'inference':'unknown'
 }
 
 export function officialHeaders(source) {
@@ -62,8 +64,7 @@ export function officialHeaders(source) {
 // and upgrades. Neither prompts nor credentials are part of the derivation.
 const groupingHeaders=['thread-id','thread_id','session-id','session_id']
 function groupingHints(body,headers) {
-  return [body.prompt_cache_key,...groupingHeaders.map(name=>headers[name]),
-    body.client_metadata?.thread_id,body.client_metadata?.session_id]
+  return [body.prompt_cache_key,...groupingHeaders.map(name=>headers[name])]
 }
 export function cacheRoute(namespace,site,body,headers) {
   const hint=groupingHints(body,headers)
@@ -77,23 +78,20 @@ export function cacheRoute(namespace,site,body,headers) {
   return {key,names:groupingHeaders.filter(name=>headers[name]===hint)}
 }
 
-const fields = ['model','instructions','input','tools','tool_choice','parallel_tool_calls','reasoning',
-  'text','include','stream','max_output_tokens','max_tool_calls','temperature','top_p','top_logprobs',
-  'truncation','context_management']
-export function relayBody(original, compact) {
-  // An incremental request cannot be replayed safely on another endpoint.
+// Carry inference options through, including new ones from a newer client.
+// Remove account, telemetry and provider-owned references at the trust boundary.
+export function relayBody(original,compact=false) {
   if (original.previous_response_id || original.conversation || original.prompt ||
       !(Array.isArray(original.input) || typeof original.input === 'string'))
     throw new Error('incomplete_context')
-  const out = {}
-  for (const k of fields) if (Object.hasOwn(original,k)) out[k] = original[k]
-  // Preserve explicit rendering choices that affect prefix matching. Never
-  // opt in to an extended lifetime or add a breakpoint on the user's behalf.
-  const compression=original.image?.context_compression
-  if (['auto','enabled','disabled'].includes(compression)) out.image={context_compression:compression}
-  const mode=original.prompt_cache_options?.mode
-  if (!compact && ['implicit','explicit'].includes(mode)) out.prompt_cache_options={mode}
-  if (!compact) out.store = false
+  const {client_metadata,metadata,internal_chat_message_metadata_passthrough,user,safety_identifier,
+    account_id,session_id,thread_id,installation_id,conversation_id,identity,
+    prompt_cache_key,previous_response_id,conversation,prompt,...out}=original
+  if(out.image && typeof out.image==='object' && !Array.isArray(out.image)){
+    const {identity,metadata,client_metadata,...image}=out.image
+    out.image=image
+  }
+  if(!compact)out.store=false
   if (Array.isArray(out.input)) out.input = out.input.map(item => {
     if (item?.type === 'item_reference') throw new Error('incomplete_context')
     if (!item || typeof item !== 'object') return item
@@ -103,8 +101,8 @@ export function relayBody(original, compact) {
   // Fail closed on hosted tools carrying their own credentials. Preserve the
   // order of messages, additional_tools, call IDs, results and compaction.
   return JSON.stringify(out, (k,v) => {
-    if (/^(authorization|proxy-authorization|cookie|chatgpt-account-id|x-codex-turn-metadata)$/i.test(k)
-        && typeof v === 'string') throw new Error('nested_credentials')
+    if (/^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|x-codex-turn-metadata|api[_-]?key|access_token|refresh_token|session_id|thread_id|account_id|installation_id)$/i.test(k)
+        && typeof v==='string' && v)throw new Error('nested_credentials')
     if (v?.type === 'mcp' && (v.headers || v.authorization)) throw new Error('nested_credentials')
     return v
   })
@@ -122,31 +120,43 @@ export function preparePayload(body,compact,headers,providers) {
     json.slice(0,-1)+',"prompt_cache_key":'+JSON.stringify(cache)+'}')
 }
 
-// Carry over only the original desktop User-Agent. Other headers are built
-// from scratch. Never reflect arbitrary metadata, keys or session identifiers.
+// Never reflect arbitrary metadata, keys or session identifiers in User-Agent.
 export function desktopAgent(headers,body,providers) {
   const value=headers['user-agent']
   if(typeof value!=='string' || !/^[\x20-\x7e]{1,512}$/.test(value) ||
       /@|bearer|authorization|cookie|api[-_ ]?key|token|sk-|eyJ[\w-]{12}|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(value))return
-  const ids=[headers.authorization?.slice(7),headers['chatgpt-account-id'],...groupingHints(body,headers),...providers.map(p=>p.key)]
+  const ids=[headers.authorization?.slice(7),headers['chatgpt-account-id'],...groupingHints(body,headers),
+    body.client_metadata?.thread_id,body.client_metadata?.session_id,...providers.map(p=>p.key)]
   if(!ids.some(id=>typeof id==='string' && id && value.includes(id)))return value
 }
 
-export function relayHeaders(key,agent,route) {
-  const result={authorization:'Bearer '+key,'content-type':'application/json',
-    accept:'text/event-stream, application/json','accept-encoding':'identity',...(agent?{'user-agent':agent}:{})}
+export function relayHeaders(key,agent,route,source={}) {
+  const result={authorization:'Bearer '+key,'content-type':'application/json'}
+  if(agent)result['user-agent']=agent
+  if(desktopRequest(source))result.originator=source.originator
+  for(const name of ['accept','accept-encoding'])
+    if(source[name])result[name]=source[name]
+  // A native Responses provider gets these response-format switches too.
+  // Keep the switches separate from window, turn and installation metadata.
+  for(const name of ['x-codex-exclude','x-codex-exclude-stream-fields','x-codex-beta-features']) {
+    const value=source[name]
+    if(value?.length<=512 && /^[a-z][a-z0-9_.]*(?:, *[a-z][a-z0-9_.]*)*$/.test(value))result[name]=value
+  }
+  const lite=source['x-openai-internal-codex-responses-lite']
+  if(lite==='true' || lite==='false')result['x-openai-internal-codex-responses-lite']=lite
   if(route)for(const name of route.names)result[name]=route.key
   return result
 }
 
-export function publicHeaders(headers, official) {
-  const out = {}
-  for (const [k,v] of Object.entries(headers)) {
-    if (['content-type','content-encoding'].includes(k) ||
-        (official && !['transfer-encoding','connection','keep-alive','location',
-          'set-cookie','proxy-authenticate','upgrade','trailer'].includes(k))) out[k] = v
-  }
-  return {...out,'cache-control':'no-store','x-content-type-options':'nosniff'}
+const hop=new Set(['transfer-encoding','connection','keep-alive','location','set-cookie',
+  'proxy-authenticate','proxy-authorization','upgrade','trailer','te'])
+const publicFields=new Set(['content-type','content-encoding','content-length','retry-after',
+  'retry-after-ms','x-request-id','request-id','date','cache-control','content-language'])
+export function publicHeaders(headers,official) {
+  const out={}
+  for(const [k,v] of Object.entries(headers))
+    if(official?!hop.has(k):publicFields.has(k))out[k]=v
+  return out
 }
 
 export function parseJSON(bytes) {
@@ -166,60 +176,10 @@ export function hasOutput(value) {
   return hasResult(value) || hasResult(value?.response)
 }
 
-// Keep response.created / keepalives private until the first real output, so
-// an immediate SSE quota error can still be replaced with a single new stream.
-export async function inspectStream(stream) {
-  const it = stream[Symbol.asyncIterator]()
-  const head = []
-  let pending = '', total = 0, opening = true
-  const result = (error=null) => ({head,it,error})
-  for (;;) {
-    let chunk
-    try { chunk=await it.next() }
-    catch (err) {
-      // A partial event might contain generated text or a tool call. Only a
-      // reset at an intact opening frame boundary qualifies for recovery.
-      if (opening && !pending.trim() && ['ECONNRESET','ERR_STREAM_PREMATURE_CLOSE'].includes(err.code))
-        err.resetBeforeOutput=true
-      throw err
-    }
-    if (chunk.done) return {...result(),incomplete:true}
-    const {value}=chunk
-    head.push(value)
-    total += value.length
-    // latin1 gives one character per byte even across split UTF-8 sequences.
-    pending += value.toString('latin1')
-    let match
-    while ((match = /\r?\n\r?\n/.exec(pending))) {
-      const frame = pending.slice(0,match.index)
-      pending = pending.slice(match.index + match[0].length)
-      const lines=frame.split(/\r?\n/)
-      const data = lines.filter(x => x.startsWith('data:'))
-        .map(x => x.slice(5).trimStart()).join('\n')
-      if (!data) {
-        if (lines.some(line=>line.trim() && !line.startsWith(':') && !/^event:\s*ping\s*$/.test(line))) opening=false
-        continue
-      }
-      const event = parseJSON(Buffer.from(data,'latin1'))
-      if (!event) return {...result(),incomplete:true}
-      if (hasOutput(event)) return result()
-      if (['response.failed','error'].includes(event?.type) || event?.error) return result(event)
-      if (!['response.created','response.in_progress','ping'].includes(event.type)) {
-        if (!['response.queued','codex.rate_limits','response.metadata','response.model_info'].includes(event.type))
-          return result()
-        opening=false
-      }
-      if (event.response?.error || lines.some(line=>line.startsWith('event:') && line.slice(6).trim()!==event.type))
-        opening=false
-    }
-    if (total >= 256*1024) return result()
-  }
-}
-
 // Read metadata without changing the bytes or waiting for a complete event to
 // forward text. Discard oversized frames from this observer only.
 export async function* observeFrames(stream,onEvent) {
-  let frame='',skip=false,content=false
+  let frame='',skip=false,content=false,opening=true
   for await(const bytes of stream) {
     const data=bytes.toString('latin1')
     let start=0
@@ -234,10 +194,11 @@ export async function* observeFrames(stream,onEvent) {
       const blank=!content
       content=false
       if(blank) {
-        if(!skip && /codex\.rate_limits|response\.failed|"error"/.test(frame)) {
+        if(skip && opening)opening=onEvent(null)
+        if(!skip && (opening || /codex\.rate_limits|response\.failed|"error"/.test(frame))) {
           const raw=frame.split(/\r?\n/).filter(s=>s.startsWith('data:')).map(s=>s.slice(5).trimStart()).join('\n')
           const event=parseJSON(Buffer.from(raw,'latin1'))
-          if(event)onEvent(event)
+          if(raw)opening=onEvent(event)
         }
         frame=''
         skip=false

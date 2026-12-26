@@ -1,13 +1,9 @@
 // Real local Codex, temporary home and synthetic identity. No production
 // routes, conversations, provider credentials or billable inference.
-import {spawn} from 'node:child_process'
-import {createInterface} from 'node:readline'
+import {runClient} from './codex-client.mjs'
 import {Readable} from 'node:stream'
 import {once} from 'node:events'
 import {randomBytes} from 'node:crypto'
-import {tmpdir} from 'node:os'
-import {basename,dirname,join} from 'node:path'
-import {mkdtempSync,realpathSync,rmSync,writeFileSync} from 'node:fs'
 import assert from 'node:assert/strict'
 import {createRelay} from '../src/relay.mjs'
 import {decode,readBody} from '../src/protocol.mjs'
@@ -20,7 +16,7 @@ const mock=(status,payload,type='application/json')=>({status,headers:{'content-
   stream:Readable.from([Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))])})
 const targets=[], seen=[], paid=[]
 const recovery=[]
-let turn=1, account, originalAgent, groupingHeaders
+let turn,threadId,account,originalAgent,groupingHeaders
 const quota=new Quota()
 async function send(req) {
   const {hostname,pathname}=new URL(req.url)
@@ -40,7 +36,7 @@ async function send(req) {
       assert.equal(req.headers[name],body.prompt_cache_key)
       assert.notEqual(req.headers[name],threadId)
     }
-    if(turn===4 || turn===5 || turn===7) {
+    if(turn===4 || turn===5) {
       const first=!recovery.some(r=>r.turn===turn)
       recovery.push({turn,hostname,body})
       if(turn===5 && first) {
@@ -50,8 +46,8 @@ async function send(req) {
         })())
         return {status:200,headers:{'content-type':'text/event-stream'},stream}
       }
-      if(first || turn===7)
-        throw Object.assign(new Error('fixture reset'),{code:'ECONNRESET',unsent:false,resetBeforeReply:true})
+      if(first)
+        throw Object.assign(new Error('fixture reset'),{code:'ECONNRESET',unsent:false})
     }
     paid.push(body)
   }
@@ -77,52 +73,21 @@ relay.prependListener('request',req=>{
 relay.listen(0,'127.0.0.1')
 await once(relay,'listening')
 const endpoint='http://127.0.0.1:'+relay.address().port+prefix
-const parent=realpathSync(tmpdir())
-const dir=mkdtempSync(join(parent,'codexrelay-session-'))
-writeFileSync(join(dir,'config.toml'),'openai_base_url = "'+endpoint+'"\ncli_auth_credentials_store = "file"\n')
-writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
-const env={...process.env,CODEX_HOME:dir}
-for(const key of ['OPENAI_API_KEY','CODEX_API_KEY','OPENAI_BASE_URL'])delete env[key]
-const proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
-  {cwd:dir,windowsHide:true,timeout:70000,stdio:['pipe','pipe','ignore'],env})
-const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
-let threadId
 try {
-  rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'}})
-  for await (const line of createInterface({input:proc.stdout})) {
-    const {id,method,params,result,error}=JSON.parse(line)
-    if (error) throw new Error('RPC '+id+' failed: '+error.code)
-    if (id===1) {
-      rpc('initialized')
-      rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider:'openai',cwd:dir,
-        ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
+  const results=await runClient(endpoint,6,(n,id)=>{
+    turn=n;threadId=id
+    if(turn===2)cfg.mode='auto'
+    if(turn===4)cfg.mode='other'
+    if(turn===5)cfg.mode='first'
+    if(turn===6) {
+      cfg.mode='auto'
+      quota.update({accountId:account,ordinaryUsageAllowed:true,rateLimits:{limitId:'codex'}})
     }
-    if (id===2) {
-      threadId=result.thread.id
-      rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}]})
-    }
-    if (method==='turn/completed' && params.threadId===threadId) {
-      if(turn===7) {
-        assert.equal(params.turn.status,'failed')
-        break
-      }
-      assert.equal(params.turn.status,'completed')
-      turn++
-      if(turn===7)cfg.mode='first'
-      if (turn===2) cfg.mode='auto'
-      if (turn===4) cfg.mode='other'
-      if (turn===5) cfg.mode='first'
-      if (turn===6) {
-        cfg.mode='auto'
-        quota.update({accountId:account,ordinaryUsageAllowed:true,rateLimits:{limitId:'codex'}})
-      }
-      rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}]})
-    }
-  }
+  })
+  assert.ok(results.every(r=>r.status==='completed'))
   console.log('Routes:',targets,'\nTranscript checks:',seen)
-  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','first.test','chatgpt.com',
-    'first.test','first.test'])
-  assert.deepEqual(recovery.map(r=>r.turn),[4,4,5,5,7,7])
+  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','first.test','chatgpt.com'])
+  assert.deepEqual(recovery.map(r=>r.turn),[4,4,5,5])
   for(let i=0;i<recovery.length;i+=2)
     assert.ok(JSON.stringify(recovery[i])===JSON.stringify(recovery[i+1]),'retry changed the billed request')
   assert.equal(seen.length,6)
@@ -136,17 +101,8 @@ try {
     for(const field of ['model','instructions','tools','tool_choice','parallel_tool_calls','text','reasoning','image'])
       assert.ok(JSON.stringify(paid[i][field])===JSON.stringify(previous[field]),field+' changed')
   }
-  console.log('Single thread: six turns, native recovery before headers and after response.created, persistent reset stopped after two attempts')
+  console.log('Single thread: six turns, native recovery before headers and after response.created')
 } finally {
-  proc.stdin.end()
-  if (proc.exitCode===null && proc.signalCode===null) {
-    const stopped=once(proc,'exit')
-    proc.kill()
-    await stopped
-  }
   relay.close()
   relay.closeAllConnections()
-  const target=realpathSync(dir)
-  if(dirname(target)===parent && /^codexrelay-session-[a-zA-Z0-9]{6}$/.test(basename(target)))
-    rmSync(target,{recursive:true,maxRetries:4,retryDelay:250})
 }

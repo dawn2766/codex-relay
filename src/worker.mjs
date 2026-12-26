@@ -55,6 +55,7 @@ function configure(msg,confirm=false) {
   if(external || unavailable) {
     watcher?.close()
     watcher=null
+    if(external)server?.closeTunnels()
   } else if (!watcher || executable!==msg.executable) {
     watcher?.close()
     executable=msg.executable
@@ -73,10 +74,7 @@ function configure(msg,confirm=false) {
       recentPath=path
       return prepare ? watcher?.prepare(account) : watcher?.active()
     },
-    authorize:async account=>{
-      if (!quota.verified(account)) await watcher?.refresh()
-      return quota.verified(account)
-    }})
+    authorize:account=>watcher?.verify(account)})
   server.on('error', () => process.exit(2))
   if (msg.pipe && !/^codex-relay-[0-9a-f]{32}$/.test(msg.pipe)) throw new Error('invalid_pipe')
   server.listen(msg.pipe?{path:'\\\\.\\pipe\\'+msg.pipe}:{port:msg.port,host:'127.0.0.1',exclusive:true},()=>{
@@ -97,6 +95,7 @@ input.on('line',line=>{
         watcher=null
         config={external:true,providers:[],usable:[]}
         availability.sync([])
+        server.closeTunnels()
         server.close()
         break
       case 'refresh': watcher?.refresh(); break

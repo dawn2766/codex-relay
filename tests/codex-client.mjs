@@ -1,0 +1,70 @@
+// Use a fresh local app-server, isolated home and synthetic API identity.
+// Neither a working login nor an external service is needed for this test.
+import {spawn} from 'node:child_process'
+import {createInterface} from 'node:readline'
+import {tmpdir} from 'node:os'
+import {mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
+import {basename,dirname,join} from 'node:path'
+import {once} from 'node:events'
+import assert from 'node:assert/strict'
+
+export function fixtureEnv(dir) {
+  const env={CODEX_HOME:dir,RELAY_FIXTURE_API_KEY:'fixture-native',NO_PROXY:'127.0.0.1,localhost'}
+  for(const k of ['PATH','PATHEXT','WINDIR','SYSTEMROOT','ComSpec','TEMP','TMP','USERPROFILE','LOCALAPPDATA','APPDATA','HOME'])
+    if(process.env[k])env[k]=process.env[k]
+  return env
+}
+
+export async function runClient(url, turns, before, {native=false,priority=false}={}) {
+  assert.equal(new URL(url).hostname,'127.0.0.1')
+  const parent=realpathSync(tmpdir())
+  const dir=mkdtempSync(join(parent,'codexrelay-session-'))
+  const modelProvider=native?'native':'openai'
+  const config=native?'model_provider="native"\n[model_providers.native]\nname="Native"\nbase_url="'+url+
+    '"\nwire_api="responses"\nenv_key="RELAY_FIXTURE_API_KEY"':'openai_base_url="'+url+'"'
+  const env=fixtureEnv(dir)
+  const results=[]
+  let proc,threadId
+  try {
+    writeFileSync(join(dir,'config.toml'),'cli_auth_credentials_store="file"\nanalytics.enabled=false\n'+config+'\n')
+    writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
+    proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
+      {cwd:dir,windowsHide:true,timeout:60000,stdio:['pipe','pipe','ignore'],env})
+    await once(proc,'spawn')
+    const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
+    const next=()=>{
+      const turn=results.length+1
+      before(turn,threadId)
+      rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}],
+        ...(priority?{serviceTier:'priority'}:{})})
+    }
+    rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'}})
+    for await(const line of createInterface({input:proc.stdout})) {
+      const {id,method,params,result,error}=JSON.parse(line)
+      if(error)throw new Error('RPC '+id+' failed: '+error.code)
+      if(id===1) {
+        rpc('initialized')
+        rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider,cwd:dir,
+          ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
+      }
+      if(id===2){threadId=result.thread.id;next()}
+      if(method==='turn/completed' && params.threadId===threadId) {
+        results.push({status:params.turn.status,kind:params.turn.error?.codexErrorInfo})
+        if(results.length===turns)break
+        next()
+      }
+    }
+    assert.equal(results.length,turns,'app-server did not complete the scheduled turns')
+    return results
+  } finally {
+    if(proc?.pid && proc.exitCode===null && proc.signalCode===null) {
+      const stopped=once(proc,'exit')
+      proc.stdin.end()
+      proc.kill()
+      await stopped
+    }
+    const target=realpathSync(dir)
+    if(dirname(target)===parent && /^codexrelay-session-[a-zA-Z0-9]{6}$/.test(basename(target)))
+      rmSync(target,{recursive:true,maxRetries:4,retryDelay:250})
+  }
+}

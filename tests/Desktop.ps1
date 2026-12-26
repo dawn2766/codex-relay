@@ -23,7 +23,6 @@ Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.mjs' | Copy-Item -
 import {Readable} from 'node:stream'
 import {writeFileSync} from 'node:fs'
 import {readBody} from './protocol.mjs'
-export function deliveryError(){return {unsent:false,reason:'network'}}
 export function transport(){
   return async req=>{
     const bytes=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)

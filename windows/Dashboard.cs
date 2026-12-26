@@ -294,7 +294,7 @@ namespace CodexRelay {
       if(state.ready && state.login!="chatgpt")next="等待确认登录";
       if(state.unavailable) {
         next="等待配置恢复";
-        warning.Text="暂时无法确认 Codex 入口，已暂停新请求。请检查 config.toml，保存后会自动重试。";
+        warning.Text="暂时无法确认 Codex 入口，已暂停桌面推理。请检查 config.toml，保存后会自动复查。";
       }
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
       routes.IsEnabled=state.CanSelect();
@@ -314,8 +314,8 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
-        a.kind=="retry"?"上游断连，等待 Codex 重试":a.kind=="uncertain"?"送达状态未知，请核对站点记录":
-        a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
+        a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
+        a.kind=="connection"?"上游连接中断":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
     }

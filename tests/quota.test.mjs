@@ -121,6 +121,38 @@ test('a healthy turn never waits for routine polling, and simultaneous cold star
   assert.equal(q.decision('acct').reason,'reserve')
 })
 
+test('verified workspace unlocks only its own fixed route before slow usage RPC completes',
+  {timeout:2500},async t=>{
+  const q=new Quota(()=>5000)
+  const usage=Promise.withResolvers()
+  const w=monitor(q,'unused',()=>{},async(_,identify)=>{identify('acct');return usage.promise})
+  t.after(()=>w.close())
+  const polling=w.refresh()
+  assert.equal(await w.verify('acct'),true)
+  assert.equal(await w.verify('another'),false)
+  assert.equal(q.decision('acct'),null)
+  usage.reject(new Error('usage temporarily unavailable'))
+  await polling
+  assert.equal(await w.verify('acct'),true)
+  assert.equal(q.decision('acct'),null)
+})
+
+test('closing the monitor releases pending identity checks and rejects late confirmations',async()=>{
+  const q=new Quota(()=>5000)
+  const pending=Promise.withResolvers()
+  const w=monitor(q,'unused',()=>{},async(_,identify)=>{
+    await pending.promise
+    identify('acct')
+    return sample(5,20,5000)
+  })
+  const verifying=w.verify('acct')
+  w.close()
+  assert.equal(await verifying,false)
+  pending.resolve()
+  await w.refresh()
+  assert.equal(q.verified('acct'),false)
+})
+
 test('conflicting or incomplete identity invalidates approval even after a concurrent live event',()=>{
   for(const result of [{login:'chatgpt'},{...sample(4,20,1000),accountId:'another'}]) {
     const q=new Quota(()=>1000)

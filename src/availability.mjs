@@ -1,65 +1,30 @@
-// All state belongs to one worker. Probe a recovering route with one real
-// request only. Never make synthetic inferences or persist a key or model.
+// Remember only explicit, route-specific rejections. A reset, timeout or
+// content error must never move Codex's own retry to another provider.
 export class Availability {
   constructor(now) {
     this.now=now
     this.sites=new Map()
-    this.sequence=0
   }
   sync(providers) {
-    for(const [id,old] of this.sites) {
+    for(const [id,old] of this.sites)
       if(!providers.some(p=>p.id===id && p.key && p.key===old.key && p.baseUrl===old.baseUrl))
         this.sites.delete(id)
-    }
   }
-  begin(site,model,path,manual=false) {
-    let item=this.sites.get(site.id)
-    if(!item || item.key!==site.key || item.baseUrl!==site.baseUrl) {
-      item={key:site.key,baseUrl:site.baseUrl,tracks:new Map()}
-      this.sites.set(site.id,item)
+  mark(site,model,path,seconds) {
+    let entry=this.sites.get(site.id)
+    if(!entry || entry.key!==site.key || entry.baseUrl!==site.baseUrl) {
+      entry={key:site.key,baseUrl:site.baseUrl,until:new Map()}
+      this.sites.set(site.id,entry)
     }
     const tag=path+'\n'+model
-    let track=item.tracks.get(tag)
-    if(!track) {
-      if(item.tracks.size>=64)item.tracks.delete(item.tracks.keys().next().value)
-      track={fails:0,until:0,probe:0,last:0,cacheRejectedUntil:0}
-      item.tracks.set(tag,track)
-    }
-    if(!manual && (track.until>this.now() || track.probe))return null
-    const ticket=++this.sequence
-    if(track.until && !manual)track.probe=ticket
-    const finish=(kind,status=0,retryAfter='')=>{
-      if(track.probe===ticket)track.probe=0
-      if(kind==='cancel' || ticket<track.last)return
-      track.last=ticket
-      const now=this.now()
-      if(kind==='ok' || kind==='input' || kind==='context') {
-        track.fails=track.until=0
-        return
-      }
-      track.fails++
-      let delay=0
-      if(kind==='uncertain')delay=30
-      else if(kind==='unsupported')delay=300
-      else if([401,402,403].includes(status))delay=120
-      else if(status===429)delay=60
-      else if(track.fails>=2)delay=30*2**Math.min(4,track.fails-2)
-      if(retryAfter && [429,503].includes(status)) {
-        const requested=/^\d+$/.test(retryAfter)?Number(retryAfter):Math.ceil(Date.parse(retryAfter)/1000)-now
-        if(requested>0)delay=Math.min(900,requested)
-      }
-      if(delay)track.until=now+delay
-    }
-    // Cache-field support belongs to this route, not the short-lived object
-    // returned by a settings reload. Recheck on a real request after 15 min.
-    return {finish,acceptsCacheKey:track.cacheRejectedUntil<=this.now(),
-      rejectCacheKey:()=>{track.cacheRejectedUntil=this.now()+900}}
+    if(entry.until.size>=64 && !entry.until.has(tag))entry.until.delete(entry.until.keys().next().value)
+    entry.until.set(tag,this.now()+seconds)
   }
   paused(model,path) {
     const result=[]
     for(const [id,site] of this.sites) {
-      const track=site.tracks.get(path+'\n'+model)
-      if(track?.until>this.now())result.push({id,until:track.until})
+      const until=site.until.get(path+'\n'+model)
+      if(until>this.now())result.push({id,until})
     }
     return result
   }
