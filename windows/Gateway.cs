@@ -32,29 +32,25 @@ namespace CodexRelay {
         throw new IOException("无法设置本机连接的进程隔离。");
     }
     readonly TcpListener listener;
-    readonly Action wake;
     volatile bool closing;
     int active;
-    // Only the controller thread changes targets. Cold arrivals share one
-    // wake-up and resume as soon as the worker has acknowledged its pipe.
-    sealed class Pending {
-      public readonly TaskCompletionSource<bool> Ready=
-        new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-      public int requested;
+    // Requests arriving during startup or worker recovery wait on one
+    // signal. No polling and no request replay.
+    static TaskCompletionSource<bool> Pending() {
+      return new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     }
-    volatile Pending pending=new Pending();
+    volatile TaskCompletionSource<bool> pending=Pending();
     volatile WorkerLink target;
     public WorkerLink Target {
       get{return target;}
       set {
-        if(value==null && target!=null && !closing)pending=new Pending();
+        if(value==null && target!=null && !closing)pending=Pending();
         target=value;
-        if(value!=null || closing)pending.Ready.TrySetResult(true);
+        if(value!=null || closing)pending.TrySetResult(true);
       }
     }
     public int Connections {get{return Volatile.Read(ref active);}}
-    public Gateway(int port,Action wakeWorker) {
-      wake=wakeWorker;
+    public Gateway(int port) {
       listener=new TcpListener(IPAddress.Loopback,port);
       listener.ExclusiveAddressUse=true;
       KeepLocal(listener.Server);
@@ -81,11 +77,9 @@ namespace CodexRelay {
           client.NoDelay=true;
           var deadline=Stopwatch.StartNew();
           while(!closing && deadline.ElapsedMilliseconds<15000) {
-            var start=pending;
+            var ready=pending.Task;
             var target=Target;
             if(target==null) {
-              if(Interlocked.Exchange(ref start.requested,1)==0)wake();
-              var ready=start.Ready.Task;
               var remaining=Math.Max(1,15000-(int)deadline.ElapsedMilliseconds);
               if(await Task.WhenAny(ready,Task.Delay(remaining)).ConfigureAwait(false)!=ready)return;
               continue;
@@ -118,14 +112,4 @@ namespace CodexRelay {
     }
   }
 
-  sealed class Lifetime {
-    readonly TimeSpan delay;
-    DateTime lastUse=DateTime.MinValue;
-    public Lifetime(int seconds) {delay=TimeSpan.FromSeconds(seconds);}
-    public bool Need(DateTime now,bool desktop,bool always,int requests,bool manual) {
-      if(desktop || always || requests>0 || manual)lastUse=now;
-      if(lastUse>now)lastUse=now;
-      return now-lastUse<delay;
-    }
-  }
 }

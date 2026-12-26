@@ -1,4 +1,4 @@
-# Inspect the actual single-file installer without touching the user's Codex configuration.
+﻿# Inspect the actual single-file installer without touching the user's Codex configuration.
 param([Parameter(Mandatory=$true)][string]$TestDirectory)
 $ErrorActionPreference='Stop'
 $project=Split-Path -Parent $PSScriptRoot
@@ -74,14 +74,22 @@ try {
   if ($shortcut.IconLocation -notmatch 'Relay\.2\.ico,\s*0$' -or !(Test-Path -LiteralPath (Join-Path $trial 'Relay.2.ico'))) {throw 'Shortcut icon missing'}
   $app=(New-Object -ComObject Shell.Application).NameSpace($base).ParseName('test.lnk').ExtendedProperty('System.AppUserModel.ID')
   if ($app -ne 'Dawn.CodexRelay.Desktop'){throw 'App identity mismatch'}
-  $launch=Join-Path $base 'Codex + Relay.lnk'
-  $files::Shortcut($launch,$trial,$false)
-  if ((New-Object -ComObject WScript.Shell).CreateShortcut($launch).Arguments -ne '--launch') {throw 'Cold start link failed'}
-  $launchId=(New-Object -ComObject Shell.Application).NameSpace($base).ParseName('Codex + Relay.lnk').ExtendedProperty('System.AppUserModel.ID')
-  if ($launchId -ne 'Dawn.CodexRelay.Desktop.Launch'){throw 'Launcher app identity mismatch'}
+  $legacy=Join-Path $base 'Codex + Relay.lnk'
+  $linkWriter=(New-Object -ComObject WScript.Shell).CreateShortcut($legacy)
+  $linkWriter.TargetPath=Join-Path $trial 'CodexRelay.exe'
+  $linkWriter.Description='确认 Relay 就绪后启动 Codex'
+  $linkWriter.Arguments='--panel'
+  $linkWriter.Save()
+  $files::RemoveLegacyLauncher($base,$trial)
+  if(!(Test-Path -LiteralPath $legacy)){throw 'Modified link was deleted'}
+  $linkWriter.Arguments='--launch'
+  $linkWriter.Save()
+  $files::RemoveLegacyLauncher($base,$base)
+  if(!(Test-Path -LiteralPath $legacy)){throw 'Unrelated link was deleted'}
+  $files::RemoveLegacyLauncher($base,$trial)
+  if(Test-Path -LiteralPath $legacy){throw 'Obsolete launcher retained'}
+  'Verified old launcher cleanup and preservation of unrelated links'
   . (Join-Path $trial 'Bridge.ps1')
-  Remove-RelayShortcuts @($launch) (Join-Path $trial 'CodexRelay.exe')
-  if(Test-Path -LiteralPath $launch){throw 'Launcher link still present'}
   Remove-RelayShortcuts @($link) (Join-Path $base 'other.exe')
   if(!(Test-Path -LiteralPath $link)){throw 'Removed unrelated link'}
   Remove-RelayShortcuts @($link) (Join-Path $trial 'CodexRelay.exe')

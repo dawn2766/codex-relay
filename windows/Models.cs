@@ -98,7 +98,7 @@ namespace CodexRelay {
     public Quota quota;
     public string[] usable,unlinked;
     public Pause[] paused;
-    public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && !unavailable && login=="chatgpt";}
+    public bool CanSelect() {return ready && !detached && !external && !unavailable && login=="chatgpt";}
   }
   // Keep notifications local to this tray session. A poll, mode change or
   // brief loss of readings must not restart an ongoing warning.
@@ -175,10 +175,10 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.9.0";
+    public const string Version="1.9.1";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
-        (follow?"本次暂停跟随。下次可从开始菜单「Codex + Relay」启动。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
+        (follow?"本次暂停跟随。下次启动 Codex 时恢复。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
     }
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");

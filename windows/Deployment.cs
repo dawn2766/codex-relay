@@ -54,8 +54,7 @@ namespace CodexRelay {
     public static readonly string SettingsFile=Path.Combine(Root,"settings.json");
     static readonly string[] Shortcuts={
       Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"Codex Relay.lnk"),
-      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Relay.lnk"),
-      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs),"Codex + Relay.lnk")
+      Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Startup),"Codex Relay.lnk")
     };
     public static Settings NewSettings(string root,string codex) {
       var listener=new TcpListener(IPAddress.Loopback,0);
@@ -73,12 +72,21 @@ namespace CodexRelay {
         throw new IOException("检测到其他程序的同名快捷方式，已停止安装。");
       }
       bool created=!File.Exists(file);
-      bool launch=!startup && Path.GetFileName(file)=="Codex + Relay.lnk";
-      link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":launch?"--launch":"";
-      link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";
-      link.Description=launch?"确认 Relay 就绪后启动 Codex":"Codex Relay";
-      try {link.Save();ShellIcons.Link(file,launch);}
+      link.TargetPath=exe;link.WorkingDirectory=root;link.Arguments=startup?"--startup":"";
+      link.IconLocation=Path.Combine(root,ShellIcons.FileName)+",0";link.Description="Codex Relay";
+      try {link.Save();ShellIcons.Link(file);}
       catch {if(created)File.Delete(file);throw;}
+    }
+    // Only v1.9.0 shipped a separate launch action. Do not remove a
+    // user-created link with the same name or a different command.
+    public static void RemoveLegacyLauncher(string folder,string root) {
+      string path=Path.Combine(folder,"Codex + Relay.lnk");
+      if(!File.Exists(path) || (File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)return;
+      dynamic shell=Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+      dynamic link=shell.CreateShortcut(path);
+      if(String.Equals((string)link.TargetPath,Path.Combine(root,"CodexRelay.exe"),StringComparison.OrdinalIgnoreCase) &&
+        (string)link.Arguments=="--launch" && (string)link.Description=="确认 Relay 就绪后启动 Codex")
+        File.Delete(path);
     }
     const string UninstallKey=@"Software\Microsoft\Windows\CurrentVersion\Uninstall\CodexRelay";
     static void RegisterRemoval() {
@@ -147,6 +155,7 @@ namespace CodexRelay {
       bool attached=Entry.SetRoute(original,cfg,true)!=original;
       bool offline=updateOnly && !attached;
       bool enable=!offline && !direct;
+      bool waitForDesktop=enable && !cfg.alwaysOn && Follow.Desktop()==0;
       if(direct && attached)throw new IOException("本机入口已接入，请先退出 Relay 后再选择直连安装。");
       if(!offline) {
         if(!String.Equals(path,Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
@@ -161,6 +170,7 @@ namespace CodexRelay {
         if(scan.custom && original!=next)
           throw new IOException("检测到其他模型入口，已保留原配置。");
         Entry.CheckLogin(cfg.executable);
+        if(waitForDesktop)next=Entry.SetRoute(original,cfg,true);
       }
       CheckIdle(cfg,previous);
       string priorVersion=null;
@@ -193,13 +203,12 @@ namespace CodexRelay {
             } else {File.Move(tmp,target);added.Add(target);}
           }finally {if(File.Exists(tmp))File.Delete(tmp);}
         }
-        if(enable)using(var tray=Start("--startup --installing")) {
+        if(enable && !waitForDesktop)using(var tray=Start("--startup --installing")) {
           for(int i=0;i<100 && !tray.HasExited && !Ready(Root,tray.Id,cfg);i++)Thread.Sleep(150);
           if(tray.HasExited || !Ready(Root,tray.Id,cfg))
             throw new IOException("本机入口未就绪，安装已回滚。请检查端口或安全软件。");
         }
-        // A direct upgrade may add the launcher but never re-enable startup.
-        for(int i=offline?2:0;i<Shortcuts.Length;i++) {
+        for(int i=0;!offline && i<Shortcuts.Length;i++) {
           bool existed=File.Exists(Shortcuts[i]);
           if(existed) {
             string backup=Shortcuts[i]+stamp+".old";
@@ -229,10 +238,14 @@ namespace CodexRelay {
         try {Local.Signal(".configure");} catch {}
       }
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
-      if(waiting) {
+      if(waitForDesktop)Follow.Arm(false,Root);
+      else if(waiting) {
         if(enable)Follow.Disable(Root);
         else if(!cfg.alwaysOn)Follow.Start(Root);
       }
+      if(priorVersion=="1.9.0")try {
+        RemoveLegacyLauncher(Environment.GetFolderPath(Environment.SpecialFolder.Programs),Root);
+      }catch { /* A locked legacy shortcut must not fail a completed update. */ }
     }
     public static void OpenPanel(){
       Process.Start(new ProcessStartInfo(Exe,"--panel"){UseShellExecute=false,WorkingDirectory=Root}).Dispose();

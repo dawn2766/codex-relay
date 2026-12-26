@@ -8,24 +8,22 @@ using System.Windows.Forms;
 using Microsoft.Win32;
 
 namespace CodexRelay {
-  enum StopReason { Disconnect, UserExit, NativeProvider, LoginChanged }
+  enum StopReason { Disconnect, UserExit, DesktopExit, NativeProvider, LoginChanged }
 
   sealed class Host : IDisposable {
     readonly Control dispatcher;
-    readonly Lifetime policy;
-    readonly double probeSeconds;
     readonly Func<bool> detect;
     readonly Func<string> findCodex;
     readonly int self=Process.GetCurrentProcess().Id;
     readonly Gateway gate;
-    readonly Notification changes,prepare;
+    readonly Notification changes;
     Settings cfg;
     Func<bool> connectEntry;
     Process child;
     State state=new State();
     int failures,revision;
     string pipe,proxy,published,resolvedCodex;
-    DateTime retry,heard,nextProbe,nextConfigCheck,nextLookup,stamp,launchUntil;
+    DateTime retry,heard,nextConfigCheck,nextLookup,stamp;
     bool closing,desktop,detached,waitingForInstall,locating;
     public bool Retiring {get;private set;}
     public bool Drained {get{return Retiring && !InUse;}}
@@ -51,9 +49,7 @@ namespace CodexRelay {
       return latest.alwaysOn==requested.alwaysOn && Entry.Endpoint(latest)==Entry.Endpoint(requested) &&
         String.Equals(Entry.PathFor(latest),Local.CodexConfig,StringComparison.OrdinalIgnoreCase) && Follow.Due(requested.alwaysOn);
     }
-    public Host(Control control,Func<bool> detector,int drainSeconds=2,double probeSeconds=2,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false) {
-      policy=new Lifetime(drainSeconds);
-      this.probeSeconds=probeSeconds;
+    public Host(Control control,Func<bool> detector,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false) {
       dispatcher=control;
       detect=detector;
       findCodex=lookup??Local.FindCodex;
@@ -79,21 +75,12 @@ namespace CodexRelay {
         if(!installing)throw new IOException("本机入口已移除。");
         detached=waitingForInstall=true;
       }
-      stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
-      gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>Tick(true))));
+      gate=new Gateway(cfg.port);
       changes=new Notification(".configure",()=>dispatcher.BeginInvoke(new Action(()=>{
         Reload();
-        if(!closing && child==null && !Retiring)Tick(true);
+        if(child==null)Tick();
       })));
-      prepare=new Notification(".prepare",()=>dispatcher.BeginInvoke(new Action(()=>{
-        if(closing || Retiring || !Follow.Busy(".launch"))return;
-        launchUntil=DateTime.UtcNow.AddSeconds(Launch.TimeoutSeconds);
-        // Require an acknowledgement from the current worker. Never infer
-        // readiness from a previous process's runtime.json or a port probe.
-        if(child==null)Tick(true);
-        else if(!waitingForInstall)Configure();
-      })));
-      try {Tick(connect || installing);}catch{Dispose();throw;}
+      try {Tick();}catch{Dispose();throw;}
     }
     public bool Suspend(StopReason reason=StopReason.Disconnect) {
       if(Retiring)return true;
@@ -150,8 +137,7 @@ namespace CodexRelay {
     }
     void Publish(bool force=true) {
       if(closing)return;
-      string phase=Retiring?"draining":state.ready?(desktop||cfg.alwaysOn?"running":gate.Connections>0?"serving":"cooldown"):
-        child!=null?"starting":failures>0?"retry":"sleep";
+      string phase=Retiring?"draining":state.ready?"running":child!=null?"starting":"retry";
       if(!force && published!=null && state.phase==phase && state.desktop==desktop && state.detached==detached)return;
       // state.mode is the worker's acknowledgement, not the requested setting.
       state.controller=self;state.listening=!Retiring;state.desktop=desktop;
@@ -207,14 +193,12 @@ namespace CodexRelay {
     public void Refresh() {
       if(Retiring)return;
       Reload();
-      if(child==null)Tick(true); else Write(new {command="refresh"});
+      if(child==null)Tick(); else Write(new {command="refresh"});
     }
     void StopWorker() {
       gate.Target=null;
       var proc=child;
       child=null;
-      // Keep only the last known availability flags while idle. A new worker
-      // reloads credentials and verifies the active account before dispatch.
       state.ready=false;state.pid=0;state.paused=null;state.mode=null;state.quota=null;
       if(proc!=null) {
         try {
@@ -265,11 +249,6 @@ namespace CodexRelay {
               }
               if(gate.Target==null)gate.Target=new WorkerLink(pipe,proc.Id);
               Publish();
-              if(launchUntil>heard && state.CanSelect() && state.mode==cfg.mode &&
-                  stamp==File.GetLastWriteTimeUtc(Local.CodexConfig) && Entry.Owned(cfg)) {
-                launchUntil=DateTime.MinValue;
-                Local.Signal(".launchReady");
-              }
             }catch{}
           }));}catch{}
         };
@@ -278,32 +257,19 @@ namespace CodexRelay {
         Configure();
       }catch {StopWorker();}
     }
-    public void Tick(bool manual) {
+    public void Tick() {
       if(closing)return;
       if(Retiring){Publish(false);return;}
       var now=DateTime.UtcNow;
-      if(now>=nextProbe || (manual && !desktop && child==null)) {
-        try {desktop=detect();}catch{}
-        if(waitingForInstall && connectEntry==null)try {
-          if(Entry.Owned(cfg)) {
-            waitingForInstall=false;
-            detached=false;Configure();Publish();
-          }
-        }catch{}
-        nextProbe=now.AddSeconds(desktop || child!=null?Math.Min(0.5,probeSeconds):probeSeconds);
-      }
-      // Keep the same socket and TOML entry between desktop sessions. A
-      // connection wakes the worker even before the desktop probe fires.
-      // A changed provider must also be noticed while the worker sleeps.
-      if(child==null && now>=nextConfigCheck) {
-        nextConfigCheck=now.AddSeconds(4);
-        if(stamp!=File.GetLastWriteTimeUtc(Local.CodexConfig))manual=true;
-      }
-      bool need=policy.Need(now,desktop,cfg.alwaysOn,gate.Connections,
-        manual || waitingForInstall || launchUntil>now);
-      if(child!=null && (!need || child.HasExited || ((now-heard).TotalSeconds>45 && gate.Connections==0)))StopWorker();
-      if(!need) {failures=0;retry=DateTime.MinValue;}
-      else if(child==null && now>=retry) {
+      try {desktop=detect();}catch{}
+      if(waitingForInstall && connectEntry==null)try {
+        if(Entry.Owned(cfg)) {
+          waitingForInstall=false;
+          detached=false;Configure();Publish();
+        }
+      }catch{}
+      if(child!=null && (child.HasExited || ((now-heard).TotalSeconds>45 && gate.Connections==0)))StopWorker();
+      if(child==null && now>=retry) {
         if(failures>=3) {
           try {
             if(waitingForInstall)BeginDrain();else Suspend();
@@ -326,7 +292,7 @@ namespace CodexRelay {
       Publish(false);
     }
     public void Dispose() {
-      closing=true;prepare.Dispose();changes.Dispose();gate.Dispose();StopWorker();
+      closing=true;changes.Dispose();gate.Dispose();StopWorker();
       try {File.Delete(Local.Status);Local.Signal(".published");} catch {}
     }
   }
@@ -401,7 +367,6 @@ namespace CodexRelay {
       menu.Items.Add("退出 Relay 并恢复直连",null,(s,e)=>Retire(host,true));
     }
     [STAThread] static void Main(string[] args) {
-      if(args.Contains("--launch")){Launch.Run();return;}
       if(args.Contains("--detach") || args.Contains("--stop")) {
         try {Follow.Disable(Local.Root);Entry.Detach(Local.Read<Settings>(Local.Config));Local.Signal(".closePanel");Local.Signal(".retire");}
         catch {Environment.ExitCode=2;}
@@ -436,10 +401,12 @@ namespace CodexRelay {
           var cfg=Local.Load();
           bool owned=Entry.Owned(cfg);
           if(owned && String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase)) {
-            Discovery scan=null;
-            try {scan=Local.Scan(cfg.node,Local.Root);}
+            // Recover an orphaned endpoint at login without loading the
+            // provider catalogue or starting a worker before the desktop.
+            bool detach=!cfg.alwaysOn && Follow.Desktop()==0;
+            if(!detach)try {detach=!Local.Scan(cfg.node,Local.Root).official;}
             catch(IOException) { /* The worker will retry an unreadable config. */ }
-            if(scan!=null && !scan.official) {
+            if(detach) {
               if(Entry.Detach(cfg) && !cfg.alwaysOn)Follow.Arm(false);
               owned=false;
             }
@@ -484,9 +451,9 @@ namespace CodexRelay {
           using(var timer=new System.Windows.Forms.Timer{Interval=500}) {
             var handle=control.Handle;
             using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming)) {
-              tray.Visible=host.Current.desktop || host.Config.alwaysOn || !startup;
+              tray.Visible=true;
               var alerts=new QuotaAlerts();
-              bool seen=host.Current.desktop;
+              var absent=new Stopwatch();
               menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
               // Load WPF only on intent. Hidden windows release themselves
               // after a short idle period and never run the gateway.
@@ -507,18 +474,19 @@ namespace CodexRelay {
                 else if(pause.WaitOne(0))Retire(host,false);
                 if(official.WaitOne(0))ChangeMode(host,"official");
                 if(refresh.WaitOne(0))host.Refresh();
-                host.Tick(false);
-                if(host.Drained){Application.ExitThread();return;}
-                if(host.Current.desktop || host.Config.alwaysOn) {
-                  tray.Visible=true;
-                  seen=true;
-                } else if(host.Current.phase=="sleep") {
-                  tray.Visible=false;
-                  if(seen){seen=false;Local.Signal(".closePanel");}
+                host.Tick();
+                if(host.Config.alwaysOn || host.Detached || host.Current.desktop || Follow.Busy(".Setup"))absent.Reset();
+                else if(!absent.IsRunning)absent.Start();
+                else if(absent.ElapsedMilliseconds>=1500 && Follow.Desktop()==0) {
+                  // Tolerate a quick app restart. Stop accepting new requests
+                  // before waiting for the last active response to complete.
+                  try {host.Suspend(StopReason.DesktopExit);Local.Signal(".closePanel");}
+                  catch {absent.Restart();}
                 }
+                if(host.Drained){Application.ExitThread();return;}
                 string warning=alerts.Update(host.Current,host.Config,Local.Now);
                 if(warning!=null)try {tray.ShowBalloonTip(9000,"Codex Relay · 额度提醒",warning,ToolTipIcon.Warning);}catch {}
-                string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.phase=="sleep"?"待机":host.Current.ready?
+                string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.ready?
                   (host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
                 if(tray.Text!=tip)tray.Text=tip;
               };

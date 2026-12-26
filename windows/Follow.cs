@@ -135,24 +135,24 @@ namespace CodexRelay {
               if(skip<0)return; // Windows startup handles resident mode.
             }
             long current=Desktop();
-            // Zero means the last session ended with follow enabled. Prepare
-            // the socket at logon, before a desktop or its first thread exists.
-            // A manual pause must wait for a different desktop.
-            if(current==0?skip!=0:current==skip)continue;
+            if(current==0 || current==skip)continue;
             var stamp=File.GetLastWriteTimeUtc(path);
             if(checkedDesktop==current && checkedFile==stamp) {
               if(DateTime.UtcNow<retry)continue;
             } else failures=0;
             if(Busy("") || Busy(".Setup"))continue;
-            // Editors and Codex can replace the file in several writes.
-            if(stop.WaitOne(200))return;
+            // Only debounce an actual edit. A stable configuration can be
+            // checked immediately on process detection. The controller still
+            // validates the latest provider, login and file before committing.
+            var quiet=(DateTime.UtcNow-stamp).TotalMilliseconds;
+            if(quiet>=0 && quiet<200 && stop.WaitOne(200-(int)quiet))return;
             if(stamp!=File.GetLastWriteTimeUtc(path) || !Pending(Root) || Busy(".Setup"))continue;
             checkedDesktop=current;checkedFile=stamp;
             int result=TryConnect(stop);
             if(result==-1)return;
             // No polling of login or quota on a native provider. A slow
             // login, locked config or busy port gets a bounded backoff.
-            if(current==0 || result==WaitForProvider)retry=DateTime.MaxValue;
+            if(result==WaitForProvider)retry=DateTime.MaxValue;
             else {
               failures++;
               retry=DateTime.UtcNow.AddSeconds(failures==1?3:failures==2?15:60);
@@ -165,16 +165,14 @@ namespace CodexRelay {
     public static bool Paused() {
       if(!Pending(Root))return false;
       long skip=Skip();
-      if(skip<=0)return false;
-      long desktop=Desktop();
-      return desktop==0 || skip==desktop;
+      return skip>0 && skip==Desktop();
     }
     public static bool Due(bool resident) {
       if(!Pending(Root))return false;
       long skip=Skip();
       if(resident)return skip==-1;
       long current=Desktop();
-      return skip>=0 && (current==0 ? skip==0 || Busy(".launch") : current!=skip);
+      return skip>=0 && current!=0 && current!=skip;
     }
     public static void OnNextLogin(bool resident) {
       // No process launch while Windows is ending the session.
@@ -192,13 +190,11 @@ namespace CodexRelay {
       Process.Start(new ProcessStartInfo(Path.Combine(root,Watcher)){WorkingDirectory=root,
         UseShellExecute=false,CreateNoWindow=true}).Dispose();
     }
-    public static void Arm(bool skipCurrent) {
-      string file=Path.Combine(Root,Marker);
-      long skip=skipCurrent?Desktop():0;
-      // A manual exit while the desktop is absent must not immediately
-      // start the controller we just stopped.
-      Local.Atomic(file,(skipCurrent && skip==0?long.MaxValue:skip).ToString());
-      try {Start(Root);} catch {File.Delete(file);throw;}
+    public static void Arm(bool skipCurrent,string root=null) {
+      root=root??Root;
+      string file=Path.Combine(root,Marker);
+      Local.Atomic(file,(skipCurrent?Desktop():0).ToString());
+      try {Start(root);} catch {File.Delete(file);throw;}
     }
     public static void Disable(string root) {
       File.Delete(Path.Combine(root,Marker));

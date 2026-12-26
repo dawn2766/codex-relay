@@ -19,7 +19,7 @@ namespace CodexRelay {
       var t=Stopwatch.StartNew();
       while(!condition()) {
         if(t.ElapsedMilliseconds>max)throw new Exception("Timeout, "+host.Current.phase+" connections="+host.InUse+" listening="+Listening());
-        host.Tick(false);Application.DoEvents();Thread.Sleep(20);
+        host.Tick();Application.DoEvents();Thread.Sleep(20);
       }
     }
     static void Delay(int ms) {var t=Stopwatch.StartNew();Wait(()=>t.ElapsedMilliseconds>=ms,ms+1000);}
@@ -82,15 +82,15 @@ namespace CodexRelay {
           ModeTest.Run(true,true);
           return 0;
         }
-        bool desktop=false;
+        bool desktop=true;
         var initial=Local.Load();
         initial.configPath=Local.CodexConfig;
         Local.Atomic(Local.Config,Local.Serialize(initial));
         Local.Atomic(Local.CodexConfig,Entry.SetRoute("",initial,false));
         using(var control=new Control()) {
           var handle=control.Handle;
-          using(host=new Host(control,()=>desktop,1,0.05)) {
-            Check(host.Current.pid==0 && host.Current.phase=="sleep","launch without a worker");
+          using(host=new Host(control,()=>desktop)) {
+            Check(host.Current.desktop && host.Current.listening,"desktop launch opens the listener");
             var timer=Stopwatch.StartNew();
             var first=Array.ConvertAll(new int[8],unused=>Probe());
             Wait(()=>Array.TrueForAll(first,t=>t.IsCompleted));
@@ -109,35 +109,15 @@ namespace CodexRelay {
             Local.Atomic(Local.Config,Local.Serialize(host.Config));host.Reload();
             Wait(()=>host.Current.quota.reason==null);
             Check(host.Current.pid==pid,"reserve can be disabled without restarting");
-            using(var held=new TcpClient("127.0.0.1",host.Config.port)){
-              Delay(1450);
-              Check(host.Current.pid==pid && host.Current.ready,"held connection delays worker exit");
-            }
-            Wait(()=>host.Current.pid==0);
-            Check(host.Current.phase=="sleep","worker exits after idle grace");
-            desktop=true;
-            Wait(()=>host.Current.ready);
-            pid=host.Current.pid;
-            Check(pid!=0,"desktop prewarms worker");
-            desktop=false;Delay(275);desktop=true;Delay(1200);
-            Check(pid==host.Current.pid,"desktop restart during grace reuses worker");
             var p=Process.GetProcessById(pid);
             if(p.MainModule.FileName!=host.Config.node)throw new Exception("Not the test worker");
             p.Kill();
-            Wait(()=>host.Current.ready && host.Current.pid!=pid);
+            Wait(()=>host.Current.CanSelect() && host.Current.pid!=pid);
             var second=Probe();Wait(()=>second.IsCompleted);
             Check(second.Result.Contains("404 Not Found"),"automatic recovery on same port");
-            desktop=false;
-            host.Config.alwaysOn=true;
-            Delay(1400);
-            Check(host.Current.ready,"always-on mode");
-            host.Config.alwaysOn=false;
-            Wait(()=>host.Current.pid==0);
-            Check(host.Current.phase=="sleep","follow mode restored");
-            Local.Atomic(Local.CodexConfig,Entry.SetRoute("",host.Config,false));
             Local.SelectMode("official");
             Wait(()=>host.Current.CanSelect() && host.Current.mode=="official");
-            Check(host.Current.ready,"a mode selection wakes a previously verified idle worker");
+            Check(host.Current.revision>0,"worker acknowledges the current configuration");
             Local.SelectMode("auto");
             Wait(()=>host.Current.mode=="auto");
             var cfg=host.Config;
@@ -145,7 +125,6 @@ namespace CodexRelay {
             Local.Atomic(Local.Config,Local.Serialize(cfg));
             string fixture="model_provider = 'openai'\r\n# user setting\r\n";
             Local.Atomic(Local.CodexConfig,Entry.SetRoute(fixture,cfg,false));
-            desktop=true;
             host.Refresh();
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
             Delay(120);
@@ -179,7 +158,7 @@ namespace CodexRelay {
             Follow.Disable(Local.Root);
           }
           Local.Atomic(Local.Config,Local.Serialize(initial));
-          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
+          using(host=new Host(control,()=>desktop,connect:true)) {
             Check(!Entry.Owned(initial),"no change to config before worker readiness");
             Local.Atomic(Local.CodexConfig,"# concurrent edit\n");
             Wait(()=>host.Drained);
@@ -195,7 +174,7 @@ namespace CodexRelay {
             string edited=(change=="provider"?"model_provider = 'north'\n":original)+"# saved by Codex\n";
             Local.Atomic(Local.CodexConfig,original);
             Follow.OnNextLogin(true);
-            using(host=new Host(control,()=>desktop,1,0.05,connect:true,resuming:true)) {
+            using(host=new Host(control,()=>desktop,connect:true,resuming:true)) {
               Local.Atomic(Local.CodexConfig,edited);
               if(change=="login")File.WriteAllText(api,"");
               if(change=="cancel")Follow.Disable(Local.Root);
@@ -212,7 +191,7 @@ namespace CodexRelay {
           }
           Local.Atomic(Local.Config,Local.Serialize(initial));
           Local.Atomic(Local.CodexConfig,"model_provider = 'openai'\n");
-          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
+          using(host=new Host(control,()=>desktop,connect:true)) {
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
             Check(!host.Detached && Entry.Owned(host.Config),"explicit connection after validated login");
             File.WriteAllText(api,"");
@@ -227,7 +206,7 @@ namespace CodexRelay {
           try {using(new Host(control,()=>desktop,connect:true)){} }catch(IOException){blocked=true;}
           Check(blocked && !Entry.Owned(initial) && !Listening(),"unverified login cannot start a gateway or re-enable subscription");
           File.Delete(api);
-          using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
+          using(host=new Host(control,()=>desktop,connect:true)) {
             Wait(()=>host.Current.login=="chatgpt");
             Check(Entry.Owned(host.Config),"manual reconnect after ChatGPT sign-in");
             var worker=host.Current.pid;

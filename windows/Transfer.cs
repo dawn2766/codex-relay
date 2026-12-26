@@ -15,7 +15,7 @@ namespace CodexRelay {
     readonly StackPanel sites=new StackPanel();
     readonly CheckBox automatic=Check("初始模式使用「自动选择」，取消勾选则使用「仅官方」",true);
     readonly TextBlock note=Paragraph("");
-    readonly CheckBox follow=Check("跟随 Codex，退出后保留本机入口，转发进程按需唤醒",true);
+    readonly CheckBox follow=Check("跟随 Codex 启停，退出后释放端口，只保留启动助手",true);
     Payload payload;
     Settings config;
     string previous;
@@ -79,7 +79,7 @@ namespace CodexRelay {
       ((TextBlock)((StackPanel)action.Content).Children[0]).Text=previous==""?
         (direct?"仅安装":"安装并接入"):(direct?"更新并保留直连":"更新并接入");
       note.Text=direct?"保留 Codex 当前连接和跟随设置。可在 Relay 面板开启跟随，切回 OpenAI 并使用 ChatGPT 登录后自动接入。":
-        "网关会处理模型请求和认证头。从开始菜单「Codex + Relay」启动，可先确认网关就绪。";
+        "三种模式共用本机网关，随时可在原对话切换。网关将处理模型请求及认证头。";
       if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp),0,9));
       else if(!owned && data.custom)sites.Children.Add(Gap(Paragraph("检测到其他模型入口，将保留现有配置。"),0,9));
       foreach(var entry in data.sites) {

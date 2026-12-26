@@ -4,7 +4,6 @@ $exe = Join-Path $relayHome 'CodexRelay.exe'
 $settingsPath = Join-Path $relayHome 'settings.json'
 $links = @(
   (Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex Relay.lnk'),
-  (Join-Path ([Environment]::GetFolderPath('Programs')) 'Codex + Relay.lnk'),
   (Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Relay.lnk')
 )
 function Get-RelayProcess {
