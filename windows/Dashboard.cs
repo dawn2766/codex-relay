@@ -49,7 +49,6 @@ namespace CodexRelay {
       Closed+=(s,e)=>priority.Finish(false);
       follow=Btn("",ToggleFollow,"Transparent");
       follow.Padding=new Thickness(0);
-      follow.ToolTip="开启后随桌面应用启动。退出 30 秒且没有连接时休眠。关闭后服务始终运行。";
       close=(Button)Tools.Children[1];
       quit=Btn("退出 Relay",Quit,White,Ink,"exit");
       Tools.Children.Insert(0,Gap(quit,0,0,9,0));
@@ -80,7 +79,7 @@ namespace CodexRelay {
       routes.Children.Add(Btn("仅官方",()=>ChangeMode("official")));
       routes.Children.Add(Btn("固定站点",Choose));
       routing.Children.Add(Gap(Box(routes,Pale,4,11,Pale),0,13));
-      routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留设置",ChangeReserve,Pale,Ink,"gear")),0,9));
+      routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留与提醒",ChangeReserve,Pale,Ink,"gear")),0,9));
       routing.Children.Add(warning);
       routingCard=Box(routing);
       Body.Children.Add(Gap(routingCard,0,14));
@@ -110,12 +109,13 @@ namespace CodexRelay {
     bool Direct {get{return state==null || state.detached || state.external || state.login=="api" || state.login=="signedOut";}}
     void Quit() {
       if(Direct && !Local.Running()){Close();return;}
-      if(MessageBox.Show(this,Local.ExitHelp,Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
-      if(!Local.Signal(".retire"))Refresh(true);
+      if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
+      if(!Local.Signal(".pause"))Refresh(true);
     }
     async void Enable() {
       if(connecting || !Direct || Local.Running())return;
-      if(MessageBox.Show(this,"启用后，本机网关将处理 Codex 的模型请求及认证头。按当前设置切换至备用站点时，该站将收到推理上下文并单独计费。\n\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
+      if(MessageBox.Show(this,"启用后，本机网关将处理 Codex 的模型请求及认证头。按当前设置切换至备用站点时，该站将收到推理上下文并单独计费。\n\n"+
+         (cfg.alwaysOn?"网关将持续运行，直到手动退出。":"Relay 将跟随 Codex 启动和退出。等待启动时仅保留轻量助手。")+"\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
          Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
       connecting=true;Body.IsEnabled=false;
       Render(cfg,state);
@@ -166,7 +166,10 @@ namespace CodexRelay {
       if(preview!=null)catalog=preview;
       bool direct=Direct;
       directCard.Visibility=direct?Visibility.Visible:Visibility.Collapsed;
-      follow.Visibility=subscription.Visibility=routingCard.Visibility=bottom.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
+      subscription.Visibility=routingCard.Visibility=bottom.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
+      bool pending=direct && !connecting && !cfg.alwaysOn && Follow.Pending(Local.Root);
+      follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
+      follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启后随 Codex 启动和退出。关闭跟随后，网关持续运行，直到手动退出。";
       close.ToolTip=direct?"关闭并退出 Relay":"关闭面板，保留托盘服务";
       quit.ToolTip=direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
@@ -178,6 +181,7 @@ namespace CodexRelay {
           catalog==null?"正在检查站点关联，不会读取订阅额度。":
           !catalog.official?"当前由 Codex 直接连接服务商。若希望在对话中切换站点，请在 Codex 选择 OpenAI 并使用 ChatGPT 登录，接入 Relay 后再开始对话。":
           catalog.custom?"Codex 已配置其他模型入口。Relay 会保留该入口。":
+          pending?"当前保持直连。下次启动 Codex 时将自动接入 Relay。关闭「跟随 Codex」可取消，也可现在手动接入。":
           "使用 ChatGPT 登录后即可接入。三种模式共用同一个入口，建议在开始新对话前接入。";
         enable.Visibility=!draining && catalog!=null && catalog.official && !catalog.custom?Visibility.Visible:Visibility.Collapsed;
         enable.IsEnabled=!connecting && !scanning;
@@ -320,13 +324,18 @@ namespace CodexRelay {
       try {Local.Change(edit,Direct);Refresh(true);}
       catch {Warn("设置未保存。请核对站点地址、名称及文件权限。");}
     }
-    void ToggleFollow(){Save(c=>c.alwaysOn=!c.alwaysOn);}
+    void ToggleFollow(){
+      if(Direct) {
+        try {Follow.Disable(Local.Root);Refresh(true);}
+        catch {Warn("无法取消自动启动，请稍后重试。");}
+      } else Save(c=>c.alwaysOn=!c.alwaysOn);
+    }
     static string ShowReserve(int value){return value==0?"关闭":value+"%";}
     void ChangeReserve() {
       var dialog=new ReserveDialog(cfg);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
-      Save(c=>{c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;c.strictReserve=dialog.Strict;});
+      Save(c=>{c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;c.strictReserve=dialog.Strict;c.quotaAlerts=dialog.Alerts;});
       Local.Signal(".refresh");
     }
     // This single writer serializes clicks. While a save is pending, replace

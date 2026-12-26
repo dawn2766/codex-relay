@@ -60,6 +60,7 @@ namespace CodexRelay {
     public string node,executable,prefix,mode,configPath;
     public int port;
     public bool alwaysOn,strictReserve;
+    public bool quotaAlerts=true;
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
@@ -99,6 +100,59 @@ namespace CodexRelay {
     public Pause[] paused;
     public bool CanSelect() {return (ready || phase=="sleep") && !detached && !external && !unavailable && login=="chatgpt";}
   }
+  // Keep notifications local to this tray session. A poll, mode change or
+  // brief loss of readings must not restart an ongoing warning.
+  sealed class QuotaAlerts {
+    long fiveHour,week,scopedUntil;
+    bool exhausted,scopedExhausted;
+    static bool Fresh(Quota q,long now) {
+      return q.windows!=null && q.updated>0 && q.updated<=now && now-q.updated<180;
+    }
+    static string CheckWindow(Quota q,long now,int minutes,int reserve,ref long warnedUntil) {
+      if(reserve==0){warnedUntil=0;return null;}
+      if(!Fresh(q,now))return null;
+      var w=Array.Find(q.windows,p=>p!=null && p.mins==minutes);
+      if(w==null || !(w.used>=0 && w.used<=100) || (w.reset!=0 && w.reset<=now))return null;
+      if(100-w.used>reserve){warnedUntil=0;return null;}
+      if(q.scoped || q.until<=now)return null;
+      // Use the worker's per-window freshness decision. A fresh five-hour
+      // reading alone must never revive an old weekly percentage.
+      if(q.reason!="exhausted" && (q.reason!="reserve" || q.triggered==null || !q.triggered.Contains(minutes)))return null;
+      bool repeat=warnedUntil>now;
+      warnedUntil=w.reset!=0?w.reset:long.MaxValue;
+      if(repeat || q.reason=="exhausted")return null;
+      return (minutes==300?"5 小时":"每周")+"额度剩余 "+(100-w.used).ToString("0.##")+"%";
+    }
+    public string Update(State state,Settings cfg,long now) {
+      if(!cfg.quotaAlerts || state==null || !state.ready || !state.CanSelect() || state.mode!=cfg.mode || state.quota==null)return null;
+      var q=state.quota;
+      var five=CheckWindow(q,now,300,cfg.fiveHourReserve,ref fiveHour);
+      var weekly=CheckWindow(q,now,10080,cfg.weekReserve,ref week);
+      string message;
+      if(q.scoped && q.until>now && (q.reason=="reserve" || q.reason=="exhausted")) {
+        bool spent=q.reason=="exhausted";
+        bool repeat=now<scopedUntil && (!spent || scopedExhausted);
+        scopedUntil=q.until;
+        scopedExhausted=spent;
+        if(repeat)return null;
+        message=spent?"当前模型的官方额度已用尽。":"当前模型的官方额度已到预留线。";
+      } else if(q.reason=="exhausted" && q.until>now) {
+        if(exhausted)return null;
+        exhausted=true;
+        message="官方订阅额度已用尽。";
+      } else {
+        if(exhausted && Fresh(q,now) &&
+           q.windows.Any(w=>w!=null && w.used>=0 && w.used<100 && (w.reset==0 || w.reset>now)))
+          exhausted=false;
+        if(five==null && weekly==null)return null;
+        message=(five!=null && weekly!=null?five+"，"+weekly:five??weekly)+"，已到预留线。";
+      }
+      if(state.mode=="official")return message+"当前仅使用官方订阅。";
+      if(state.mode!="auto")return message+"当前已固定备用站点。";
+      if(state.usable!=null && state.usable.Length>0)return message+"自动模式将尝试备用 API，按站点计费。";
+      return message+(cfg.strictReserve?"缺少备用密钥，已暂停推理。":"缺少备用密钥，仍使用官方订阅。");
+    }
+  }
   public class Discovery {
     public List<Site> sites;
     public string provider;
@@ -121,16 +175,15 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.5.0";
-    public const string ExitHelp="退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。若在 Codex 中更换过服务商，请使用原服务商继续，或从历史对话分支。\n\n站点和密钥会保留。再次启用网关需手动确认。";
+    public const string Version="1.6.0";
+    public static string ExitHelp(bool follow) {
+      return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。站点和密钥会保留。\n\n"+
+        (follow?"下次启动 Codex 时将自动接入。若要长期停用，请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
+    }
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");
-#if RELAY_TEST
-    public static readonly string Scope=@"Local\CodexRelay.Test."+Path.GetFileName(Root.TrimEnd('\\'));
-#else
-    public static readonly string Scope=@"Local\CodexRelay."+System.Security.Principal.WindowsIdentity.GetCurrent().User.Value;
-#endif
+    public static readonly string Scope=Follow.Scope;
     public static string CodexConfig {
       get {
         string dir=Environment.GetEnvironmentVariable("CODEX_HOME");

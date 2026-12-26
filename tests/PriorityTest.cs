@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Interop;
 using System.Windows.Media;
 
 namespace CodexRelay {
@@ -11,8 +12,36 @@ namespace CodexRelay {
       if(!ok)throw new Exception(name);
       Console.WriteLine("OK  "+name);
     }
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    static extern IntPtr SendMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
+    static void CheckCaption(bool small) {
+      const int HTCLIENT=1,HTCAPTION=2;
+      var panel=new Ui("Codex Relay",small?490:660,small){ShowInTaskbar=false,ShowActivated=false,
+        WindowStartupLocation=WindowStartupLocation.Manual,Left=-5000,Top=-5000};
+      var tools=(StackPanel)panel.Header.Children[1];
+      if(!small)tools.Children.Insert(0,Ui.Gap(Ui.Btn("Exit",()=>{}),0,0,10));
+      panel.Body.Children.Add(new TextBox{Text="input"});
+      panel.Show();
+      try {
+        panel.UpdateLayout();
+        var handle=new WindowInteropHelper(panel).Handle;
+        Func<Point,int> hit=point=>{
+          int x=(int)Math.Round(point.X),y=(int)Math.Round(point.Y);
+          return SendMessage(handle,0x84,IntPtr.Zero,new IntPtr((y<<16)|(x&65535))).ToInt32(); // WM_NCHITTEST
+        };
+        Func<FrameworkElement,int> center=element=>hit(element.PointToScreen(new Point(element.ActualWidth/2,element.ActualHeight/2)));
+        Check(hit(panel.PointToScreen(new Point(panel.ActualWidth/2,6)))==HTCAPTION &&
+          center(panel.Header)==HTCAPTION && center(panel.Heading)==HTCAPTION &&
+          (small || center((Image)((StackPanel)panel.Header.Children[0]).Children[0])==HTCAPTION),
+          (small?"dialog":"dashboard")+" title, icon and blank top strip use native drag");
+        Check(tools.Children.Cast<Button>().All(b=>center(b)==HTCLIENT) && center(panel.Body)==HTCLIENT,
+          "title buttons and editor stay interactive");
+      } finally {panel.Close();}
+    }
     [STAThread] static int Main() {
       try {
+        CheckCaption(false);
+        CheckCaption(true);
         const string endpoint="https://north.example.org/v1";
         var original=new Site{baseUrl=endpoint};
         original.Protect("fixture");

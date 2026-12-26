@@ -8,7 +8,7 @@ $wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
 $arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
   "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
   "/resource:$root\assets\relay.png,Mark.png")
-foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard') {
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow') {
   $arguments+=Join-Path $root "windows\$class.cs"
 }
 $exe=Join-Path $base 'TestHost.exe'
@@ -60,6 +60,7 @@ $file=Join-Path $base 'config.toml'
 $status=Join-Path $base 'runtime.json'
 $settings=Join-Path $base 'settings.json'
 $cfg.configPath=$file
+$cfg.quotaAlerts=$false
 [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json))
 $foreign="model_provider = 'north'"+[Environment]::NewLine
 [IO.File]::WriteAllText($file,$foreign)
@@ -95,4 +96,100 @@ try {
 } finally {
   if(!$controller.HasExited){$controller.Kill();[void]$controller.WaitForExit(3500)}
   $controller.Dispose()
+}
+
+# Two independent executable paths, the same desktop detection and wait
+# process as the release. Never match or terminate the user's desktop.
+$fixture=Join-Path $base 'RelayFixture.exe'
+$watch=Join-Path $base 'RelayWatch.exe'
+$marker=Join-Path $base 'follow-next'
+$stub=Join-Path $base 'Fixture.cs'
+[IO.File]::WriteAllText($stub,'class Fixture { static void Main() { System.Threading.Thread.Sleep(70000); } }')
+& $compiler /nologo /target:winexe "/out:$fixture" $stub
+if($LASTEXITCODE){throw 'Fixture compilation failed'}
+& $compiler /nologo /target:winexe /define:WATCHER,RELAY_TEST "/out:$watch" (Join-Path $root 'windows\Follow.cs')
+if($LASTEXITCODE){throw 'Watcher compilation failed'}
+function Get-TestRelayProcess([string]$File) {
+  Get-Process -Name ([IO.Path]::GetFileNameWithoutExtension($File)) -ErrorAction SilentlyContinue |
+    Where-Object {$_.Path -eq $File}
+}
+function Wait-TestState([scriptblock]$Predicate,[string]$Label) {
+  $time=[Diagnostics.Stopwatch]::StartNew()
+  do {
+    try {if (& $Predicate) {"OK  $Label ($($time.ElapsedMilliseconds) ms)";return}} catch [IO.IOException] {}
+    Start-Sleep -Milliseconds 60
+  }while($time.ElapsedMilliseconds -lt 10000)
+  throw "Timeout waiting for $Label"
+}
+function Test-Connected {
+  if(!(Test-Path -LiteralPath $status)){return $false}
+  $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+  try {$info=([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
+  return $info.ready -and $info.login -eq 'chatgpt' -and !$info.detached -and
+    [IO.File]::ReadAllText($file).StartsWith('openai_base_url') -and !(Get-TestRelayProcess $watch)
+}
+function Test-Waiting {
+  return (Test-Path -LiteralPath $marker) -and (Get-TestRelayProcess $watch) -and !(Get-TestRelayProcess $app) -and
+    !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $original -and
+    !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
+}
+function Start-TestDesktop {
+  Start-Process -FilePath $fixture -WorkingDirectory $base -WindowStyle Hidden -PassThru
+}
+function Invoke-TestRelay([string]$Argument) {
+  $proc=Start-Process -FilePath $app -ArgumentList $Argument -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  if(!$proc.WaitForExit(5000) -or $proc.ExitCode -ne 0){throw "Failed $Argument"}
+  $proc.Dispose()
+}
+try {
+  $desktop=Start-TestDesktop
+  Invoke-TestRelay '--follow-next'
+  Wait-TestState {Test-Waiting} 'explicit follow waits without opening a socket or taking over this desktop'
+  Start-Sleep -Milliseconds 1300
+  if(!(Test-Waiting)){throw 'Current desktop was reattached'}
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  $desktop=Start-TestDesktop
+  Wait-TestState {Test-Connected} 'new desktop starts the tray, gateway and worker'
+  $controller=Get-TestRelayProcess $app
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Start-Sleep -Milliseconds 1200
+  $desktop=Start-TestDesktop
+  Start-Sleep -Milliseconds 2000
+  if($controller.HasExited -or !(Test-Connected)){throw 'Quick desktop restart interrupted the gateway'}
+  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
+  try {[void]$event.Set()}finally{$event.Dispose()}
+  Wait-TestState {Test-Waiting} 'quit with follow restores direct and stops the running relay'
+  Start-Sleep -Milliseconds 1400
+  if(!(Test-Waiting)){throw 'Manual quit was undone'}
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  $desktop=Start-TestDesktop
+  Wait-TestState {Test-Connected} 'restarting after manual quit reconnects automatically'
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {Test-Waiting} 'desktop exit closes gateway, worker and tray and restores config'
+  $watcher=Get-TestRelayProcess $watch
+  $watcher.Kill();[void]$watcher.WaitForExit(2500)
+  Invoke-TestRelay '--startup'
+  Wait-TestState {Test-Waiting} 'Windows login resumes an armed watcher without starting the gateway'
+  [IO.File]::WriteAllText($file,$foreign)
+  $before=[IO.File]::ReadAllText($log)
+  $desktop=Start-TestDesktop
+  Wait-TestState {!(Test-Path -LiteralPath $marker) -and !(Get-TestRelayProcess $watch) -and !(Get-TestRelayProcess $app)} 'native provider prevents automatic attachment'
+  if([IO.File]::ReadAllText($file) -cne $foreign -or [IO.File]::ReadAllText($log) -cne $before){throw 'Native provider was touched'}
+  [IO.File]::WriteAllText($file,$original)
+  Invoke-TestRelay '--follow-next'
+  Invoke-TestRelay '--detach'
+  Wait-TestState {!(Test-Path -LiteralPath $marker) -and !(Get-TestRelayProcess $watch)} 'permanent disconnect also stops waiting'
+  # A damaged installation must still restore the original endpoint.
+  [IO.File]::Move($watch,$watch+'.missing')
+  $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  Wait-TestState {Test-Connected} 'explicit connection works without a wait helper'
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $status) -and
+    !(Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($file) -ceq $original} 'missing wait helper does not block direct recovery'
+}finally{
+  foreach($path in @($fixture,$watch,$app)){
+    foreach($process in (Get-TestRelayProcess $path)) {
+      if(!$process.HasExited){$process.Kill();[void]$process.WaitForExit(2500)}
+    }
+  }
 }

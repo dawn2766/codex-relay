@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
@@ -8,7 +7,6 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Markup;
-using System.Windows.Shapes;
 using System.Windows.Interop;
 using System.Windows.Shell;
 
@@ -73,8 +71,9 @@ namespace CodexRelay {
       WindowStyle=WindowStyle.None;
       ResizeMode=ResizeMode.CanMinimize;
       Background=B(Pale);
-      WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=0,ResizeBorderThickness=new Thickness(0),
-        CornerRadius=new CornerRadius(12),GlassFrameThickness=new Thickness(0),UseAeroCaptionButtons=false});
+      var chrome=new WindowChrome{ResizeBorderThickness=new Thickness(0),CornerRadius=new CornerRadius(12),
+        GlassFrameThickness=new Thickness(0),UseAeroCaptionButtons=false};
+      WindowChrome.SetWindowChrome(this,chrome);
       UseLayoutRounding=true;
       TextOptions.SetTextFormattingMode(this,TextFormattingMode.Ideal);
       RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.HighQuality);
@@ -84,7 +83,7 @@ namespace CodexRelay {
       }
       Icon=image;
       if(!small)SourceInitialized+=(s,e)=>{
-        var release=ShellIcons.SetWindow(new System.Windows.Interop.WindowInteropHelper(this).Handle);
+        var release=ShellIcons.SetWindow(new WindowInteropHelper(this).Handle);
         Closed+=(o,a)=>release();
       };
       var head=Row();
@@ -94,10 +93,11 @@ namespace CodexRelay {
       if(!small) head.Children.Add(Gap(Txt("v"+Local.Version,11,Gray),9,5,0,0));
       if(!small) Tools.Children.Add(IconButton("min","最小化",()=>WindowState=WindowState.Minimized));
       Tools.Children.Add(IconButton("close","关闭",Close));
-      Header=Pair(head,Tools);
-      Header.Background=Brushes.Transparent;
-      Header.MouseLeftButtonDown+=(s,e)=>{if(e.ButtonState==MouseButtonState.Pressed)DragMove();};
-      Gap(Header,24,small?16:19,15,small?12:17);
+      Header=Gap(Pair(head,Tools),24,small?16:19,15,small?12:17);
+      // Give Windows the entire title strip, including the outer margins.
+      // Keep header buttons as ordinary WPF controls.
+      WindowChrome.SetIsHitTestVisibleInChrome(Tools,true);
+      Header.SizeChanged+=(s,e)=>chrome.CaptionHeight=Header.Margin.Top+e.NewSize.Height+Header.Margin.Bottom;
       var dock=new DockPanel{Background=B(Pale)};
       DockPanel.SetDock(Header,Dock.Top);
       dock.Children.Add(Header);

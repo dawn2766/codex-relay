@@ -21,6 +21,7 @@ if ((Get-FileHash -LiteralPath $license).Hash -ne '4573185D56580DA2B890BA34A85A4
 . (Join-Path $PSScriptRoot 'Build.ps1')
 $files=[ordered]@{
   'CodexRelay.exe'=(Join-Path $build 'CodexRelay.exe')
+  'RelayWatch.exe'=(Join-Path $build 'RelayWatch.exe')
   'Relay.2.ico'=(Join-Path $build 'Relay.ico')
   'Uninstall.ps1'=(Join-Path $PSScriptRoot 'Uninstall.ps1')
   'bin\node.exe'=$node

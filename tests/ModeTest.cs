@@ -13,6 +13,51 @@ using System.Windows.Threading;
 
 namespace CodexRelay {
   static class ModeTest {
+    static void CheckQuotaAlerts() {
+      var cfg=Local.Parse<Settings>("{\"mode\":\"auto\"}");
+      if(!cfg.quotaAlerts)throw new Exception("Old settings did not enable quota alerts");
+      var alerts=new QuotaAlerts();
+      const long now=2500;
+      var five=new Period{used=95,mins=300,reset=now+300};
+      var week=new Period{used=98,mins=10080,reset=now+900};
+      var q=new Quota{reason="reserve",triggered=new[]{300,10080},updated=now,until=now+180,windows=new[]{five,week}};
+      var state=new State{mode="auto",ready=true,login="chatgpt",quota=q,usable=new[]{"private-site"}};
+      Action<string> check=expected=>{
+        string actual=alerts.Update(state,cfg,now);
+        if(expected==null?actual!=null:actual==null || !actual.Contains(expected) || actual.Contains("private-site"))
+          throw new Exception("Unexpected quota notification: "+actual);
+      };
+      cfg.quotaAlerts=false;check(null);cfg.quotaAlerts=true;
+      state.login="api";check(null);state.login="chatgpt";
+      state.unavailable=true;check(null);state.unavailable=false;
+      state.ready=false;check(null);state.ready=true;
+      q.until=now;check(null);q.until=now+180;
+      q.updated=now-180;check(null);q.updated=now;
+      check("5 小时额度剩余 5%，每周额度剩余 2%");check(null);
+      five.used=96;week.used=99;check(null);
+      cfg.mode=state.mode="official";check(null);
+      q.reason=null;q.updated=0;q.windows=null;check(null);
+      q.reason="reserve";q.updated=now;q.windows=new[]{five,week};check(null);
+      five.used=10;q.triggered=new[]{10080};check(null);
+      five.used=95;check(null);
+      q.triggered=new[]{300,10080};check("仅使用官方");check(null);
+      cfg.mode=state.mode="auto";state.usable=new string[0];cfg.strictReserve=true;
+      week.used=2;check(null);
+      week.used=98;check("暂停推理");check(null);
+      cfg.fiveHourReserve=cfg.weekReserve=0;check(null);
+      q.reason="exhausted";q.updated=0;q.windows=null;check("官方订阅额度已用尽");check(null);
+      q.reason=null;check(null);q.reason="exhausted";check(null);
+      q.reason=null;q.windows=new[]{five,week};q.updated=now;check(null);
+      q.reason="exhausted";check("官方订阅额度已用尽");check(null);
+      q.scoped=true;check("当前模型的官方额度已用尽");check(null);
+      cfg.fiveHourReserve=10;cfg.mode=state.mode="private-site";
+      q.reason="reserve";q.scoped=false;q.triggered=new[]{300};
+      five.used=90;check("5 小时额度剩余 10%");check(null);
+      q.updated=now+300;q.until=now+480;five.reset=now+600;
+      if(alerts.Update(state,cfg,now+300)==null || alerts.Update(state,cfg,now+301)!=null)
+        throw new Exception("Missing or repeated warning after a window reset");
+      Console.WriteLine("OK  quota alerts, opt-out, independent windows, stale data, recovery and scoped exhaustion");
+    }
     static T Field<T>(Dashboard panel,string name) {
       return (T)typeof(Dashboard).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(panel);
     }
@@ -100,6 +145,7 @@ namespace CodexRelay {
     }
     public static void Direct(){Run(true);}
     public static void Run(bool direct=false) {
+      if(!direct)CheckQuotaAlerts();
       var panel=new Dashboard(true){ShowInTaskbar=false,ShowActivated=false,
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=-10000};
       var frame=new DispatcherFrame();

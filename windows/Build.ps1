@@ -12,6 +12,9 @@ try {
     "/win32icon:$build\Relay.ico","/resource:$project\assets\relay.png,Mark.png",
     "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",
     '/r:System.Xaml.dll','/r:System.IO.Compression.dll','/r:Microsoft.CSharp.dll','windows\Models.cs','windows\Entry.cs','windows\ShellIcons.cs','windows\Ui.cs','windows\Providers.cs')
+  & $compiler '/nologo' '/platform:x64' '/target:winexe' '/codepage:65001' '/optimize+' '/define:WATCHER' "/out:$build\RelayWatch.exe" 'windows\Follow.cs'
+  if($LASTEXITCODE){throw 'Follow helper compilation failed'}
+  $common+='windows\Follow.cs'
   $arguments=$common+@('windows\Host.cs','windows\Gateway.cs','windows\Dashboard.cs','windows\Reorder.cs')
   & $compiler "/out:$build\CodexRelay.exe" @arguments
   if($LASTEXITCODE){throw 'Tray compilation failed'}

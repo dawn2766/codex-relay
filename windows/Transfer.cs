@@ -15,7 +15,7 @@ namespace CodexRelay {
     readonly StackPanel sites=new StackPanel();
     readonly CheckBox automatic=Check("初始模式使用「自动选择」，取消勾选则使用「仅官方」",true);
     readonly TextBlock note=Paragraph("");
-    readonly CheckBox follow=Check("跟随 Codex 启动，退出后自动休眠",true);
+    readonly CheckBox follow=Check("随 Codex 启动和退出，等待启动时只保留轻量助手",true);
     Payload payload;
     Settings config;
     string previous;

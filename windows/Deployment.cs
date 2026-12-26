@@ -93,10 +93,11 @@ namespace CodexRelay {
       }
     }
     static bool IsRunning() {
-      foreach(var proc in Process.GetProcessesByName("CodexRelay"))
+      foreach(string name in new[]{"CodexRelay","RelayWatch"})
+      foreach(var proc in Process.GetProcessesByName(name))
         using(proc) {
           try {if(proc.SessionId==Process.GetCurrentProcess().SessionId &&
-            String.Equals(proc.MainModule.FileName,Exe,StringComparison.OrdinalIgnoreCase))return true;}
+            String.Equals(proc.MainModule.FileName,Path.Combine(Root,name+".exe"),StringComparison.OrdinalIgnoreCase))return true;}
           catch{}
         }
       return false;
@@ -114,6 +115,7 @@ namespace CodexRelay {
         if(PanelOpen())throw new IOException("请先保存并关闭正在编辑的窗口，再更新。");
       }
       if(beforeStop!=null)beforeStop();
+      Local.Signal(".watchStop");
       Local.Signal(".stop");
       for(int i=0;i<60 && IsRunning();i++)Thread.Sleep(150);
       if(IsRunning())throw new IOException("本机入口仍在使用中，请稍后再更新。");
@@ -131,6 +133,7 @@ namespace CodexRelay {
       }catch {return false;}
     }
     public static void Restore() {
+      Follow.Disable(Root);
       Entry.Detach(Local.Read<Settings>(SettingsFile));
       Local.Signal(".retire");
     }
@@ -172,6 +175,7 @@ namespace CodexRelay {
       }
       bool registered=false;
       bool running=IsRunning();
+      bool waiting=Follow.Pending(Root);
       if(running)Stop(()=>CheckIdle(cfg,previous));
       var backups=new Dictionary<string,string>();
       var added=new List<string>();
@@ -226,6 +230,10 @@ namespace CodexRelay {
         try {Local.Signal(".configure");} catch {}
       }
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
+      if(waiting) {
+        if(offline && !cfg.alwaysOn)Follow.Start(Root);
+        else Follow.Disable(Root);
+      }
     }
     public static void OpenPanel(){
       Process.Start(new ProcessStartInfo(Exe,"--panel"){UseShellExecute=false,WorkingDirectory=Root}).Dispose();

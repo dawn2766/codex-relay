@@ -7,7 +7,8 @@ $links = @(
   (Join-Path ([Environment]::GetFolderPath('Startup')) 'Codex Relay.lnk')
 )
 function Get-RelayProcess {
-  Get-Process -Name 'CodexRelay' -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $exe }
+  Get-Process -Name 'CodexRelay','RelayWatch' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -eq $exe -or $_.Path -eq (Join-Path $relayHome 'RelayWatch.exe') }
 }
 function Assert-RelayFolder([string]$Folder) {
   if ([IO.Path]::GetFileName($Folder) -ne 'CodexRelay') {throw 'Unexpected installation folder.'}
@@ -38,7 +39,7 @@ function Remove-RelayFiles([string]$Folder) {
   foreach($relative in @('bin\node.exe','bin\Node-LICENSE.txt','bin\TOML-LICENSE.txt',
       'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\relay.mjs','src\transport.mjs',
       'src\worker.mjs','src\discover.mjs','src\availability.mjs','runtime.json','resume-on-start',
-      'Relay.2.ico','Restore.ps1','CodexRelay.exe','settings.json','Bridge.ps1','Uninstall.ps1')) {
+      'Relay.2.ico','Restore.ps1','CodexRelay.exe','RelayWatch.exe','follow-next','settings.json','Bridge.ps1','Uninstall.ps1')) {
     $file=Join-Path $Folder $relative
     if(Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }
   }
