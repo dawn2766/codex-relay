@@ -70,7 +70,7 @@ namespace CodexRelay {
     }
     static void Click(Button button) {
       button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-      if(!button.Background.Equals(Ui.B(Ui.White)))throw new Exception("No synchronous selection feedback");
+      if(!button.Background.Equals(Ui.B(Ui.Teal)))throw new Exception("No synchronous selection feedback");
     }
     static async Task VerifyRoute(string mode) {
       var cfg=Local.Load();
@@ -114,6 +114,35 @@ namespace CodexRelay {
       Local.SelectMode("north");
       await Wait(()=>status.Text.Contains("已固定 north"));
       await VerifyRoute("north");
+      var pin=buttons[2];
+      var menu=Field<Popup>(panel,"picker");
+      var choices=Field<StackPanel>(panel,"choices");
+      var label=pin.Content;
+      var settingsStamp=File.GetLastWriteTimeUtc(Local.Config);
+      for(int i=0;i<6;i++) {
+        Click(pin);
+        if(menu.IsOpen!=(i%2==0))throw new Exception("Fixed picker failed to toggle");
+        Local.Signal(".published");
+        await Task.Delay(20);
+        if(menu.IsOpen!=(i%2==0) || pin.Content!=label)throw new Exception("Refresh disturbed the station picker");
+      }
+      Click(pin);
+      ((Button)choices.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      if(menu.IsOpen || pin.Content!=label || Field<bool>(panel,"saving") ||
+          File.GetLastWriteTimeUtc(Local.Config)!=settingsStamp)throw new Exception("Re-selecting the pinned site changed settings");
+      Click(buttons[1]);
+      await Wait(()=>status.Text.Contains("仅使用官方"));
+      pin.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      ((Button)choices.Children[0]).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      await Wait(()=>!menu.IsOpen && status.Text.Contains("已固定 north"));
+      await VerifyRoute("north");
+      Click(pin);
+      panel.Close();
+      if(panel.IsVisible || menu.IsOpen || Field<DispatcherTimer>(panel,"timer").IsEnabled)
+        throw new Exception("Hidden panel still active");
+      Local.Signal(".activate");
+      await Wait(()=>panel.IsVisible && status.Text.Contains("已固定 north"));
+      Console.WriteLine("OK  fixed site toggle, refresh, same-site no-op, route, hide and tray reopen");
       if(Local.Read<State>(Local.Status).pid!=original.pid || Entry.Read(Local.CodexConfig)!=route ||
          File.GetLastWriteTimeUtc(Local.CodexConfig)!=stamp)
         throw new Exception("Mode selection restarted the gateway or rewrote the Codex configuration");
@@ -146,15 +175,28 @@ namespace CodexRelay {
     public static void Direct(){Run(true);}
     public static void Run(bool direct=false) {
       if(!direct)CheckQuotaAlerts();
-      var panel=new Dashboard(true){ShowInTaskbar=false,ShowActivated=false,
+      var panel=new Dashboard(true,true){ShowInTaskbar=false,ShowActivated=false,
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=-10000};
       var frame=new DispatcherFrame();
       Exception error=null;
+      bool tested=false;
       panel.ContentRendered+=async (s,e)=>{
+        if(tested)return;
+        tested=true;
         try {if(direct)await ExerciseDirect(panel);else await Exercise(panel);}catch(Exception ex){error=ex;}
-        finally {if(panel.IsVisible)panel.Close();frame.Continue=false;}
+        if(!direct) {
+          Local.Signal(".closePanel");
+          try {await Wait(()=>!panel.IsLoaded);}catch(Exception ex){if(error==null)error=ex;}
+        }
+        if(panel.IsVisible)panel.Close();
+        frame.Continue=false;
       };
-      panel.Show();
+      if(direct)panel.Show();
+      else {
+        panel.Prepare();
+        if(panel.IsVisible || Field<DispatcherTimer>(panel,"timer").IsEnabled)throw new Exception("Warmup should stay idle");
+        panel.Present();
+      }
       Dispatcher.PushFrame(frame);
       if(error!=null)throw error;
     }

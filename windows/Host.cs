@@ -18,7 +18,7 @@ namespace CodexRelay {
     readonly Gateway gate;
     readonly Notification changes;
     Settings cfg;
-    Action connectEntry;
+    Func<bool> connectEntry;
     Process child;
     State state=new State();
     int failures;
@@ -31,6 +31,24 @@ namespace CodexRelay {
     public bool InUse {get{return gate.Connections!=0;}}
     public State Current {get{return state;}}
     public Settings Config {get{return cfg;}}
+    // Caller holds the controller mutex. Setup owns its own rollback and may
+    // be replacing settings, so never touch an entry during that transaction.
+    public static void RecoverEntry() {
+      try {
+        bool idle;
+        using(var setup=new Mutex(true,Local.Scope+".Setup",out idle)) {
+          if(!idle)return;
+          var saved=Local.Read<Settings>(Local.Config);
+          if(String.Equals(Entry.PathFor(saved),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
+            Entry.Detach(saved);
+        }
+      }catch { /* An unverified or concurrently edited entry is left alone. */ }
+    }
+    static bool CanResume(Settings requested) {
+      var latest=Local.Load();
+      return latest.alwaysOn==requested.alwaysOn && Entry.Endpoint(latest)==Entry.Endpoint(requested) &&
+        String.Equals(Entry.PathFor(latest),Local.CodexConfig,StringComparison.OrdinalIgnoreCase) && Follow.Due(requested.alwaysOn);
+    }
     public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=1,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false) {
       policy=new Lifetime(drainSeconds);
       this.probeSeconds=probeSeconds;
@@ -43,11 +61,16 @@ namespace CodexRelay {
       if(connect) {
         if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
         if(!File.Exists(cfg.executable))cfg.executable=resolvedCodex=findCodex();
-        var commit=Entry.PrepareConnection(cfg,Local.Root);
+        var requested=cfg;
+        var commit=Entry.PrepareConnection(requested,Local.Root);
         connectEntry=()=>{
-          if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
-          Follow.Disable(Local.Root);
-          commit();
+          if(!resuming)return commit();
+          if(!CanResume(requested))return false;
+          if(commit())return true;
+          // Codex can save its own preferences during launch. Recheck the
+          // new file, login and consent once without starting another worker.
+          var retryCommit=Entry.PrepareConnection(requested,Local.Root);
+          return CanResume(requested) && retryCommit();
         };
         detached=waitingForInstall=true;
       } else if(!Entry.Owned(cfg)) {
@@ -206,9 +229,10 @@ namespace CodexRelay {
               failures=0;
               if(connectEntry!=null) {
                 // Publish only after the forwarding process has opened its pipe.
-                // A concurrent edit aborts the connection, leaving it untouched.
-                try {connectEntry();}
-                catch {BeginDrain();return;}
+                bool connected;
+                try {connected=connectEntry();}catch {connected=false;}
+                try {Follow.Disable(Local.Root);} catch { /* Keep serving a published entry. */ }
+                if(!connected){BeginDrain();return;}
                 connectEntry=null;
                 detached=waitingForInstall=false;
                 Configure();
@@ -276,9 +300,12 @@ namespace CodexRelay {
   static class Program {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
-    static void ShowPanel() {
-      if(Local.Signal(".activate"))return;
-      Process.Start(new ProcessStartInfo(Application.ExecutablePath,"--panel"){UseShellExecute=false,WorkingDirectory=Local.Root}).Dispose();
+    static void ShowPanel(bool warm=false) {
+      if(warm?Local.PanelOpen():Local.Signal(".activate"))return;
+      try {
+        Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":"--panel"){
+          UseShellExecute=false,WorkingDirectory=Local.Root}).Dispose();
+      }catch {if(!warm)MessageBox.Show("无法打开面板，请检查安装文件。","Codex Relay");}
     }
     static void ChangeMode(Host host,string mode) {
       if(host.Detached)return;
@@ -349,6 +376,10 @@ namespace CodexRelay {
         if(args.Contains("--"+action)){Local.Signal("."+action);return;}
       }
       ShellIcons.Identify();
+      if(args.Contains("--warm-panel")) {
+        if(Local.Running())Dashboard.Open(true);
+        return;
+      }
       bool resuming=args.Contains("--follow"),installing=args.Contains("--installing");
       bool startup=resuming || args.Contains("--startup"),connect=resuming || args.Contains("--connect");
       if(!connect && !installing) {
@@ -376,7 +407,10 @@ namespace CodexRelay {
             connect=resuming=true;
           }
         } catch {
-          if(!startup)MessageBox.Show("无法检查本机入口，已保留原配置。请检查 config.toml 和 Relay 设置。","Codex Relay");
+          bool primary;
+          using(var recovery=new Mutex(true,Local.Scope,out primary))if(primary)Host.RecoverEntry();
+          Environment.ExitCode=2;
+          if(!startup)MessageBox.Show("无法启动本机入口。请检查 config.toml 和 Relay 设置。","Codex Relay");
           return;
         }
       }
@@ -403,6 +437,13 @@ namespace CodexRelay {
               bool seen=host.Current.desktop || (startup && !installing);
               var absent=new Stopwatch();
               menu.Opening+=(s,e)=>{e.Cancel=false;BuildMenu(menu,host);};
+              // Load WPF only on intent. Hidden windows release themselves
+              // after a short idle period and never run the gateway.
+              var hover=new Stopwatch();
+              tray.MouseMove+=(s,e)=>{
+                if(host.Detached || !host.Current.ready || (hover.IsRunning && hover.ElapsedMilliseconds<15000))return;
+                hover.Restart();ShowPanel(true);
+              };
               tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)ShowPanel();};
               tray.BalloonTipClicked+=(s,e)=>ShowPanel();
               timer.Tick+=(s,e)=>{
@@ -439,6 +480,7 @@ namespace CodexRelay {
           }
         }catch(Exception e){
           Environment.ExitCode=2;
+          if(!installing)Host.RecoverEntry();
           if(resuming)try {Follow.Disable(Local.Root);}catch{}
           if(!startup)MessageBox.Show(e is IOException?e.Message:"未能启动网关，请检查配置和端口。","Codex Relay");
         }

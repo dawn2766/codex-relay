@@ -22,13 +22,13 @@ export class Availability {
     let track=item.tracks.get(tag)
     if(!track) {
       if(item.tracks.size>=64)item.tracks.delete(item.tracks.keys().next().value)
-      track={fails:0,until:0,probe:0,last:0}
+      track={fails:0,until:0,probe:0,last:0,cacheRejectedUntil:0}
       item.tracks.set(tag,track)
     }
     if(!manual && (track.until>this.now() || track.probe))return null
     const ticket=++this.sequence
     if(track.until && !manual)track.probe=ticket
-    return (kind,status=0,retryAfter='')=>{
+    const finish=(kind,status=0,retryAfter='')=>{
       if(track.probe===ticket)track.probe=0
       if(kind==='cancel' || ticket<track.last)return
       track.last=ticket
@@ -50,6 +50,10 @@ export class Availability {
       }
       if(delay)track.until=now+delay
     }
+    // Cache-field support belongs to this route, not the short-lived object
+    // returned by a settings reload. Recheck on a real request after 15 min.
+    return {finish,acceptsCacheKey:track.cacheRejectedUntil<=this.now(),
+      rejectCacheKey:()=>{track.cacheRejectedUntil=this.now()+900}}
   }
   paused(model,path) {
     const result=[]

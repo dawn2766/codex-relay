@@ -5,8 +5,8 @@ import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
 import { Availability } from './availability.mjs'
 import { deliveryError } from './transport.mjs'
-import { readBody, decode, parseJSON, officialHeaders, preparePayload, relayHeaders, desktopAgent, cacheKey,
-  publicHeaders, inspectStream, desktopRequest, isInference, observeFrames } from './protocol.mjs'
+import { readBody, decode, parseJSON, officialHeaders, preparePayload, relayHeaders, desktopAgent, cacheRoute,
+  publicHeaders, inspectStream, hasOutput, desktopRequest, isInference, observeFrames } from './protocol.mjs'
 
 const OFFICIAL = 'https://chatgpt.com/backend-api/codex'
 const failure = (res, status, reason) => {
@@ -81,7 +81,6 @@ function refusal(status, error, compact) {
 }
 
 const uncertain=(res,order)=>rejectRelay(res,order.join(', ')+'. Delivery uncertain. Stopped to avoid duplicate charges.')
-const hasOutput=json=>json?.output?.length || json?.usage?.total_tokens>0
 
 // One 502 lets Codex resume the turn itself. Its HTTP and stream retries
 // can stack, so a second ambiguous reset of this input must stop the loop.
@@ -114,7 +113,6 @@ function rejectsCacheKey(error) {
 export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=>{},authorize=async()=>true,bridgePort,
   changed=()=>{},availability=new Availability(()=>quota.now())}) {
   if (!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix)) throw new Error('bad_prefix')
-  const withoutCacheKey=new WeakSet()
   const recentResets=new Map()
   let host = ''
   function check(req) {
@@ -241,35 +239,33 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
           latest.providers.some(p => p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key)
       }
       if (!allowed())return rejectRelay(res,'Settings changed. Please retry.')
-      const finish=availability.begin(site,model,path,!auto)
-      if(!finish) {order.push(site.id+' (cooldown)');continue}
-      const cache=!compact && !withoutCacheKey.has(site) && cacheKey(prefix,site,body,headers)
+      const attempt=availability.begin(site,model,path,!auto)
+      if(!attempt) {order.push(site.id+' (cooldown)');continue}
+      const {finish}=attempt
+      const grouping=compact?undefined:cacheRoute(prefix,site,body,headers)
+      let cache=attempt.acceptsCacheKey && grouping?.key
       try {encode??=preparePayload(body,compact,headers,providers)}
       catch {
         finish('cancel')
         report('local','context',0)
         return rejectRelay(res,'Replay requires complete input without linked credentials. Use official mode.')
       }
-      let remote, first, payload
+      let remote, first
       try {
-        const submit=async bytes=>{
-          payload=bytes
-          const result=await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent),
-            body:bytes,signal,independent:true,allowed})
-          payload=null
-          return result
-        }
-        remote = await submit(encode(cache))
+        const submit=()=>send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent,grouping),
+          body:encode(cache),signal,independent:true,allowed})
+        remote = await submit()
         // Only a parameter-level rejection can negotiate this optional field.
         // Never replay a 2xx, ambiguous delivery, or partially consumed stream.
         if(cache && [400,422].includes(remote.status)) {
           first=await peek(remote)
           if(!hasOutput(first.json) && rejectsCacheKey(first.error)) {
-            withoutCacheKey.add(site)
+            attempt.rejectCacheKey()
             if(signal.aborted){finish('cancel');return}
             if(!allowed()){finish('cancel');return rejectRelay(res,'Settings changed. Please retry.')}
             remote=first=undefined
-            remote=await submit(encode())
+            cache=undefined
+            remote=await submit()
           }
         }
         if (remote.status >= 300 && remote.status < 400) {
@@ -290,18 +286,22 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         const {reason,unsent,partial}=deliveryError(err,!!remote)
         const incomplete=unsent || partial
         if (signal.aborted) {finish('cancel');return}
-        const preReplyReset=payload && !incomplete && err.resetBeforeReply && allowed()
-        if(preReplyReset && allowRecovery(recentResets,quota.now(),account,path,payload)) {
+        const reset=!remote ? err.resetBeforeReply :
+          remote.status===200 && !compact && body.stream===true && isSSE(remote.headers) && err.resetBeforeOutput
+        const recoverable=reset && !incomplete && allowed()
+        // Recreate the exact bytes only on reset, avoiding a second retained
+        // copy of the transcript while waiting for the first SSE result.
+        if(recoverable && allowRecovery(recentResets,quota.now(),account,path,encode(cache))) {
           // Do not cool down the site or replay a possibly billed POST.
           // A client retry is a new request with all checks applied again.
           finish('cancel')
           report(site.id,'retry',0)
-          return failure(res,502,'Upstream connection reset before response headers.')
+          return failure(res,502,'Upstream connection reset before output.')
         }
         finish(incomplete?'failed':'uncertain')
         const stage=unsent?'connect':partial?'upload':remote?'response':'sent'
         report(site.id,incomplete?'connection':'uncertain',0)
-        if(preReplyReset)return rejectRelay(res,site.id+' 连续两次在回复前断开。已停止重试，请先核对站点计费记录。')
+        if(recoverable)return rejectRelay(res,site.id+' 连续两次在回复前断开。已停止重试，请先核对站点计费记录。')
         order.push(site.id+' ('+stage+': '+reason+')')
         if(!incomplete) return uncertain(res,order)
         continue

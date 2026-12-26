@@ -13,9 +13,18 @@ using System.Windows.Shell;
 namespace CodexRelay {
   // Shared native WPF controls. All XAML and path geometry are app resources.
   class Ui : Window {
-    public const string Ink="#14243B",Gray="#5E7086",Teal="#007C71",Mint="#DDF7F0",Pale="#F3F6F9",
-      Soft="#E7ECF2",White="#FFFFFF",Signal="#57E5C1",Amber="#FFB164",Red="#AF412D";
+    public const string Ink="#15273B",Gray="#5B6E83",Teal="#007B70",Mint="#DCF7EF",Pale="#F4F7FA",
+      Soft="#DFE6ED",White="#FFFFFF",Signal="#57E5C1",Amber="#FFB164",Red="#AF412D";
     static readonly Dictionary<string,Brush> brushes=new Dictionary<string,Brush>();
+    static readonly Dictionary<string,Geometry> shapes=new Dictionary<string,Geometry>();
+    static readonly BitmapImage mark=ReadMark();
+    static BitmapImage ReadMark() {
+      var image=new BitmapImage();
+      using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Mark.png")) {
+        image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.StreamSource=stream;image.EndInit();image.Freeze();
+      }
+      return image;
+    }
     public static Brush B(string color) {
       Brush b;
       if(!brushes.TryGetValue(color,out b)) {
@@ -31,13 +40,13 @@ namespace CodexRelay {
         <Grid>
           <Border Background='{TemplateBinding Background}' CornerRadius='8'
             BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='{TemplateBinding BorderThickness}'/>
-          <Border x:Name='overlay' Background='#FF60758C' CornerRadius='8' Opacity='0'/>
-          <ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='Center' VerticalAlignment='Center'/>
+          <Border x:Name='overlay' Background='#FF61758F' CornerRadius='8' Opacity='0'/>
+          <ContentPresenter Margin='{TemplateBinding Padding}' HorizontalAlignment='{TemplateBinding HorizontalContentAlignment}' VerticalAlignment='Center'/>
         </Grid>
         <ControlTemplate.Triggers>
           <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='overlay' Property='Opacity' Value='0.10'/></Trigger>
           <Trigger Property='IsPressed' Value='True'><Setter TargetName='overlay' Property='Opacity' Value='0.19'/></Trigger>
-          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.38'/></Trigger>
+          <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.62'/></Trigger>
         </ControlTemplate.Triggers>
       </ControlTemplate>");
     static readonly Dictionary<string,string> Paths=new Dictionary<string,string> {
@@ -51,6 +60,9 @@ namespace CodexRelay {
       {"auto","M4,8 L19,8 15,4 M20,16 L5,16 9,20"},
       {"shield","M12,3 L20,6 20,11 Q19,18 12,21 Q5,18 4,11 L4,6 Z M9,12 L11,14 15,10"},
       {"pin","M8,4 L16,4 15,11 19,15 5,15 9,11 Z M12,15 L12,21"},
+      {"down","M6,9 L12,15 18,9"},
+      {"pulse","M2,12 L7,12 10,4 14,20 17,12 22,12"},
+      {"cycle","M4,11 A8.5,8.5 0 1 1 6,18 M4,5 L4,11 10,11 M12,8 L12,12 15,14"},
       {"time","M21,12 A9,9 0 1 0 3,12 A9,9 0 1 0 21,12 M12,7 L12,12 15,14"},
       {"gear","M4,7 L8,7 M12,7 L20,7 M4,17 L13,17 M17,17 L20,17 M12,7 A2,2 0 1 1 8,7 A2,2 0 1 1 12,7 M17,17 A2,2 0 1 1 13,17 A2,2 0 1 1 17,17"}
     };
@@ -77,23 +89,19 @@ namespace CodexRelay {
       UseLayoutRounding=true;
       TextOptions.SetTextFormattingMode(this,TextFormattingMode.Ideal);
       RenderOptions.SetBitmapScalingMode(this,BitmapScalingMode.HighQuality);
-      var image=new BitmapImage();
-      using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("Mark.png")) {
-        image.BeginInit();image.CacheOption=BitmapCacheOption.OnLoad;image.StreamSource=stream;image.EndInit();image.Freeze();
-      }
-      Icon=image;
+      Icon=mark;
       if(!small)SourceInitialized+=(s,e)=>{
         var release=ShellIcons.SetWindow(new WindowInteropHelper(this).Handle);
         Closed+=(o,a)=>release();
       };
       var head=Row();
-      if(!small)head.Children.Add(Gap(new Image{Source=image,Width=38,Height=38},0,0,11,0));
-      Heading=Txt(title,small?18:21,Ink,true);
+      if(!small)head.Children.Add(Gap(new Image{Source=mark,Width=34,Height=34},0,0,10,0));
+      Heading=Txt(title,small?18:20,Ink,true);
       head.Children.Add(Heading);
-      if(!small) head.Children.Add(Gap(Txt("v"+Local.Version,11,Gray),9,5,0,0));
+      if(!small) head.Children.Add(Gap(Txt("v"+Local.Version,11,Gray),9,3,0,0));
       if(!small) Tools.Children.Add(IconButton("min","最小化",()=>WindowState=WindowState.Minimized));
       Tools.Children.Add(IconButton("close","关闭",Close));
-      Header=Gap(Pair(head,Tools),24,small?16:19,15,small?12:17);
+      Header=Gap(Pair(head,Tools),22,small?16:15,14,small?12:15);
       // Give Windows the entire title strip, including the outer margins.
       // Keep header buttons as ordinary WPF controls.
       WindowChrome.SetIsHitTestVisibleInChrome(Tools,true);
@@ -101,7 +109,7 @@ namespace CodexRelay {
       var dock=new DockPanel{Background=B(Pale)};
       DockPanel.SetDock(Header,Dock.Top);
       dock.Children.Add(Header);
-      Gap(Body,24,0,24,21);
+      Gap(Body,22,0,22,17);
       Scroller=new ScrollViewer{Content=Body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
       dock.Children.Add(Scroller);
@@ -148,7 +156,11 @@ namespace CodexRelay {
     }
     public static Viewbox Symbol(string key,string color=Gray,double size=17) {
       var canvas=new Canvas{Width=24,Height=24};
-      canvas.Children.Add(new System.Windows.Shapes.Path{Data=Geometry.Parse(Paths[key]),Stroke=B(color),StrokeThickness=key=="drag"?3.5:2,
+      Geometry shape;
+      if(!shapes.TryGetValue(key,out shape)) {
+        shape=Geometry.Parse(Paths[key]);shape.Freeze();shapes[key]=shape;
+      }
+      canvas.Children.Add(new System.Windows.Shapes.Path{Data=shape,Stroke=B(color),StrokeThickness=key=="drag"?3.5:1.85,
         StrokeStartLineCap=PenLineCap.Round,StrokeEndLineCap=PenLineCap.Round,StrokeLineJoin=PenLineJoin.Round});
       return new Viewbox{Width=size,Height=size,Child=canvas,VerticalAlignment=VerticalAlignment.Center};
     }
@@ -156,7 +168,7 @@ namespace CodexRelay {
       var row=Row();
       if(icon!=null)row.Children.Add(Gap(Symbol(icon,color),0,0,label==""?0:6,0));
       if(label!="")row.Children.Add(Txt(label,13,color,true));
-      var b=new Button{Template=ButtonTemplate,Content=row,Height=34,Padding=new Thickness(12,0,12,0),Background=B(bg),
+      var b=new Button{Template=ButtonTemplate,Content=row,Height=34,HorizontalContentAlignment=HorizontalAlignment.Center,Padding=new Thickness(12,0,12,0),Background=B(bg),
          BorderBrush=B(Soft),BorderThickness=new Thickness(bg==White?1:0),Cursor=Cursors.Hand,VerticalAlignment=VerticalAlignment.Center};
       b.Click+=(s,e)=>click();
       System.Windows.Automation.AutomationProperties.SetName(b,label);
@@ -173,7 +185,23 @@ namespace CodexRelay {
       return new CheckBox{Content=Txt(label,13,Ink,true),IsChecked=value,VerticalContentAlignment=VerticalAlignment.Center,
         VerticalAlignment=VerticalAlignment.Center,Cursor=Cursors.Hand};
     }
+    static class Inputs {
+      public static readonly ControlTemplate Template=(ControlTemplate)XamlReader.Parse(@"
+        <ControlTemplate TargetType='Control' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+          <Border x:Name='frame' Background='{TemplateBinding Background}' CornerRadius='8'
+                  BorderBrush='{TemplateBinding BorderBrush}' BorderThickness='1'>
+            <ScrollViewer x:Name='PART_ContentHost' Focusable='False' HorizontalScrollBarVisibility='Hidden'
+                          VerticalScrollBarVisibility='Hidden'/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='frame' Property='BorderBrush' Value='#90ABB7'/></Trigger>
+            <Trigger Property='IsKeyboardFocusWithin' Value='True'><Setter TargetName='frame' Property='BorderBrush' Value='#007B70'/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>");
+    }
     public static T Field<T>(T field) where T:Control {
+      field.Template=Inputs.Template;
       field.Background=B(White);field.Padding=new Thickness(10,7,10,7);
       field.BorderBrush=B("#CED8E3");field.BorderThickness=new Thickness(1);
       field.FontSize=14;field.VerticalContentAlignment=VerticalAlignment.Center;
@@ -181,6 +209,7 @@ namespace CodexRelay {
     }
     protected void Warn(string message) {MessageBox.Show(this,message,"Codex Relay",MessageBoxButton.OK,MessageBoxImage.Warning);}
     protected void Section(string label,Control field) {
+      System.Windows.Automation.AutomationProperties.SetName(field,label);
       Body.Children.Add(Gap(Txt(label,13,Ink,true),0,13,0,6));Body.Children.Add(field);
     }
     public static void Modal(Ui owner,Ui child) {

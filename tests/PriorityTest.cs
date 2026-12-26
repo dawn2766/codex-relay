@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 
@@ -11,6 +12,15 @@ namespace CodexRelay {
     static void Check(bool ok,string name) {
       if(!ok)throw new Exception(name);
       Console.WriteLine("OK  "+name);
+    }
+    // Hit-test the rendered layout without moving the system pointer.
+    static Border GripAt(StackPanel list,double x,double y) {
+      var hit=VisualTreeHelper.HitTest(list,new Point(x,y));
+      for(DependencyObject v=hit==null?null:hit.VisualHit;v!=null && v!=list;v=VisualTreeHelper.GetParent(v)) {
+        var grip=v as Border;
+        if(grip!=null && grip.Cursor==Cursors.SizeNS)return grip;
+      }
+      return null;
     }
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern IntPtr SendMessage(IntPtr window,uint message,IntPtr wParam,IntPtr lParam);
@@ -76,12 +86,21 @@ namespace CodexRelay {
           view.Arrange(new Rect(0,0,550,230));view.UpdateLayout();
         };
         render();
+        var handle=GripAt(box,23,32);
+        Check(handle!=null && handle.Focusable && handle.ActualWidth<=30 && handle.ActualHeight<=36 &&
+          System.Windows.Automation.AutomationProperties.GetName(handle).Contains("north"),
+          "only the compact left grip is focusable for keyboard ordering");
+        Check(new[]{5,42,54,80,110,240,480}.All(x=>GripAt(box,x,32)==null) &&
+          GripAt(box,23,8)==null && GripAt(box,23,56)==null && GripAt(box,23,96)!=null,
+          "rank, name, blank space, actions and vertical margins are outside the drag target");
         list.Begin(0,32);
         list.Finish(list.Preview(new Point(80,33)));
         Check(writes==0 && !list.Active,"a click is not a reorder");
         list.Begin(0,32);
         Check(list.Preview(new Point(80,157)) &&
           ((TranslateTransform)box.Children[1].RenderTransform).Y==-64 && writes==0,"live drag preview before drop");
+        Check(list.Preview(new Point(80,150)) &&
+          ((TranslateTransform)box.Children[0].RenderTransform).Y==118,"grip follows pointer within a target slot");
         list.Finish(false);
         Check(writes==0 && ((TranslateTransform)box.Children[1].RenderTransform).Y==0,"cancel resets rows");
         list.Begin(0,32);
@@ -101,6 +120,9 @@ namespace CodexRelay {
         Check(mismatch && sites[0].id=="north","stale list rejected");
         list.Begin(0,30);list.Preview(new Point(80,98));list.Clear();
         Check(!list.Active && writes==2,"refresh cancels a stale gesture");
+        list.Add("only",Ui.Txt("only"),Ui.IconButton("edit","Edit",()=>{}),false);
+        view.Measure(new Size(550,230));view.Arrange(new Rect(0,0,550,230));view.UpdateLayout();
+        Check(GripAt(box,23,32)==null,"a single site has no drag target");
         return 0;
       } catch(Exception ex){Console.WriteLine(ex);return 1;}
     }

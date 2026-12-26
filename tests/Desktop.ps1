@@ -74,6 +74,42 @@ if(!$startup.WaitForExit(4000) -or $startup.ExitCode -ne 0 -or (Test-Path -Liter
 }
 'OK  startup with legacy resume marker leaves native provider untouched'
 $original="model_provider = 'openai'"+[Environment]::NewLine
+$scope='Local\CodexRelay.Test.'+[IO.Path]::GetFileName($base)
+function Test-StartupFailure([string]$Label,[hashtable]$FixtureSettings,[string]$Before,[string]$Expected) {
+  [IO.File]::WriteAllText($settings,($FixtureSettings|ConvertTo-Json -Depth 4))
+  [IO.File]::WriteAllText($file,$Before)
+  $proc=Start-Process -FilePath $app -ArgumentList '--startup' -WindowStyle Hidden -WorkingDirectory $base -PassThru
+  try {
+    if(!$proc.WaitForExit(5000) -or $proc.ExitCode -ne 2 -or (Test-Path -LiteralPath $status) -or
+       [IO.File]::ReadAllText($file) -cne $Expected){throw "Startup recovery failed: $Label"}
+    "OK  startup recovery: $Label"
+  } finally {
+    if(!$proc.HasExited){$proc.Kill();[void]$proc.WaitForExit(2500)}
+    $proc.Dispose()
+  }
+}
+$blocked=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,$port)
+$blocked.ExclusiveAddressUse=$true
+$blocked.Start()
+try {
+  $owned="openai_base_url = 'http://127.0.0.1:$port$($cfg.prefix)'"+[Environment]::NewLine+$original
+  Test-StartupFailure 'busy gateway port' $cfg $owned $original
+  $broken=$cfg.Clone()
+  $broken.node=Join-Path $base 'missing-runtime.exe'
+  Test-StartupFailure 'missing runtime' $broken $owned $original
+  $broken=$cfg.Clone()
+  $broken.providers=@(@{id='broken';baseUrl=''})
+  Test-StartupFailure 'invalid station' $broken $owned $original
+  $other="openai_base_url = 'https://example.org/v1'"+[Environment]::NewLine+$original
+  Test-StartupFailure 'custom endpoint is untouched' $broken $other $other
+  $env:CODEX_HOME=Join-Path $base 'another-home'
+  try {Test-StartupFailure 'changed Codex home' $broken $owned $owned}finally{$env:CODEX_HOME=$base}
+  $setup=[Threading.Mutex]::new($false,$scope+'.Setup')
+  try {Test-StartupFailure 'setup owns rollback' $broken $owned $owned}finally{$setup.Dispose()}
+} finally {
+  $blocked.Stop()
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json))
+}
 [IO.File]::WriteAllText($file,$original)
 $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WindowStyle Hidden -WorkingDirectory $base -PassThru
 try {
@@ -87,7 +123,6 @@ try {
     Start-Sleep -Milliseconds 75
   }
   if(!$ready -or ![IO.File]::ReadAllText($file).StartsWith('openai_base_url')){throw 'Explicit connection failed'}
-  $scope='Local\CodexRelay.Test.'+[IO.Path]::GetFileName($base)
   $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.retire')
   try {[void]$event.Set()}finally{$event.Dispose()}
   if(!$controller.WaitForExit(6000) -or $controller.ExitCode -ne 0 -or (Test-Path -LiteralPath $status) -or

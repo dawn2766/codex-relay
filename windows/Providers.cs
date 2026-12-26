@@ -8,19 +8,37 @@ namespace CodexRelay {
   class ReserveDialog : Ui {
     public int FiveHour,Week;
     public bool Strict,Alerts;
+    static Border Amount(TextBox input,string label,string color) {
+      var stack=new StackPanel();
+      stack.Children.Add(Row(new Border{Width=7,Height=7,CornerRadius=new CornerRadius(4),Background=B(color)},
+        Gap(Txt(label,13,Ink,true),7)));
+      System.Windows.Automation.AutomationProperties.SetName(input,label+"剩余百分比");
+      input.Width=66;
+      input.TextAlignment=TextAlignment.Center;
+      input.FontWeight=FontWeights.SemiBold;
+      input.FontSize=17;
+      input.GotKeyboardFocus+=(s,e)=>input.SelectAll();
+      stack.Children.Add(Gap(Row(Txt("剩余",13,Gray),Gap(input,10),Gap(Txt("%",15,Ink,true),7)),0,10));
+      return Box(stack,White,14,12);
+    }
     public ReserveDialog(Settings config):base("预留与提醒",510,true) {
-      Body.Children.Add(Paragraph("在自动模式下，任一剩余额度达到或低于预留值时，下一次推理将使用备用站点并单独计费。两档都高于预留值后恢复官方。"));
+      Body.Children.Add(Paragraph("自动选择时，任一额度降到预留值，下一次推理就会使用备用站点，按该站费率计费。两项均恢复后，自动切回官方。"));
       var five=Field(new TextBox{Text=config.fiveHourReserve.ToString(),MaxLength=2});
       var week=Field(new TextBox{Text=config.weekReserve.ToString(),MaxLength=2});
-      Section("5 小时额度   ·   剩余百分比",five);
-      Section("每周额度   ·   剩余百分比",week);
+      var amounts=new System.Windows.Controls.Primitives.UniformGrid{Columns=2};
+      amounts.Children.Add(Gap(Amount(five,"5 小时额度",Teal),0,0,5));
+      amounts.Children.Add(Gap(Amount(week,"每周额度","#DE8734"),5));
+      Body.Children.Add(Gap(amounts,0,13));
+      Body.Children.Add(Gap(Paragraph("可填 0–99。填 0 关闭该项的提前切换，耗尽时仍会切换。"),0,8));
       var alerts=Check("达到预留值或额度耗尽时，弹出 Windows 通知",config.quotaAlerts);
-      Body.Children.Add(Gap(alerts,0,15));
-      var strict=Check("达到预留值但没有可用密钥时，暂停推理",config.strictReserve);
-      Body.Children.Add(Gap(strict,0,15));
-      Body.Children.Add(Gap(Paragraph("未勾选时，缺少密钥会继续使用官方额度。"),0,5));
-      Body.Children.Add(Gap(Paragraph("输入 0–99。设为 0 只关闭该窗口的提前切换，确认耗尽时仍会使用备用站点。要禁止中转，请选择「仅官方」。"),0,12));
-      Body.Children.Add(Gap(Box(Paragraph("预留能降低输入框锁定的概率。单次任务或其他设备仍可能用完额度，已被客户端阻止的消息无法转发。"),Pale,12,10),0,9));
+      var strict=Check("达到预留值却没有可用密钥时，暂停推理",config.strictReserve);
+      var options=new StackPanel();
+      options.Children.Add(alerts);
+      options.Children.Add(Gap(Separator(),0,12,0,12));
+      options.Children.Add(strict);
+      options.Children.Add(Gap(Paragraph("不勾选时，缺少密钥会继续使用官方额度。"),20,4));
+      Body.Children.Add(Gap(Box(options,White,14,12),0,13));
+      Body.Children.Add(Gap(Paragraph("单次任务或其他设备仍可能用完额度。Codex 已拦截的消息无法转发。若不希望使用备用站点，请选「仅官方」。"),0,12));
       var save=Btn("保存",()=>{
         if(!Int32.TryParse(five.Text,out FiveHour)||!Int32.TryParse(week.Text,out Week)||
           FiveHour<0||FiveHour>99||Week<0||Week>99){Warn("请填写 0 到 99 之间的整数。");return;}
@@ -47,10 +65,10 @@ namespace CodexRelay {
         string action=linked?"已关联":before!=null?"替换原配置":p.Source();
         bool missing=action=="缺少密钥";
         box.Children.Add(Pair(check,Pill(action,linked?Gray:missing?Red:Teal,linked?Pale:missing?"#FFF1E6":Mint)));
-        box.Children.Add(Gap(Txt(p.baseUrl,13,Gray),20,5));
+        box.Children.Add(Gap(Paragraph(p.baseUrl),20,5));
         string auth=p.inline?"引用 Codex 配置中的独立令牌":"环境变量  "+p.envKey;
         box.Children.Add(Gap(Txt(auth,12,Gray),20,3));
-        if(before!=null && before.baseUrl!=p.baseUrl)box.Children.Add(Gap(Txt("原地址  "+before.baseUrl,12,Red),20,3));
+        if(before!=null && before.baseUrl!=p.baseUrl)box.Children.Add(Gap(Paragraph("原地址  "+before.baseUrl,Red),20,3));
         entries.Children.Add(Gap(Box(box),0,10));
         choices.Add(Tuple.Create(p,check));
       }
@@ -108,8 +126,11 @@ namespace CodexRelay {
       var key=Field(new PasswordBox{MaxLength=4096});
       Section("站点 ID",id);
       Section("HTTPS 根地址   ·   例如 https://api.example.com/v1",url);
-      Section("密钥环境变量   ·   例如 SERVICE_API_KEY",env);
-      Section("或输入独立 API Key   ·   仅在本机加密保存",key);
+      Body.Children.Add(Gap(Separator(),0,17));
+      Body.Children.Add(Gap(Txt("密钥来源",15,Ink,true),0,14));
+      Body.Children.Add(Gap(Paragraph("以下两项只需填写一项。建议使用站点专用的环境变量。"),0,4));
+      Section("环境变量名   ·   例如 SERVICE_API_KEY",env);
+      Section("独立 API Key   ·   仅在本机加密保存",key);
       if(saved)Body.Children.Add(Gap(Paragraph("留空保留已加密的密钥。填写环境变量后，保存时将清除旧密钥。"),0,9));
       var enabled=Check("启用此站点",!original.disabled);
       Body.Children.Add(Gap(enabled,0,15));
@@ -120,7 +141,7 @@ namespace CodexRelay {
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true};
         if(!site.Valid() || others.Any(p=>p!=old && String.Equals(p.id,name,StringComparison.OrdinalIgnoreCase))) {
-          Warn("请使用唯一的英文、数字或短横线 ID 和有效的 HTTPS 根地址，不含密钥、参数或 /responses。");return;
+          Warn("站点 ID 只能包含英文字母、数字、下划线或短横线，不能重复。请填写有效的 HTTPS 根地址，不含密钥、参数或 /responses。");return;
         }
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);return;}

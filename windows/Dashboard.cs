@@ -6,6 +6,8 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Shapes;
 using System.Windows.Threading;
@@ -18,9 +20,14 @@ namespace CodexRelay {
     readonly PriorityList priority;
     readonly Grid gauges=new Grid();
     readonly UniformGrid routes=new UniformGrid{Columns=3};
-    readonly TextBlock updated=Txt("",12,"#AEBED2"),status=Txt("",13,Gray),recent=Txt("",12,Gray);
-    readonly Button refresh,follow,enable,quit,close;
+    readonly TextBlock updated=Txt("",12,"#C2D5DF"),status=Txt("",12,Teal,true),recent=Txt("",12,Gray);
+    readonly TextBlock count=Txt("",12,Gray,true);
+    readonly Button follow,enable,quit,close,pin;
+    readonly Popup picker=new Popup{AllowsTransparency=true,StaysOpen=true,Placement=PlacementMode.Bottom,VerticalOffset=5};
+    readonly StackPanel choices=new StackPanel();
+    readonly RotateTransform chevron=new RotateTransform();
     readonly Border subscription,routingCard,directCard;
+    readonly Border indicator;
     readonly StackPanel bottom;
     readonly TextBlock provider=Txt("",19,White,true),directNote=Paragraph("","#C6D6E8");
     Discovery catalog;
@@ -32,26 +39,64 @@ namespace CodexRelay {
     readonly Button import;
     DateTime lastSettings,lastStatus;
     string gaugeStamp,uiStamp,requested,shownMode;
-    bool saving,closeAfterSave;
+    bool saving,closeAfterSave,leaving;
+    readonly bool cachePanel;
+    readonly DispatcherTimer idle=new DispatcherTimer();
     readonly Notification published,activate,shutdown;
-    public static void Open() {
+    public static void Open(bool warm=false) {
       bool created;
+      // Keep an early click pending while the first WPF window initializes.
+      using(var wake=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".activate"))
       using(var mutex=new Mutex(true,Local.Scope+".panel",out created)) {
-        if(!created){Local.Signal(".activate");return;}
-        var app=new Application();
-        try {app.Run(new Dashboard(true));}
-        catch {MessageBox.Show("无法加载面板，请检查配置及安装文件。","Codex Relay");}
+        if(!created){if(!warm)wake.Set();return;}
+        var app=new Application{ShutdownMode=ShutdownMode.OnMainWindowClose};
+        try {
+          var panel=new Dashboard(true,true);
+          app.MainWindow=panel;
+          if(warm)panel.Prepare();
+          else panel.Present();
+          app.Run();
+        } catch {if(!warm)MessageBox.Show("无法加载面板，请检查配置及安装文件。","Codex Relay");}
       }
     }
-    public Dashboard(bool live):base("Codex Relay",660) {
+    internal void Prepare() {
+      new WindowInteropHelper(this).EnsureHandle();
+      Refresh(false);
+      ((FrameworkElement)Content).Measure(new Size(Width,MaxHeight));
+      WaitHidden(15);
+    }
+    void WaitHidden(int seconds) {
+      timer.Stop();
+      idle.Interval=TimeSpan.FromSeconds(seconds);
+      idle.Start();
+    }
+    internal void Present() {
+      if(leaving)return;
+      idle.Stop();
+      if(OwnedWindows.Count>0){OwnedWindows[0].Activate();return;}
+      if(!IsVisible) {
+        Refresh(false);
+        Show();
+        timer.Start();
+      }
+      if(WindowState==WindowState.Minimized)WindowState=WindowState.Normal;
+      if(ShowActivated)Activate();
+    }
+    void ExitPanel(){
+      if(OwnedWindows.Count!=0)return;
+      leaving=true;Close();
+    }
+    public Dashboard(bool live,bool cache=false):base("Codex Relay",660) {
+      cachePanel=cache;
       priority=new PriorityList(list,Scroller,Move);
-      Deactivated+=(s,e)=>priority.Finish(false);
-      Closed+=(s,e)=>priority.Finish(false);
+      Deactivated+=(s,e)=>{DismissPicker();priority.Finish(false);};
+      Closed+=(s,e)=>{DismissPicker();priority.Finish(false);};
       follow=Btn("",ToggleFollow,"Transparent");
       follow.Padding=new Thickness(0);
       close=(Button)Tools.Children[1];
-      quit=Btn("退出 Relay",Quit,White,Ink,"exit");
-      Tools.Children.Insert(0,Gap(quit,0,0,9,0));
+      quit=Btn("退出 Relay",Quit,"Transparent",Ink,"exit");
+      Tools.Children.Insert(0,Gap(quit,0,0,4,0));
+      Tools.Children.Insert(0,Gap(new Border{Width=1,Height=16,Background=B("#CDD7E1")},0,0,4));
       Tools.Children.Insert(0,Gap(follow,0,0,16,0));
       var direct=new StackPanel();
       direct.Children.Add(Pair(Txt("Codex 直连",15,Signal,true),
@@ -64,48 +109,71 @@ namespace CodexRelay {
       directCard=Box(direct,Ink,18,17,Ink);
       Body.Children.Add(directCard);
       var summary=new StackPanel();
-      refresh=IconButton("refresh","刷新额度和密钥",()=>{Local.Signal(".refresh");updated.Text="正在刷新…";gaugeStamp=null;},"#D4E0EF");
-      summary.Children.Add(Pair(Txt("ChatGPT 订阅",15,White,true),Row(updated,Gap(refresh,6))));
+      var refresh=IconButton("refresh","刷新额度和密钥",()=>{Local.Signal(".refresh");updated.Text="正在刷新…";gaugeStamp=null;},"#D4E0EF");
+      summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),Row(updated,Gap(refresh,6))));
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
-      summary.Children.Add(Gap(gauges,0,10,0,5));
+      summary.Children.Add(Gap(gauges,0,3,8,0));
       subscription=Box(summary,Ink,0,17,Ink);
-      subscription.Padding=new Thickness(21,12,14,16);
-      subscription.Background=directCard.Background=new LinearGradientBrush(Color.FromRgb(32,54,81),Color.FromRgb(15,29,51),18);
+      subscription.Padding=new Thickness(22,10,14,18);
+      subscription.Background=directCard.Background=QuotaBackdrop();
       Body.Children.Add(subscription);
       var routing=new StackPanel();
-      routing.Children.Add(Pair(Txt("推理方式",16,Ink,true),status));
+      status.MaxWidth=348;
+      indicator=Box(status,"#E9F8F4",0,12,"#E9F8F4");
+      indicator.Padding=new Thickness(10,4,10,4);
+      routing.Children.Add(Pair(Txt("推理方式",16,Ink,true),indicator));
       routes.Children.Add(Btn("自动选择",()=>ChangeMode("auto")));
       routes.Children.Add(Btn("仅官方",()=>ChangeMode("official")));
-      routes.Children.Add(Btn("固定站点",Choose));
-      routing.Children.Add(Gap(Box(routes,Pale,4,11,Pale),0,13));
-      routing.Children.Add(Gap(Pair(reserveSummary,Btn("预留与提醒",ChangeReserve,Pale,Ink,"gear")),0,9));
+      pin=Btn("固定站点",Choose);
+      routes.Children.Add(pin);
+      SetupPicker();
+      routing.Children.Add(Gap(Box(routes,"#EFF3F7",4,11,"#EFF3F7"),0,12));
+      var reserve=Btn("预留与提醒",ChangeReserve,"Transparent",Teal,"gear");
+      reserve.Padding=new Thickness(6,0,6,0);
+      routing.Children.Add(Gap(Pair(reserveSummary,reserve),2,7));
       routing.Children.Add(warning);
       routingCard=Box(routing);
-      Body.Children.Add(Gap(routingCard,0,14));
+      routingCard.Padding=new Thickness(17,15,17,9);
+      Body.Children.Add(Gap(routingCard,0,12));
       import=Btn("从 Codex 导入",Import,White,Ink,"import");
       var add=Btn("添加",()=>Edit(null),Teal,White,"plus");
-      Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(Txt("拖动调整优先级",12,Gray),10,2)),Row(import,Gap(add,8))),1,20,1,11));
+      var total=Box(count,"#E4EAF1",0,7,"#E4EAF1");
+      total.Padding=new Thickness(7,2,7,2);
+      Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(total,9,1)),Row(import,Gap(add,8))),1,17,1,10));
       Body.Children.Add(Box(list,White,0));
       bottom=Row(Symbol("time",Gray,15),Gap(recent,6));
-      Body.Children.Add(Gap(bottom,2,14,1,6));
+      recent.MaxWidth=545;
+      Body.Children.Add(Gap(bottom,2,12,1,0));
       if(live) {
-        shutdown=Listen(".closePanel",()=>{if(OwnedWindows.Count==0)Close();});
-        activate=Listen(".activate",()=>{WindowState=WindowState.Normal;Activate();});
-        published=Listen(".published",()=>Refresh(false));
+        shutdown=Listen(".closePanel",ExitPanel);
+        activate=Listen(".activate",Present);
+        published=Listen(".published",()=>{if(IsVisible)Refresh(false);else if(!Local.Running())ExitPanel();});
         timer.Tick+=(s,e)=>Refresh(false);
-        Closing+=(s,e)=>{if(saving){closeAfterSave=true;e.Cancel=true;}};
-        Closed+=(s,e)=>{timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();};
+        idle.Tick+=(s,e)=>ExitPanel();
+        Closing+=(s,e)=>{
+          if(saving){closeAfterSave=true;e.Cancel=true;return;}
+          if(!leaving && cachePanel && !Direct && IsVisible && Local.Running()) {
+            e.Cancel=true;
+            Hide();
+            WaitHidden(60);
+          }
+        };
+        Closed+=(s,e)=>{idle.Stop();timer.Stop();published.Dispose();activate.Dispose();shutdown.Dispose();};
         Loaded+=(s,e)=>{
-          Refresh(true);timer.Start();
-          if(!Direct && (!state.ready || state.quota==null || Local.Now-state.quota.updated>=60))Local.Signal(".refresh");
+          if(cfg==null || Direct)Refresh(true);
+          timer.Start();
+          if(!Direct && state.ready && (state.quota==null || Local.Now-state.quota.updated>=60))Local.Signal(".refresh");
         };
       }
     }
     Notification Listen(string suffix,Action callback) {
-      return new Notification(suffix,()=>Dispatcher.BeginInvoke(new Action(()=>{if(IsLoaded)callback();})));
+      return new Notification(suffix,()=>Dispatcher.BeginInvoke(callback));
     }
-    protected override bool CancelGesture(){return priority!=null && priority.Finish(false);}
+    protected override bool CancelGesture(){
+      if(picker.IsOpen){DismissPicker();pin.Focus();return true;}
+      return priority!=null && priority.Finish(false);
+    }
     bool Direct {get{return state==null || state.detached || state.external || state.login=="api" || state.login=="signedOut";}}
     void Quit() {
       if(Direct && !Local.Running()){Close();return;}
@@ -156,7 +224,7 @@ namespace CodexRelay {
           state=!running || r.Year<2000?new State{detached=true}:Local.Read<State>(Local.Status);
           lastStatus=r;
         }
-        if(Direct && (force || lastUser!=File.GetLastWriteTimeUtc(Local.CodexConfig)))Scan();
+        if(IsVisible && Direct && (force || lastUser!=File.GetLastWriteTimeUtc(Local.CodexConfig)))Scan();
         if(!Direct)lastUser=DateTime.MinValue;
         Render(cfg,state);
       }catch {status.Text="正在同步本机服务…";}
@@ -189,6 +257,7 @@ namespace CodexRelay {
       }
       var paused=(state.paused??new Pause[0]).Where(p=>p.until>Local.Now).ToArray();
       if(!direct)RenderRouting(paused);
+      else DismissPicker();
       RenderSites(direct,paused);
     }
     void RenderRouting(Pause[] paused) {
@@ -199,8 +268,8 @@ namespace CodexRelay {
         gauges.Children.Clear();
         for(int i=0;i<2;i++){
           var w=q==null || q.windows==null?null:q.windows.FirstOrDefault(p=>p.mins==(i==0?300:10080));
-          var block=Gauge(w,i==0?"5 小时额度":"每周额度",i==0?Signal:Amber);
-          if(i==1)Gap(block,12);
+          var block=Gauge(w,i==0?"5 小时剩余":"每周剩余",i==0?Signal:Amber);
+          Gap(block,i==0?0:17,0,i==0?17:0);
           Grid.SetColumn(block,i);gauges.Children.Add(block);
         }
         updated.Text=q==null || q.updated==0?"等待读取额度":
@@ -210,11 +279,14 @@ namespace CodexRelay {
       bool switched=q!=null && q.until>Local.Now && !String.IsNullOrEmpty(q.reason);
       bool exhausted=switched && q.reason=="exhausted";
       var available=(state.usable??new string[0]).FirstOrDefault(id=>!paused.Any(p=>p.id==id));
+      bool issue=state.unavailable;
       if(cfg.mode=="auto" && switched) {
+        issue|=available==null;
         string reason=q.scoped?"当前模型受限":exhausted?"额度已用尽":"已到预留线";
         next=reason+(available!=null?" · 优先 "+available:paused.Length>0?" · 站点冷却中":
           cfg.strictReserve?" · 暂停推理":" · 无密钥，走官方");
       } else if(cfg.mode!="official" && cfg.mode!="auto" && state.usable!=null && !state.usable.Contains(cfg.mode)) {
+        issue=true;
         next="固定站点不可用 · 请检查密钥";
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
@@ -227,9 +299,18 @@ namespace CodexRelay {
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
       routes.IsEnabled=state.CanSelect();
       ShowMode(requested??cfg.mode);
-      if(routes.IsEnabled && (requested!=null || state.mode!=cfg.mode))next="正在切换…";
+      if(!routes.IsEnabled)DismissPicker();
       string live=state.ready?next:state.phase=="sleep"?"待机 · 收到请求时唤醒":state.phase=="retry"?"重试连接中":"正在启动…";
-      status.Text="●  "+live;status.Foreground=B(state.ready?Teal:Gray);
+      bool pending=routes.IsEnabled && state.ready && (requested!=null || state.mode!=cfg.mode);
+      // Keep the last acknowledgement for a fast switch. A stalled worker
+      // must not leave a misleading success badge on the next timer tick.
+      if(!pending || status.Text=="" || DateTime.UtcNow>=ackDeadline) {
+        if(pending)live="等待切换确认";
+        bool ready=state.ready && !pending && routes.IsEnabled;
+        status.Text="●  "+live;status.ToolTip=live;
+        status.Foreground=B(issue?Red:ready?Teal:Gray);
+        indicator.Background=B(issue?"#FFF1E6":ready?"#E9F8F4":Pale);
+      }
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
@@ -241,8 +322,10 @@ namespace CodexRelay {
     void RenderSites(bool direct,Pause[] paused) {
       var controls=((StackPanel)import.Content).Children;
       ((TextBlock)controls[1]).Text=state.imports==0?"从 Codex 导入":"从 Codex 导入  ·  "+state.imports;
-      string u=direct+"|"+cfg.alwaysOn+Local.Serialize(state.usable)+Local.Serialize(state.unlinked)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
+      string u=direct+"|"+cfg.alwaysOn+"|"+state.unavailable+Local.Serialize(state.usable)+Local.Serialize(state.unlinked)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
       if(u==uiStamp || priority.Active)return;
+      ResetPicker();
+      count.Text=cfg.providers.Count.ToString();
       uiStamp=u;
       bool enabled=direct || !cfg.alwaysOn;
       var toggle=new Border{Background=B(enabled?Teal:"#BAC5D0"),Padding=new Thickness(3),
@@ -252,12 +335,6 @@ namespace CodexRelay {
       priority.Clear();
       for(int i=0;i<cfg.providers.Count;i++){
         Site p=cfg.providers[i];
-        var name=Txt(p.id,15,Ink,true);
-        name.MaxWidth=200;name.HorizontalAlignment=HorizontalAlignment.Left;
-        var detail=Txt(new Uri(p.baseUrl).Authority,12,Gray);
-        detail.MaxWidth=240;detail.ToolTip=p.baseUrl;detail.HorizontalAlignment=HorizontalAlignment.Left;
-        var label=new StackPanel();
-        label.Children.Add(name);label.Children.Add(Gap(detail,0,3));
         string source=Badge(p,direct);
         bool ok=source=="环境变量" || source=="配置文件" || source=="本机加密";
         var pause=cfg.mode=="auto" && ok?paused.FirstOrDefault(x=>x.id==p.id):null;
@@ -266,7 +343,7 @@ namespace CodexRelay {
         badge.ToolTip=pause!=null?"上次请求的模型和接口暂时不可用，到时按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
-        priority.Add(p.id,label,Row(Gap(badge,0,0,12),edit),cfg.providers.Count>1);
+        priority.Add(p.id,SiteLabel(p,false),Row(Gap(badge,0,0,12),edit),cfg.providers.Count>1);
       }
       if(cfg.providers.Count==0) {
         list.Children.Add(Gap(Paragraph("还没有备用站点。导入 Codex 的服务商，或添加支持 Responses API 的 HTTPS 地址。"),20,19,20,19));
@@ -286,41 +363,88 @@ namespace CodexRelay {
     bool Usable(Site s) {
       return !s.disabled && state.usable!=null && state.usable.Contains(s.id);
     }
+    static DockPanel SiteLabel(Site site,bool compact) {
+      string initial=site.id[0].ToString().ToUpperInvariant();
+      int n=initial[0]%3;
+      string bg=site.disabled?Pale:n==0?"#E5F6F2":n==1?"#E7EEFC":"#F1ECFC";
+      string fg=site.disabled?Gray:n==0?Teal:n==1?"#365DAB":"#7055A4";
+      var letter=Txt(initial,16,fg,true);
+      letter.TextAlignment=TextAlignment.Center;
+      var tile=Box(letter,bg,0,10,bg);
+      tile.Width=tile.Height=compact?30:34;
+      var name=Txt(site.id,compact?13:15,site.disabled?Gray:Ink,true);
+      var label=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
+      label.Children.Add(name);
+      label.Children.Add(Gap(Txt(new Uri(site.baseUrl).Authority,compact?11:12,Gray),0,compact?1:3));
+      var row=new DockPanel{ToolTip=site.id+"  ·  "+site.baseUrl};
+      row.Children.Add(Gap(tile,0,0,compact?9:11));
+      row.Children.Add(label);
+      return row;
+    }
+    static Brush QuotaBackdrop() {
+      var tile=new DrawingGroup();
+      var bounds=new Rect(0,0,616,150);
+      tile.ClipGeometry=new RectangleGeometry(bounds);
+      using(var dc=tile.Open()) {
+        dc.DrawRectangle(new LinearGradientBrush(Color.FromRgb(20,36,62),Color.FromRgb(22,67,79),14),null,bounds);
+        var pen=new Pen(B("#135FF3D5"),.8);
+        for(int i=0;i<14;i++) {
+          var wave=new StreamGeometry();
+          using(var g=wave.Open()) {
+            g.BeginFigure(new Point(175+i*12,170),false,false);
+            g.BezierTo(new Point(385,40+i*11),new Point(480,220-i*12),new Point(638,8+i*6),true,false);
+          }
+          dc.DrawGeometry(null,pen,wave);
+        }
+      }
+      var brush=new DrawingBrush(tile);
+      brush.Freeze();
+      return brush;
+    }
     static StackPanel Gauge(Period w,string name,string color) {
       bool known=w!=null && (w.reset==0||w.reset>Local.Now);
-      int left=known?(int)Math.Round(100-w.used):0;
-      const double r=34;
-      var ring=new Grid{Width=80,Height=80};
-      ring.Children.Add(new Ellipse{Width=68,Height=68,Stroke=B("#38506A"),StrokeThickness=6});
-      if(left>0) {
-        var arc=new Ellipse{Width=68,Height=68,Stroke=B(color),StrokeThickness=6,StrokeStartLineCap=PenLineCap.Round,
-          StrokeEndLineCap=PenLineCap.Round,RenderTransformOrigin=new Point(.5,.5),RenderTransform=new RotateTransform(-90)};
-        if(left<100)arc.StrokeDashArray=new DoubleCollection{2*Math.PI*(r-3)*left/600,100};
-        ring.Children.Add(arc);
-      }
-      var amount=Txt(known?left+"%":"—",19,White,true);
-      amount.HorizontalAlignment=HorizontalAlignment.Center;ring.Children.Add(amount);
-      var data=new StackPanel{VerticalAlignment=VerticalAlignment.Center};
-      data.Children.Add(Txt(name+"剩余",14,White,true));
-      data.Children.Add(Gap(Txt(known && w.reset>0?Clock(w.reset,"MM-dd HH:mm")+" 重置":"等待更新",12,"#BDCCDF"),0,6));
-      return Row(ring,Gap(data,10));
+      double left=known?Math.Max(0,Math.Min(100,100-w.used)):0;
+      var data=new StackPanel();
+      var value=Txt(known?Math.Round(left)+"%":"—",30,White,true);
+      data.Children.Add(Pair(Txt(name,14,"#D6E2EF",true),value));
+      var track=new Grid{Height=6};
+      track.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(left,GridUnitType.Star)});
+      track.ColumnDefinitions.Add(new ColumnDefinition{Width=new GridLength(100-left,GridUnitType.Star)});
+      if(left>0)track.Children.Add(Box(null,color,0,3,color));
+      data.Children.Add(Gap(Box(track,"#405871",0,3,"#405871"),0,7,0,9));
+      const string muted="#C1D4E3";
+      data.Children.Add(Row(Symbol("cycle",muted,14),Gap(Txt(known && w.reset>0?Clock(w.reset,"MM-dd HH:mm")+" 重置":"等待更新",12,muted),5)));
+      return data;
     }
     void ShowMode(string mode) {
       if(shownMode==mode)return;
+      ResetPicker();
       shownMode=mode;
       StyleMode(0,"自动选择","auto",mode=="auto");
       StyleMode(1,"仅官方","shield",mode=="official");
-      StyleMode(2,"固定站点  ▾","pin",mode!="auto" && mode!="official");
+      bool fixedMode=mode!="auto" && mode!="official";
+      StyleMode(2,fixedMode?mode:"固定站点","pin",fixedMode);
     }
     void StyleMode(int index,string label,string icon,bool selected) {
       var button=(Button)routes.Children[index];
-      if(button.Tag!=null && (bool)button.Tag==selected)return;
+      if(button!=pin && button.Tag!=null && (bool)button.Tag==selected)return;
       button.Tag=selected;
-      button.Height=36;
-      button.Background=B(selected?White:"Transparent");
-      button.BorderThickness=new Thickness(selected?1:0);
-      var color=selected?Teal:Gray;
-      button.Content=Row(Gap(Symbol(icon,color),0,0,6),Txt(label,13,color,true));
+      button.Height=37;
+      button.Background=B(selected?Teal:"Transparent");
+      button.BorderThickness=new Thickness(0);
+      var color=selected?White:Gray;
+      var text=Txt(label,13,color,true);
+      var content=Row(Gap(Symbol(icon,color),0,0,6),text);
+      if(button==pin) {
+        text.MaxWidth=105;
+        var arrow=Symbol("down",color,15);
+        arrow.RenderTransformOrigin=new Point(.5,.5);
+        arrow.RenderTransform=chevron;
+        content.Children.Add(Gap(arrow,6));
+        button.ToolTip=selected?"固定站点 · "+label:"选择固定使用的站点";
+        System.Windows.Automation.AutomationProperties.SetName(button,selected?"固定站点 "+label:"固定站点");
+      }
+      button.Content=content;
     }
     void Save(Action<Settings> edit) {
       try {Local.Change(edit,Direct);Refresh(true);}
@@ -342,11 +466,12 @@ namespace CodexRelay {
     }
     // This single writer serializes clicks. While a save is pending, replace
     // the queued choice rather than racing two independent checks or writes.
+    DateTime ackDeadline;
     async void ChangeMode(string id) {
       if(!routes.IsEnabled || id==requested || (requested==null && id==cfg.mode && id==state.mode))return;
       requested=id;
+      ackDeadline=DateTime.UtcNow.AddMilliseconds(250);
       ShowMode(id);
-      status.Text="●  正在切换…";
       if(saving)return;
       saving=true;
       while(requested!=null) {
@@ -362,18 +487,66 @@ namespace CodexRelay {
         }
       }
       saving=false;
-      if(closeAfterSave){Close();return;}
+      if(closeAfterSave){closeAfterSave=false;Close();return;}
       Refresh(true);
     }
-    void Choose() {
-      var menu=new ContextMenu{Placement=PlacementMode.Bottom,PlacementTarget=routes.Children[2],MinWidth=182,FontFamily=Sans,FontSize=14};
+    void SetupPicker() {
+      var view=new ScrollViewer{Content=choices,MaxHeight=270,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
+        HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
+      var surface=Box(view,White,5,12,"#CFDBE4");
+      surface.Width=268;
+      System.Windows.Documents.TextElement.SetFontFamily(surface,Sans);
+      picker.Child=surface;
+      picker.PlacementTarget=pin;
+      PreviewMouseDown+=(s,e)=>{if(!pin.IsMouseOver && !surface.IsMouseOver)DismissPicker();};
+      LocationChanged+=(s,e)=>DismissPicker();
+      IsVisibleChanged+=(s,e)=>{if(!IsVisible)DismissPicker();};
+      Scroller.ScrollChanged+=(s,e)=>{if(e.VerticalChange!=0)DismissPicker();};
+      pin.PreviewKeyDown+=(s,e)=>{
+        if(e.Key!=Key.Down && e.Key!=Key.Up)return;
+        e.Handled=true;
+        if(!picker.IsOpen)Choose();
+        if(picker.IsOpen)choices.MoveFocus(new TraversalRequest(e.Key==Key.Down?FocusNavigationDirection.First:FocusNavigationDirection.Last));
+      };
+      KeyboardNavigation.SetDirectionalNavigation(choices,KeyboardNavigationMode.Cycle);
+      choices.PreviewKeyDown+=(s,e)=>{
+        if(e.Key==Key.Tab || e.Key==Key.Escape){e.Handled=true;DismissPicker();pin.Focus();}
+      };
+    }
+    void DismissPicker() {
+      if(!picker.IsOpen)return;
+      picker.IsOpen=false;
+      chevron.Angle=0;
+    }
+    void ResetPicker() {
+      DismissPicker();
+      choices.Children.Clear();
+    }
+    void BuildChoices() {
       foreach(var p in cfg.providers) {
-        var item=new MenuItem{Header=p.id,IsChecked=(requested??cfg.mode)==p.id,IsEnabled=Usable(p)};
-        item.Click+=(s,e)=>ChangeMode(p.id);
-        menu.Items.Add(item);
+        bool selected=(requested??cfg.mode)==p.id;
+        bool usable=Usable(p);
+        var item=Btn("",()=>{DismissPicker();pin.Focus();ChangeMode(p.id);},selected?Mint:"Transparent");
+        item.Height=50;
+        item.Padding=new Thickness(10,0,10,0);
+        item.HorizontalContentAlignment=HorizontalAlignment.Stretch;
+        item.IsEnabled=usable;
+        var label=SiteLabel(p,true);
+        System.Windows.Automation.AutomationProperties.SetName(item,p.id+(selected?" 已固定":""));
+        if(!usable)item.Content=Pair(label,Txt(Badge(p,false),12,Gray));
+        else if(selected)item.Content=Pair(label,Symbol("check",Teal,17));
+        else item.Content=label;
+        choices.Children.Add(item);
       }
-      if(menu.Items.Count==0){Import();return;}
-      menu.IsOpen=true;
+      ((ScrollViewer)((Border)picker.Child).Child).ScrollToTop();
+    }
+    void Choose() {
+      if(picker.IsOpen){DismissPicker();return;}
+      if(cfg.providers.Count==0){Import();return;}
+      if(choices.Children.Count==0)BuildChoices();
+      picker.HorizontalOffset=pin.ActualWidth-((Border)picker.Child).Width;
+      picker.IsOpen=true;
+      chevron.Angle=180;
     }
     void Move(int from,int to){
       var ids=cfg.providers.Select(p=>p.id).ToArray();

@@ -144,12 +144,40 @@ test('validation errors stay local to one site and explicit refusals allow a new
 })
 
 test('partial or billable results never negotiate a different cache field or provider',async t=>{
-  for(const [status,error] of [[400,{param:'prompt_cache_key',code:'unsupported_parameter'}],
-    [429,{code:'usage_limit_reached'}]]) {
-    const r=await setup(t,()=>response(status,{error,usage:{total_tokens:4}}))
-    if(status===400)r.quota.update(rate(100,30))
+  const cacheError={param:'prompt_cache_key',code:'unsupported_parameter'}
+  const quotaError={code:'usage_limit_reached'}
+  for(const [status,payload,from] of [
+    [400,{error:cacheError,usage:{total_tokens:4}},'a.test'],
+    [400,{error:cacheError,usage:{input_tokens:4}},'a.test'],
+    [400,{error:cacheError,usage:{input_tokens_details:{cache_write_tokens:2048}}},'a.test'],
+    [422,{error:cacheError,usage:{input_tokens_details:{cached_tokens:1024}}},'a.test'],
+    [422,{error:cacheError,response:{usage:{output_tokens:1}}},'a.test'],
+    [429,{error:quotaError,usage:{total_tokens:4}},'chatgpt.com'],
+    [429,{response:{error:quotaError,output:[{type:'function_call'}]}},'chatgpt.com'],
+    [429,{response:{error:quotaError,usage:{total_tokens:4}}},'a.test'],
+    [429,{error:quotaError,usage:{prompt_tokens:4}},'a.test'],
+    [429,{error:quotaError,usage:{completion_tokens:1}},'a.test']
+  ]) {
+    const r=await setup(t,()=>response(status,payload))
+    if(from==='a.test')r.quota.update(rate(100,30))
     await r.request()
-    assert.deepEqual(r.targets(),[status===400?'a.test':'chatgpt.com'])
+    assert.deepEqual(r.targets(),[from])
+  }
+})
+
+test('an SSE failure with output or billed tokens is forwarded without replay',async t=>{
+  for(const [from,details] of [
+    ['chatgpt.com',{usage:{input_tokens:3}}],
+    ['chatgpt.com',{output:[{type:'function_call'}]}],
+    ['a.test',{usage:{total_tokens:3}}],
+    ['a.test',{item:{type:'function_call',name:'test'}}],
+    ['a.test',{response:{usage:{output_tokens:2}}}]
+  ]) {
+    const data=frame('error',{error:{code:'usage_limit_reached'},...details})
+    const r=await setup(t,()=>response(200,[data],true))
+    if(from==='a.test')r.quota.update(rate(100,30))
+    assert.equal(await (await r.request()).text(),data)
+    assert.deepEqual(r.targets(),[from])
   }
 })
 
@@ -591,6 +619,64 @@ test('repeated paid resets stop after one native retry even if request IDs chang
   assert.equal(r.calls.length,7)
 })
 
+function interrupted(data,code='ECONNRESET',status=200,sse=true) {
+  const result=response(status,[],sse)
+  result.stream=Readable.from((async function*(){
+    if (data) {
+      yield Buffer.from(data.slice(0,8))
+      yield Buffer.from(data.slice(8))
+      await new Promise(resolve=>setTimeout(resolve,10))
+    }
+    throw Object.assign(new Error('private detail'),{code})
+  })())
+  return result
+}
+
+test('a reset at an intact SSE opening can defer to the client without replaying or cooling down the site',async t=>{
+  for(const data of ['',': ping\n\n',frame('response.created')+frame('ping')+frame('response.in_progress')]) {
+    const r=await setup(t,(_req,n)=>n===1?interrupted(data):success())
+    r.quota.update(rate(100,50))
+    const first=await r.request()
+    assert.equal(first.status,502)
+    assert.doesNotMatch(await first.text(),/private detail|response.created|a-key|a\.test/)
+    assert.deepEqual(r.targets(),['a.test'])
+    assert.deepEqual(r.events,[['north','retry',0]])
+    assert.equal((await r.request()).status,200)
+    assert.deepEqual(r.targets(),['a.test','a.test'])
+  }
+})
+
+test('header and opening SSE resets share the same single recovery per input',async t=>{
+  for(const sent of [0,1,2]) {
+    const r=await setup(t,(_req,n)=>{
+      if (n===sent) throw beforeReply()
+      return interrupted(frame('response.created'),'ERR_STREAM_PREMATURE_CLOSE')
+    })
+    r.config.mode='north'
+    assert.equal((await r.request()).status,502)
+    const second=await r.request()
+    assert.equal(second.status,400)
+    assert.match(await second.text(),/已停止重试/)
+    assert.deepEqual(r.targets(),['a.test','a.test'])
+  }
+})
+
+test('partial frames, unfamiliar metadata, timeouts, JSON and non-200 responses cannot request a retry',async t=>{
+  for(const args of [
+    [frame('response.created')+'data: {"type":"response.output_text.delta"'],
+    ['event: response.output_item.added\n\n'],
+    [frame('response.created',{response:{error:{code:'server_error'}}})],
+    [frame('response.metadata')],[frame('ping'),'ETIMEDOUT'],
+    ['','ECONNRESET',200,false],['','ECONNRESET',202],['','ECONNRESET',429]
+  ]) {
+    const r=await setup(t,()=>interrupted(...args))
+    r.quota.update(rate(100,50))
+    assert.equal((await r.request()).status,400)
+    assert.deepEqual(r.targets(),['a.test'])
+    assert.deepEqual(r.events,[['north','uncertain',0]])
+  }
+})
+
 test('native retry respects mode changes and recovery of the subscription',async t=>{
   const r=await setup(t,()=>{r.config.mode='official';throw beforeReply()})
   r.config.mode='north'
@@ -627,22 +713,20 @@ test('API sign-in, signed out and stale unaffiliated inference cannot switch to 
   assert.deepEqual(r.targets(),['chatgpt.com'])
 })
 
-test('a lost upstream stream after output reports one failure without replay',async t=>{
-  const r=await setup(t,()=>{
-    const result=success()
-    result.stream=Readable.from((async function*(){
-      yield Buffer.from(frame('response.output_text.delta',{delta:'first'}))
-      await new Promise(resolve=>setTimeout(resolve,50))
-      throw Object.assign(new Error('fixture'),{code:'ECONNRESET'})
-    })())
-    return result
-  })
-  r.quota.update(rate(100,50))
-  await assert.rejects(async()=>await (await r.request()).text())
-  // Pipeline teardown may finish just after the client observes EOF.
-  for(let i=0;i<50 && r.events.length<2;i++)await new Promise(resolve=>setTimeout(resolve,10))
-  assert.deepEqual(r.targets(),['a.test'])
-  assert.deepEqual(r.events.at(-1),['north','connection',0])
+test('a lost upstream stream after text, tools or billed tokens reports one failure without replay',async t=>{
+  for(const data of [
+    frame('response.output_text.delta',{delta:'first'}),
+    frame('response.output_item.added',{item:{type:'function_call'}}),
+    frame('response.in_progress',{response:{usage:{input_tokens:9}}})
+  ]) {
+    const r=await setup(t,()=>interrupted(frame('response.created')+data))
+    r.quota.update(rate(100,50))
+    await assert.rejects(async()=>await (await r.request()).text())
+    // Pipeline teardown may finish just after the client observes EOF.
+    for(let i=0;i<50 && r.events.length<2;i++)await new Promise(resolve=>setTimeout(resolve,10))
+    assert.deepEqual(r.targets(),['a.test'])
+    assert.deepEqual(r.events,[['north','http',200],['north','connection',0]])
+  }
 })
 
 test('a paid stream ending on keepalives is not success and is never replayed',async t=>{
@@ -698,7 +782,38 @@ test('cache grouping isolates account, model, thread and site and never invents 
   assert.ok(payloads.every(p=>!p.prompt_cache_options && !p.prompt_cache_retention && p.store===false))
 })
 
-test('an explicit cache parameter rejection downgrades only that site and never leaks a key to compact',async t=>{
+test('grouping headers carry only the same pseudonym as the cache key and only when supplied together',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  const original={...prompt,image:{context_compression:'enabled',identity:'private'},
+    prompt_cache_options:{mode:'explicit',retention:'12h'},prompt_cache_retention:'24h'}
+  await r.request('/responses',original,{'session-id':'private','x-client-request-id':'unique-id'})
+  const [native]=r.calls
+  const body=JSON.parse(native.body)
+  assert.deepEqual(body.image,{context_compression:'enabled'})
+  assert.deepEqual(body.prompt_cache_options,{mode:'explicit'})
+  assert.equal(body.prompt_cache_retention,undefined)
+  assert.equal(native.headers['session-id'],body.prompt_cache_key)
+  assert.equal(native.headers['thread-id'],body.prompt_cache_key)
+  assert.equal(native.headers['x-client-request-id'],undefined)
+  assert.match(body.prompt_cache_key,/^[a-f0-9]{64}$/)
+  const naked={...prompt,prompt_cache_key:undefined}
+  await r.request('/responses',naked,{'thread-id':'',session_id:'private','user-agent':'Codex private'})
+  const alias=r.calls.at(-1)
+  assert.equal(alias.headers.session_id,body.prompt_cache_key)
+  assert.equal(alias.headers['user-agent'],undefined)
+  assert.equal(alias.headers['session-id'],undefined)
+  assert.equal(alias.headers['thread-id'],undefined)
+  await r.request('/responses',naked,{'thread-id':''})
+  const metadataOnly=r.calls.at(-1)
+  assert.equal(JSON.parse(metadataOnly.body).prompt_cache_key,undefined)
+  await r.request('/responses',{...naked,client_metadata:{thread_id:'private'}},{'thread-id':''})
+  assert.equal(JSON.parse(r.calls.at(-1).body).prompt_cache_key,body.prompt_cache_key)
+  assert.equal(r.calls.at(-1).headers['thread-id'],undefined)
+  for(const req of r.calls)assert.doesNotMatch(JSON.stringify(req.headers)+req.body,/private|alice|unique-id/)
+})
+
+test('an explicit cache parameter rejection downgrades only that route and never leaks a key to compact',async t=>{
   const r=await setup(t,(req,n)=>{
     if(n===1)return response(400,{error:{code:'unsupported_parameter',param:'prompt_cache_key'}})
     if(req.url.endsWith('/compact'))return response(200,{output:[{type:'compaction'}]})
@@ -706,12 +821,16 @@ test('an explicit cache parameter rejection downgrades only that site and never 
   })
   r.config.mode='north'
   assert.equal((await r.request()).status,200)
+  r.config.providers=parseProviders(r.config.providers)
   await r.request()
+  await r.request('/responses',{...prompt,model:'gpt-6'})
   r.config.mode='studio'
   await r.request()
   await r.request('/responses/compact',prompt)
-  assert.deepEqual(r.calls.map(c=>!!JSON.parse(c.body).prompt_cache_key),[true,false,false,true,false])
-  assert.deepEqual(r.targets(),['a.test','a.test','a.test','c.test','c.test'])
+  assert.deepEqual(r.calls.map(c=>!!JSON.parse(c.body).prompt_cache_key),[true,false,false,true,true,false])
+  assert.equal(r.calls[0].headers['thread-id'],r.calls[2].headers['thread-id'])
+  assert.equal(r.calls.at(-1).headers['thread-id'],undefined)
+  assert.deepEqual(r.targets(),['a.test','a.test','a.test','a.test','c.test','c.test'])
 })
 
 test('only explicit cache field errors permit one retry without the field',async t=>{

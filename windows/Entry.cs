@@ -38,11 +38,15 @@ namespace CodexRelay {
       }
       return bom+"openai_base_url = \""+Endpoint(cfg)+"\""+(text.Contains("\r\n")?"\r\n":"\n")+text;
     }
-    public static void Commit(string path,string original,string next) {
-      if(Read(path)!=original)throw new IOException("Codex 配置已变化，请重试。");
-      if(original==next)return;
+    static bool TryCommit(string path,string original,string next) {
+      if(Read(path)!=original)return false;
+      if(original==next)return true;
       Directory.CreateDirectory(Path.GetDirectoryName(path));
       Local.Atomic(path,next);
+      return true;
+    }
+    public static void Commit(string path,string original,string next) {
+      if(!TryCommit(path,original,next))throw new IOException("Codex 配置已变化，请重试。");
     }
     public static bool Owned(Settings cfg) {
       var text=Read(PathFor(cfg));
@@ -62,7 +66,9 @@ namespace CodexRelay {
       }catch(IOException){}
       throw new IOException(Discovery.LoginHelp);
     }
-    public static Action PrepareConnection(Settings cfg,string root) {
+    // A false result means the file changed during validation. Only an
+    // automatic connection may retry, and only after a fresh validation.
+    public static Func<bool> PrepareConnection(Settings cfg,string root) {
       if(!String.Equals(PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，请检查 CODEX_HOME 后重试。");
       var old=Read(PathFor(cfg));
@@ -72,7 +78,7 @@ namespace CodexRelay {
       if(scan.custom && next!=old)throw new IOException("检测到其他模型入口。");
       CheckLogin(cfg.executable);
       // Bind the port before publishing an endpoint. Commit rechecks the file.
-      return ()=>Commit(PathFor(cfg),old,next);
+      return ()=>TryCommit(PathFor(cfg),old,next);
     }
   }
 }

@@ -20,7 +20,7 @@ const mock=(status,payload,type='application/json')=>({status,headers:{'content-
   stream:Readable.from([Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))])})
 const targets=[], seen=[], paid=[]
 const recovery=[]
-let turn=1, account, originalAgent
+let turn=1, account, originalAgent, groupingHeaders
 const quota=new Quota()
 async function send(req) {
   const {hostname,pathname}=new URL(req.url)
@@ -36,9 +36,21 @@ async function send(req) {
   } else {
     assert.match(originalAgent,/^Codex/i)
     assert.equal(req.headers['user-agent'],originalAgent)
-    if(turn===4 || turn===7) {
+    for(const name of groupingHeaders) {
+      assert.equal(req.headers[name],body.prompt_cache_key)
+      assert.notEqual(req.headers[name],threadId)
+    }
+    if(turn===4 || turn===5 || turn===7) {
+      const first=!recovery.some(r=>r.turn===turn)
       recovery.push({turn,hostname,body})
-      if(recovery.length===1 || turn===7)
+      if(turn===5 && first) {
+        const stream=Readable.from((async function*(){
+          yield Buffer.from('data: {"type":"response.created","response":{"output":[]}}\n\n')
+          throw Object.assign(new Error('stream reset'),{code:'ECONNRESET'})
+        })())
+        return {status:200,headers:{'content-type':'text/event-stream'},stream}
+      }
+      if(first || turn===7)
         throw Object.assign(new Error('fixture reset'),{code:'ECONNRESET',unsent:false,resetBeforeReply:true})
     }
     paid.push(body)
@@ -58,6 +70,7 @@ const relay=createRelay({prefix,settings:()=>cfg,quota,send})
 // envelope fields. Cache hints, tools and history come from the real client.
 relay.prependListener('request',req=>{
   originalAgent=req.headers['user-agent']
+  groupingHeaders=['thread-id','session-id','thread_id','session_id'].filter(name=>threadId && req.headers[name]===threadId)
   req.headers['chatgpt-account-id']='test-account'
   req.headers.originator='Codex Desktop'
 })
@@ -107,10 +120,11 @@ try {
     }
   }
   console.log('Routes:',targets,'\nTranscript checks:',seen)
-  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','chatgpt.com',
+  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','first.test','chatgpt.com',
     'first.test','first.test'])
-  assert.deepEqual(recovery.map(r=>r.turn),[4,4,7,7])
-  assert.ok(JSON.stringify(recovery[0].body)===JSON.stringify(recovery[1].body),'retry changed the billed request')
+  assert.deepEqual(recovery.map(r=>r.turn),[4,4,5,5,7,7])
+  for(let i=0;i<recovery.length;i+=2)
+    assert.ok(JSON.stringify(recovery[i])===JSON.stringify(recovery[i+1]),'retry changed the billed request')
   assert.equal(seen.length,6)
   assert.ok(seen.every(r=>r.full && r.independent && r.previous.every(Boolean)))
   const [a,b,c,d]=paid.map(p=>p.prompt_cache_key)
@@ -119,9 +133,10 @@ try {
   for(let i=1;i<paid.length;i++) {
     const previous=paid[i-1]
     assert.ok(JSON.stringify(paid[i].input.slice(0,previous.input.length))===JSON.stringify(previous.input),'history prefix changed')
-    assert.ok(JSON.stringify(paid[i].tools)===JSON.stringify(previous.tools),'tool order changed')
+    for(const field of ['model','instructions','tools','tool_choice','parallel_tool_calls','text','reasoning','image'])
+      assert.ok(JSON.stringify(paid[i][field])===JSON.stringify(previous[field]),field+' changed')
   }
-  console.log('Single thread: six complete turns including a native retry, persistent reset stopped after two attempts')
+  console.log('Single thread: six turns, native recovery before headers and after response.created, persistent reset stopped after two attempts')
 } finally {
   proc.stdin.end()
   if (proc.exitCode===null && proc.signalCode===null) {

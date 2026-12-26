@@ -102,17 +102,12 @@ namespace CodexRelay {
         }
       return false;
     }
-    static bool PanelOpen() {
-      Mutex panel;
-      if(!Mutex.TryOpenExisting(Local.Scope+".panel",out panel))return false;
-      panel.Dispose();return true;
-    }
     static void Stop(Action beforeStop=null) {
       if(!IsRunning())return;
-      if(PanelOpen()) {
+      if(Local.PanelOpen()) {
         Local.Signal(".closePanel");
-        for(int i=0;i<20 && PanelOpen();i++)Thread.Sleep(100);
-        if(PanelOpen())throw new IOException("请先保存并关闭正在编辑的窗口，再更新。");
+        for(int i=0;i<20 && Local.PanelOpen();i++)Thread.Sleep(100);
+        if(Local.PanelOpen())throw new IOException("请先保存并关闭正在编辑的窗口，再更新。");
       }
       if(beforeStop!=null)beforeStop();
       Local.Signal(".watchStop");

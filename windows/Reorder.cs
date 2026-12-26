@@ -61,14 +61,17 @@ namespace CodexRelay {
       int i=grips.Count;
       var grip=Ui.Symbol("drag",enabled?Ui.Gray:"#CBD5E1",18);
       var rank=Ui.Txt((i+1).ToString("00"),13,Ui.Gray,true);rank.Width=32;
-      var handle=new Border{Child=Ui.Row(Ui.Gap(grip,0,0,12),rank,label),Background=Brushes.Transparent,
-        Cursor=enabled?Cursors.SizeNS:Cursors.Arrow,Focusable=enabled,ClipToBounds=true};
-      if(enabled)handle.ToolTip="拖动调整优先级，或按 Alt + ↑ / ↓";
-      System.Windows.Automation.AutomationProperties.SetName(handle,"调整 "+id+" 的优先级");
+      // Keep the hit target independent of the rank, text and empty row space.
+      var handle=new Border{Width=28,Height=34,VerticalAlignment=VerticalAlignment.Center,Child=grip,
+        Background=Brushes.Transparent,BorderThickness=new Thickness(1),CornerRadius=new CornerRadius(7),
+        IsHitTestVisible=enabled,Focusable=enabled};
+      var info=new DockPanel{ClipToBounds=true,VerticalAlignment=VerticalAlignment.Center};
+      info.Children.Add(Ui.Gap(handle,0,0,6));
+      info.Children.Add(rank);
+      info.Children.Add(label);
       var row=new Border{Height=Height,Background=Brushes.Transparent,BorderThickness=new Thickness(1),
         BorderBrush=Brushes.Transparent,CornerRadius=new CornerRadius(10),RenderTransform=new TranslateTransform()};
-      var pair=Ui.Pair(handle,actions);
-      row.Child=Ui.Gap(pair,14,0,12);
+      row.Child=Ui.Gap(Ui.Pair(info,actions),9,0,12);
       var cell=new Grid();
       if(i>0) {
         var line=Ui.Separator();line.VerticalAlignment=VerticalAlignment.Top;
@@ -79,8 +82,18 @@ namespace CodexRelay {
       list.Children.Add(container);
       ranks.Add(rank);grips.Add(handle);
       if(!enabled)return;
+      handle.Cursor=Cursors.SizeNS;
+      handle.ToolTip="拖动调整优先级，或按 Alt + ↑ / ↓";
+      System.Windows.Automation.AutomationProperties.SetName(handle,"调整 "+id+" 的优先级");
+      Action highlight=()=>{
+        handle.Background=handle.IsKeyboardFocused?Ui.B(Ui.Mint):handle.IsMouseOver?Ui.B(Ui.Pale):Brushes.Transparent;
+        handle.BorderBrush=handle.IsKeyboardFocused?Ui.B(Ui.Teal):Brushes.Transparent;
+      };
+      handle.MouseEnter+=(s,e)=>highlight();
+      handle.MouseLeave+=(s,e)=>highlight();
+      handle.IsKeyboardFocusedChanged+=(s,e)=>highlight();
       handle.MouseLeftButtonDown+=(s,e)=>{
-        if(Active)return;
+        if(Active || grips.Count<2)return;
         var point=e.GetPosition(list);
         handle.Focus();
         if(list.CaptureMouse()){Begin(i,point.Y);e.Handled=true;}
@@ -114,17 +127,19 @@ namespace CodexRelay {
         row.Background=Ui.B("#EBFBF7");row.BorderBrush=Ui.B("#37B7A1");
         row.Effect=new DropShadowEffect{BlurRadius=10,ShadowDepth=2,Color=Color.FromRgb(12,58,60),Opacity=.18};
         Panel.SetZIndex(Row(source),2);
+        ranks[source].Foreground=Ui.B(Ui.Teal);
         list.ForceCursor=true;
       }
       bool inside=p.X>=0 && p.X<=list.ActualWidth && p.Y>=-8 && p.Y<=grips.Count*Height+8;
       list.Cursor=inside?Cursors.SizeNS:Cursors.No;
-      target=inside?Math.Max(0,Math.Min(grips.Count-1,source+(int)Math.Round(delta/Height,MidpointRounding.AwayFromZero))):source;
+      ((TranslateTransform)Row(source).RenderTransform).Y=Math.Max(-source*Height,Math.Min((grips.Count-source-1)*Height,delta));
+      int next=inside?Math.Max(0,Math.Min(grips.Count-1,source+(int)Math.Round(delta/Height,MidpointRounding.AwayFromZero))):source;
+      if(next==target)return inside;
+      target=next;
       for(int i=0;i<grips.Count;i++) {
         int slot=i==source?target:i>source && i<=target?i-1:i<source && i>=target?i+1:i;
-        ((TranslateTransform)Row(i).RenderTransform).Y=i==source?
-          Math.Max(-source*Height,Math.Min((grips.Count-source-1)*Height,delta)):(slot-i)*Height;
+        if(i!=source)((TranslateTransform)Row(i).RenderTransform).Y=(slot-i)*Height;
         ranks[i].Text=(slot+1).ToString("00");
-        ranks[i].Foreground=Ui.B(i==source?Ui.Teal:Ui.Gray);
       }
       return inside;
     }
@@ -138,9 +153,10 @@ namespace CodexRelay {
       var row=Surface(from);
       row.Background=row.BorderBrush=Brushes.Transparent;row.Effect=null;
       Panel.SetZIndex(Row(from),0);
+      ranks[from].Foreground=Ui.B(Ui.Gray);
       for(int i=0;i<grips.Count;i++) {
         ((TranslateTransform)Row(i).RenderTransform).Y=0;
-        ranks[i].Text=(i+1).ToString("00");ranks[i].Foreground=Ui.B(Ui.Gray);
+        ranks[i].Text=(i+1).ToString("00");
       }
       if(changed)save(from,to);
       return true;

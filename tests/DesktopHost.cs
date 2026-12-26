@@ -179,6 +179,32 @@ namespace CodexRelay {
             Wait(()=>host.Drained);
             Check(!Listening() && Entry.Read(Local.CodexConfig)=="# concurrent edit\n","concurrent edit aborts connect cleanly");
           }
+          // Simulate Windows login without relying on any real desktop. The
+          // worker's ready callback runs only after the test pumps messages.
+          var residentCfg=Local.Load();
+          residentCfg.alwaysOn=true;
+          Local.Atomic(Local.Config,Local.Serialize(residentCfg));
+          foreach(var change in new[]{"preferences","provider","login","cancel"}) {
+            const string original="model_provider = 'openai'\n";
+            string edited=(change=="provider"?"model_provider = 'north'\n":original)+"# saved by Codex\n";
+            Local.Atomic(Local.CodexConfig,original);
+            Follow.OnNextLogin(true);
+            using(host=new Host(control,()=>desktop,1,0.05,connect:true,resuming:true)) {
+              Local.Atomic(Local.CodexConfig,edited);
+              if(change=="login")File.WriteAllText(api,"");
+              if(change=="cancel")Follow.Disable(Local.Root);
+              if(change=="preferences") {
+                Wait(()=>host.Current.CanSelect());
+                Check(Entry.Read(Local.CodexConfig)==Entry.SetRoute(edited,residentCfg,false) && !Follow.Pending(Local.Root),
+                  "automatic connection retries a concurrent save and keeps the new settings");
+                host.Suspend();
+              } else Wait(()=>host.Drained);
+              Check(!Listening() && Entry.Read(Local.CodexConfig)==edited && !Follow.Pending(Local.Root),
+                "automatic connection respects concurrent "+change+" change and restores the latest file");
+            }
+            File.Delete(api);
+          }
+          Local.Atomic(Local.Config,Local.Serialize(initial));
           Local.Atomic(Local.CodexConfig,"model_provider = 'openai'\n");
           using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Wait(()=>host.Current.ready && host.Current.login=="chatgpt");
