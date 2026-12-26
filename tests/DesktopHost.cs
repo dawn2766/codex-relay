@@ -158,6 +158,21 @@ namespace CodexRelay {
             Check(desktop && !File.Exists(Path.Combine(Local.Root,"resume-on-start")),"quit completes while Codex stays open, without automatic reattachment");
           }
           string api=Path.Combine(Local.Root,"api");
+          foreach(bool resident in new[]{false,true}) {
+            var saved=Local.Load();
+            saved.alwaysOn=resident;
+            Local.Atomic(Local.Config,Local.Serialize(saved));
+            const string custom="model_provider = 'openai'\n# user edit\n";
+            Local.Atomic(Local.CodexConfig,Entry.SetRoute(custom,saved,false));
+            using(host=new Host(control,()=>true)) {
+              host.EndSession();
+              host.EndSession();
+              Check(Entry.Read(Local.CodexConfig)==custom && Follow.Pending(Local.Root) &&
+                Follow.Due(true)==resident,"confirmed session end restores direct with correct login intent, resident="+resident);
+            }
+            Follow.Disable(Local.Root);
+          }
+          Local.Atomic(Local.Config,Local.Serialize(initial));
           using(host=new Host(control,()=>desktop,1,0.05,connect:true)) {
             Check(!Entry.Owned(initial),"no change to config before worker readiness");
             Local.Atomic(Local.CodexConfig,"# concurrent edit\n");

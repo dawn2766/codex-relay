@@ -31,7 +31,7 @@ namespace CodexRelay {
     public bool InUse {get{return gate.Connections!=0;}}
     public State Current {get{return state;}}
     public Settings Config {get{return cfg;}}
-    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=1,bool installing=false,Func<string> lookup=null,bool connect=false,bool following=false) {
+    public Host(Control control,Func<bool> detector,int drainSeconds=30,double probeSeconds=1,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false) {
       policy=new Lifetime(drainSeconds);
       this.probeSeconds=probeSeconds;
       dispatcher=control;
@@ -41,11 +41,11 @@ namespace CodexRelay {
       if(!String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，未启动网关。");
       if(connect) {
-        if(following && (cfg.alwaysOn || !Follow.Due()))throw new IOException("跟随启动已取消。");
+        if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
         if(!File.Exists(cfg.executable))cfg.executable=resolvedCodex=findCodex();
         var commit=Entry.PrepareConnection(cfg,Local.Root);
         connectEntry=()=>{
-          if(following && !Follow.Due())throw new IOException("跟随启动已取消。");
+          if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
           Follow.Disable(Local.Root);
           commit();
         };
@@ -73,6 +73,16 @@ namespace CodexRelay {
       } catch {ok=false;}
       BeginDrain();
       return ok;
+    }
+    public void EndSession() {
+      // Only after Windows confirms logoff/shutdown. Do not wait for a
+      // worker, scan providers or start a watcher while the session ends.
+      if(closing || Retiring)return;
+      closing=Retiring=true;
+      try {
+        if(Entry.Detach(cfg))Follow.OnNextLogin(cfg.alwaysOn);
+      } catch { /* On a locked config the normal owned-entry startup still works. */ }
+      gate.Dispose();
     }
     void BeginDrain() {
       if(Retiring)return;
@@ -232,7 +242,7 @@ namespace CodexRelay {
             detached=false;Configure();Publish();
           }
         }catch{}
-        nextProbe=now.AddSeconds(probeSeconds);
+        nextProbe=now.AddSeconds(desktop?Math.Min(0.5,probeSeconds):probeSeconds);
       }
       bool need=policy.Need(now,desktop,cfg.alwaysOn,gate.Connections,manual || connectEntry!=null);
       if(child!=null && (!need || child.HasExited || ((now-heard).TotalSeconds>45 && gate.Connections==0)))StopWorker();
@@ -339,8 +349,8 @@ namespace CodexRelay {
         if(args.Contains("--"+action)){Local.Signal("."+action);return;}
       }
       ShellIcons.Identify();
-      bool following=args.Contains("--follow"),installing=args.Contains("--installing");
-      bool startup=following || args.Contains("--startup"),connect=following || args.Contains("--connect");
+      bool resuming=args.Contains("--follow"),installing=args.Contains("--installing");
+      bool startup=resuming || args.Contains("--startup"),connect=resuming || args.Contains("--connect");
       if(!connect && !installing) {
         if(Local.Running()) {
           if(args.Contains("--panel"))Dashboard.Open();
@@ -360,9 +370,10 @@ namespace CodexRelay {
             }
           }
           if(!owned) {
-            if(startup && !cfg.alwaysOn)Follow.Start(Local.Root);
-            if(!startup)Dashboard.Open();
-            return;
+            if(!startup){Dashboard.Open();return;}
+            if(!cfg.alwaysOn){Follow.Start(Local.Root);return;}
+            if(!Follow.Due(true))return;
+            connect=resuming=true;
           }
         } catch {
           if(!startup)MessageBox.Show("无法检查本机入口，已保留原配置。请检查 config.toml 和 Relay 设置。","Codex Relay");
@@ -387,7 +398,7 @@ namespace CodexRelay {
           using(var tray=new NotifyIcon{Icon=icon,Text="Codex Relay",ContextMenuStrip=menu,Visible=true})
           using(var timer=new System.Windows.Forms.Timer{Interval=500}) {
             var handle=control.Handle;
-            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,following:following)) {
+            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming)) {
               var alerts=new QuotaAlerts();
               bool seen=host.Current.desktop || (startup && !installing);
               var absent=new Stopwatch();
@@ -404,7 +415,7 @@ namespace CodexRelay {
                 if(host.Current.desktop)seen=true;
                 if(!seen || host.Config.alwaysOn || host.Detached || host.Current.desktop)absent.Reset();
                 else if(!absent.IsRunning)absent.Start();
-                else if(absent.ElapsedMilliseconds>=2000) {
+                else if(absent.ElapsedMilliseconds>=1500 && Follow.Desktop()==0) {
                   // Tolerate a quick app restart. Stop accepting new requests
                   // before waiting for the last active response to complete.
                   try {host.Suspend(true);Local.Signal(".closePanel");}
@@ -419,13 +430,16 @@ namespace CodexRelay {
               };
               timer.Start();
               if(!startup && !connect)ShowPanel();
-              Application.Run();
+              SessionEndedEventHandler endSession=(s,e)=>host.EndSession();
+              SystemEvents.SessionEnded+=endSession;
+              try {Application.Run();}
+              finally {SystemEvents.SessionEnded-=endSession;}
               timer.Stop();tray.Visible=false;
             }
           }
         }catch(Exception e){
           Environment.ExitCode=2;
-          if(following)try {Follow.Disable(Local.Root);}catch{}
+          if(resuming)try {Follow.Disable(Local.Root);}catch{}
           if(!startup)MessageBox.Show(e is IOException?e.Message:"未能启动网关，请检查配置和端口。","Codex Relay");
         }
       }

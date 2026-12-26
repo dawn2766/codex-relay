@@ -1,4 +1,5 @@
 import http from 'node:http'
+import { createHash } from 'node:crypto'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { limitError } from './quota.mjs'
@@ -82,6 +83,20 @@ function refusal(status, error, compact) {
 const uncertain=(res,order)=>rejectRelay(res,order.join(', ')+'. Delivery uncertain. Stopped to avoid duplicate charges.')
 const hasOutput=json=>json?.output?.length || json?.usage?.total_tokens>0
 
+// One 502 lets Codex resume the turn itself. Its HTTP and stream retries
+// can stack, so a second ambiguous reset of this input must stop the loop.
+// Hash only on failure. No request, client identifier or key is retained.
+function allowRecovery(recent,now,account,path,bytes) {
+  // Request IDs can be per-thread or per-attempt. Use the actual payload
+  // to distinguish a retry from a new turn or a later tool step.
+  const key=createHash('sha256').update(JSON.stringify([account,path])).update(bytes).digest('hex')
+  if(recent.get(key)>now)return false
+  recent.delete(key)
+  if(recent.size>=256)recent.delete(recent.keys().next().value)
+  recent.set(key,now+120)
+  return true
+}
+
 function rejectsCacheKey(error) {
   // Some Responses gateways use a structured validation error for HTTP 422.
   if(Array.isArray(error?.detail)) {
@@ -100,6 +115,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
   changed=()=>{},availability=new Availability(()=>quota.now())}) {
   if (!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix)) throw new Error('bad_prefix')
   const withoutCacheKey=new WeakSet()
+  const recentResets=new Map()
   let host = ''
   function check(req) {
     return !!host && req.headers.host === host && !req.headers.origin && !req.headers['sec-fetch-site']
@@ -234,9 +250,15 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         report('local','context',0)
         return rejectRelay(res,'Replay requires complete input without linked credentials. Use official mode.')
       }
-      let remote, first
+      let remote, first, payload
       try {
-        const submit=bytes=>send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent),body:bytes,signal,independent:true,allowed})
+        const submit=async bytes=>{
+          payload=bytes
+          const result=await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent),
+            body:bytes,signal,independent:true,allowed})
+          payload=null
+          return result
+        }
         remote = await submit(encode(cache))
         // Only a parameter-level rejection can negotiate this optional field.
         // Never replay a 2xx, ambiguous delivery, or partially consumed stream.
@@ -265,13 +287,23 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
           finish('cancel')
           return rejectRelay(res,'Settings changed. Please retry.')
         }
-        const {reason,unsent}=deliveryError(err,!!remote)
-        finish(signal.aborted?'cancel':unsent?'failed':'uncertain')
-        if (signal.aborted) return
-        const stage=unsent?'connect':remote?'response':'sent'
-        report(site.id,unsent?'connection':'uncertain',0)
+        const {reason,unsent,partial}=deliveryError(err,!!remote)
+        const incomplete=unsent || partial
+        if (signal.aborted) {finish('cancel');return}
+        const preReplyReset=payload && !incomplete && err.resetBeforeReply && allowed()
+        if(preReplyReset && allowRecovery(recentResets,quota.now(),account,path,payload)) {
+          // Do not cool down the site or replay a possibly billed POST.
+          // A client retry is a new request with all checks applied again.
+          finish('cancel')
+          report(site.id,'retry',0)
+          return failure(res,502,'Upstream connection reset before response headers.')
+        }
+        finish(incomplete?'failed':'uncertain')
+        const stage=unsent?'connect':partial?'upload':remote?'response':'sent'
+        report(site.id,incomplete?'connection':'uncertain',0)
+        if(preReplyReset)return rejectRelay(res,site.id+' 连续两次在回复前断开。已停止重试，请先核对站点计费记录。')
         order.push(site.id+' ('+stage+': '+reason+')')
-        if(!unsent) return uncertain(res,order)
+        if(!incomplete) return uncertain(res,order)
         continue
       }
       const status = remote.status

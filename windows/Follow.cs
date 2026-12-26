@@ -97,6 +97,7 @@ namespace CodexRelay {
         using(var stop=new EventWaitHandle(false,EventResetMode.ManualReset,Scope+".watchStop")) {
           if(!first || !Pending(Root))return;
           long skip=Skip();
+          if(skip<0)return; // Only the Windows startup entry handles resident mode.
           do {
             if(!Pending(Root))return;
             long current=Desktop();
@@ -109,9 +110,16 @@ namespace CodexRelay {
       }catch {Environment.ExitCode=1;}
     }
 #else
-    public static bool Due() {
+    public static bool Due(bool resident) {
+      if(!Pending(Root))return false;
+      long skip=Skip();
+      if(resident)return skip==-1;
       long current=Desktop();
-      return current!=0 && Pending(Root) && current!=Skip();
+      return skip>=0 && current!=0 && current!=skip;
+    }
+    public static void OnNextLogin(bool resident) {
+      // No process launch while Windows is ending the session.
+      Local.Atomic(Path.Combine(Root,Marker),resident?"-1":"0");
     }
     public static void Start(string root) {
       if(!Pending(root) || Busy(".watch"))return;

@@ -115,7 +115,7 @@ namespace CodexRelay {
     async void Enable() {
       if(connecting || !Direct || Local.Running())return;
       if(MessageBox.Show(this,"启用后，本机网关将处理 Codex 的模型请求及认证头。按当前设置切换至备用站点时，该站将收到推理上下文并单独计费。\n\n"+
-         (cfg.alwaysOn?"网关将持续运行，直到手动退出。":"Relay 将跟随 Codex 启动和退出。等待启动时仅保留轻量助手。")+"\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
+         (cfg.alwaysOn?"网关会常驻，并在登录 Windows 时恢复，直到手动退出。":"Relay 将跟随 Codex 启动和退出。等待启动时仅保留轻量助手。")+"\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
          Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
       connecting=true;Body.IsEnabled=false;
       Render(cfg,state);
@@ -167,9 +167,9 @@ namespace CodexRelay {
       bool direct=Direct;
       directCard.Visibility=direct?Visibility.Visible:Visibility.Collapsed;
       subscription.Visibility=routingCard.Visibility=bottom.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
-      bool pending=direct && !connecting && !cfg.alwaysOn && Follow.Pending(Local.Root);
+      bool pending=direct && !connecting && Follow.Pending(Local.Root);
       follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
-      follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启后随 Codex 启动和退出。关闭跟随后，网关持续运行，直到手动退出。";
+      follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启后随 Codex 启动和退出。关闭后网关常驻，登录 Windows 时恢复，直到手动退出。";
       close.ToolTip=direct?"关闭并退出 Relay":"关闭面板，保留托盘服务";
       quit.ToolTip=direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
@@ -181,6 +181,7 @@ namespace CodexRelay {
           catalog==null?"正在检查站点关联，不会读取订阅额度。":
           !catalog.official?"当前由 Codex 直接连接服务商。若希望在对话中切换站点，请在 Codex 选择 OpenAI 并使用 ChatGPT 登录，接入 Relay 后再开始对话。":
           catalog.custom?"Codex 已配置其他模型入口。Relay 会保留该入口。":
+          pending && cfg.alwaysOn?"当前保持直连。下次通过 Windows 启动项恢复常驻网关。关闭「登录时接入」可取消。":
           pending?"当前保持直连。下次启动 Codex 时将自动接入 Relay。关闭「跟随 Codex」可取消，也可现在手动接入。":
           "使用 ChatGPT 登录后即可接入。三种模式共用同一个入口，建议在开始新对话前接入。";
         enable.Visibility=!draining && catalog!=null && catalog.official && !catalog.custom?Visibility.Visible:Visibility.Collapsed;
@@ -232,7 +233,7 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
-        a.kind=="uncertain"?"送达状态未知，未重发":
+        a.kind=="retry"?"上游断连，等待 Codex 重试":a.kind=="uncertain"?"送达状态未知，请核对站点记录":
         a.kind=="reserve"?"已保护预留额度":a.kind=="cooldown"?"站点冷却中":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site)+"    "+msg;
@@ -243,10 +244,11 @@ namespace CodexRelay {
       string u=direct+"|"+cfg.alwaysOn+Local.Serialize(state.usable)+Local.Serialize(state.unlinked)+(cfg.mode=="auto" && paused.Length>0?Local.Serialize(paused):"");
       if(u==uiStamp || priority.Active)return;
       uiStamp=u;
-      var toggle=new Border{Background=B(cfg.alwaysOn?"#BAC5D0":Teal),Padding=new Thickness(3),
+      bool enabled=direct || !cfg.alwaysOn;
+      var toggle=new Border{Background=B(enabled?Teal:"#BAC5D0"),Padding=new Thickness(3),
         Width=32,Height=19,CornerRadius=new CornerRadius(11)};
-      toggle.Child=new Ellipse{Width=13,Height=13,Fill=B(White),HorizontalAlignment=cfg.alwaysOn?HorizontalAlignment.Left:HorizontalAlignment.Right};
-      follow.Content=Row(Txt("跟随 Codex",13,Gray,true),Gap(toggle,8));
+      toggle.Child=new Ellipse{Width=13,Height=13,Fill=B(White),HorizontalAlignment=enabled?HorizontalAlignment.Right:HorizontalAlignment.Left};
+      follow.Content=Row(Txt(direct && cfg.alwaysOn?"登录时接入":"跟随 Codex",13,Gray,true),Gap(toggle,8));
       priority.Clear();
       for(int i=0;i<cfg.providers.Count;i++){
         Site p=cfg.providers[i];

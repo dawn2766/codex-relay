@@ -556,6 +556,57 @@ test('ambiguous POST stops this turn, next turn temporarily skips the affected r
   assert.deepEqual(r.targets(),['a.test','c.test'])
 })
 
+const beforeReply=()=>Object.assign(new Error('private detail'),{
+  code:'ECONNRESET',unsent:false,resetBeforeReply:true})
+
+test('first confirmed pre-response reset defers to Codex with no gateway replay, cooldown or cross-site failover',async t=>{
+  for(const mode of ['auto','north']) {
+    const r=await setup(t,(_req,n)=>{if(n===1)throw beforeReply();return success()})
+    r.config.mode=mode
+    r.quota.update(rate(100,50))
+    const retry=await r.request()
+    assert.equal(retry.status,502)
+    assert.doesNotMatch(await retry.text(),/private detail|secret|a-key|a\.test/)
+    assert.deepEqual(r.targets(),['a.test'])
+    assert.deepEqual(r.events,[['north','retry',0]])
+    assert.equal((await r.request()).status,200)
+    assert.deepEqual(r.targets(),['a.test','a.test'])
+    assert.ok(r.calls[0].body.equals(r.calls[1].body))
+  }
+})
+
+test('repeated paid resets stop after one native retry even if request IDs change or are absent',async t=>{
+  const r=await setup(t,()=>{throw beforeReply()})
+  r.config.mode='north'
+  for(const input of ['first step','tool result','following turn']) {
+    const headers=input==='first step'?{}:{'x-client-request-id':'first'}
+    const again=input==='tool result'?{'x-client-request-id':'changed'}:headers
+    const next={...prompt,input}
+    assert.equal((await r.request('/responses',next,headers)).status,502)
+    const last=await r.request('/responses',next,again)
+    assert.equal(last.status,400)
+    assert.match(await last.text(),/已停止重试/)
+  }
+  assert.equal((await r.request('/responses',{...prompt,input:'another step'})).status,502)
+  assert.equal(r.calls.length,7)
+})
+
+test('native retry respects mode changes and recovery of the subscription',async t=>{
+  const r=await setup(t,()=>{r.config.mode='official';throw beforeReply()})
+  r.config.mode='north'
+  assert.equal((await r.request()).status,400)
+  const s=await setup(t,()=>{s.quota.update(rate(20,30,true));throw beforeReply()})
+  s.quota.update(rate(100,50))
+  assert.equal((await s.request()).status,400)
+  assert.deepEqual(s.targets(),['a.test'])
+  const p=await setup(t,(_req,n)=>{if(n===1)throw beforeReply();return success()})
+  p.config.mode='north'
+  assert.equal((await p.request()).status,502)
+  p.config.mode='official'
+  assert.equal((await p.request()).status,200)
+  assert.deepEqual(p.targets(),['a.test','chatgpt.com'])
+})
+
 test('API sign-in, signed out and stale unaffiliated inference cannot switch to the subscription or a paid site',async t=>{
   const r=await setup(t)
   r.quota.update(rate(100,40))

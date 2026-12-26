@@ -186,6 +186,25 @@ try {
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $status) -and
     !(Test-Path -LiteralPath $marker) -and [IO.File]::ReadAllText($file) -ceq $original} 'missing wait helper does not block direct recovery'
+  # Simulate a confirmed Windows session end in resident mode. Until the
+  # startup link actually runs, no endpoint can point to a sleeping gateway.
+  $cfg.alwaysOn=$true
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json))
+  [IO.File]::WriteAllText($marker,'-1')
+  $controller=Start-Process -FilePath $app -ArgumentList '--startup' -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  Wait-TestState {(Test-Connected) -and !(Test-Path -LiteralPath $marker)} 'Windows login resumes resident gateway with no desktop open'
+  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
+  try {[void]$event.Set()}finally{$event.Dispose()}
+  Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $marker) -and
+    [IO.File]::ReadAllText($file) -ceq $original} 'explicit resident exit clears login intent'
+  Invoke-TestRelay '--startup'
+  if((Test-Path -LiteralPath $status) -or [IO.File]::ReadAllText($file) -cne $original){throw 'Explicit resident exit was undone'}
+  [IO.File]::WriteAllText($marker,'-1')
+  [IO.File]::WriteAllText($file,$foreign)
+  $before=[IO.File]::ReadAllText($log)
+  $controller=Start-Process -FilePath $app -ArgumentList '--startup' -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $marker) -and
+    [IO.File]::ReadAllText($file) -ceq $foreign -and [IO.File]::ReadAllText($log) -ceq $before} 'resident login preserves a new native provider without checking credentials'
 }finally{
   foreach($path in @($fixture,$watch,$app)){
     foreach($process in (Get-TestRelayProcess $path)) {

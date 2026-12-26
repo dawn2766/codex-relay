@@ -19,6 +19,7 @@ const cfg={mode:'official',providers:[{id:'first',baseUrl:'https://first.test/v1
 const mock=(status,payload,type='application/json')=>({status,headers:{'content-type':type},
   stream:Readable.from([Buffer.from(typeof payload==='string'?payload:JSON.stringify(payload))])})
 const targets=[], seen=[], paid=[]
+const recovery=[]
 let turn=1, account, originalAgent
 const quota=new Quota()
 async function send(req) {
@@ -35,6 +36,11 @@ async function send(req) {
   } else {
     assert.match(originalAgent,/^Codex/i)
     assert.equal(req.headers['user-agent'],originalAgent)
+    if(turn===4 || turn===7) {
+      recovery.push({turn,hostname,body})
+      if(recovery.length===1 || turn===7)
+        throw Object.assign(new Error('fixture reset'),{code:'ECONNRESET',unsent:false,resetBeforeReply:true})
+    }
     paid.push(body)
   }
   seen.push({number:turn,previous:Array.from({length:turn-1},(_,i)=>text.includes('reply-test-'+(i+1))),
@@ -83,8 +89,13 @@ try {
       rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}]})
     }
     if (method==='turn/completed' && params.threadId===threadId) {
+      if(turn===7) {
+        assert.equal(params.turn.status,'failed')
+        break
+      }
       assert.equal(params.turn.status,'completed')
-      if (++turn===7) break
+      turn++
+      if(turn===7)cfg.mode='first'
       if (turn===2) cfg.mode='auto'
       if (turn===4) cfg.mode='other'
       if (turn===5) cfg.mode='first'
@@ -96,7 +107,10 @@ try {
     }
   }
   console.log('Routes:',targets,'\nTranscript checks:',seen)
-  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','first.test','chatgpt.com'])
+  assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','chatgpt.com',
+    'first.test','first.test'])
+  assert.deepEqual(recovery.map(r=>r.turn),[4,4,7,7])
+  assert.ok(JSON.stringify(recovery[0].body)===JSON.stringify(recovery[1].body),'retry changed the billed request')
   assert.equal(seen.length,6)
   assert.ok(seen.every(r=>r.full && r.independent && r.previous.every(Boolean)))
   const [a,b,c,d]=paid.map(p=>p.prompt_cache_key)
@@ -107,7 +121,7 @@ try {
     assert.ok(JSON.stringify(paid[i].input.slice(0,previous.input.length))===JSON.stringify(previous.input),'history prefix changed')
     assert.ok(JSON.stringify(paid[i].tools)===JSON.stringify(previous.tools),'tool order changed')
   }
-  console.log('Single Codex thread, six turns: same gateway across official, automatic and fixed modes, history, tools, UA and cache keys verified')
+  console.log('Single thread: six complete turns including a native retry, persistent reset stopped after two attempts')
 } finally {
   proc.stdin.end()
   if (proc.exitCode===null && proc.signalCode===null) {

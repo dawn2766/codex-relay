@@ -175,7 +175,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.6.0";
+    public const string Version="1.6.1";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。站点和密钥会保留。\n\n"+
         (follow?"下次启动 Codex 时将自动接入。若要长期停用，请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");

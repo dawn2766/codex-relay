@@ -231,8 +231,8 @@ namespace CodexRelay {
       }
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
       if(waiting) {
-        if(offline && !cfg.alwaysOn)Follow.Start(Root);
-        else Follow.Disable(Root);
+        if(!offline)Follow.Disable(Root);
+        else if(!cfg.alwaysOn)Follow.Start(Root);
       }
     }
     public static void OpenPanel(){

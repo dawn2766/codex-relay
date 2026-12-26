@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
 import net from 'node:net'
+import http from 'node:http'
 import https from 'node:https'
 import {PassThrough} from 'node:stream'
 import {gzipSync} from 'node:zlib'
@@ -18,7 +19,7 @@ async function start(t,server,options={}) {
   server.on('connection',s=>{sockets.add(s);s.on('close',()=>sockets.delete(s))})
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
-  const open=transport('',{connectMs:2000,headerMs:2000,...options})
+  const open=transport(options.proxy??'',{connectMs:2000,headerMs:2000,...options})
   t.after(()=>{open.close();server.close();for(const s of sockets)s.destroy()})
   return (allowed,headers,extra)=>open({url:'https://127.0.0.1:'+server.address().port,method:'POST',
     body:Buffer.from('test'),independent:true,allowed,headers,...extra})
@@ -136,10 +137,101 @@ test('independent HTTPS uses fresh sockets and does not retry on a reset or time
     res.stream.resume()
     await once(res.stream,'end')
   }
-  await assert.rejects(open(),e=>e.unsent===false && e.code==='ECONNRESET')
-  await assert.rejects(open(),e=>e.unsent===false && e.code==='RELAY_HEADER_TIMEOUT')
+  await assert.rejects(open(),e=>!e.unsent && !e.partial && e.resetBeforeReply && e.code==='ECONNRESET')
+  await assert.rejects(open(),e=>!e.unsent && !e.resetBeforeReply && e.code==='RELAY_HEADER_TIMEOUT')
   assert.equal(requests,4)
   assert.equal(sockets,4)
   await assert.rejects(open(()=>false),e=>e.unsent && e.code==='RELAY_ROUTE_CHANGED')
   assert.equal(requests,4)
+})
+
+test('large paid upload recovers on a fresh socket only while its tail has never been queued',{timeout:10000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const body=Buffer.from(JSON.stringify({input:'x'.repeat(12*1024*1024)}))
+  let attempts=0, complete=0
+  const server=https.createServer(tls,async(req,res)=>{
+    assert.equal(req.headers['content-length'],String(body.length))
+    assert.equal(req.headers['transfer-encoding'],undefined)
+    if(++attempts===1)return req.socket.destroy()
+    const bytes=await readBody(req)
+    assert.ok(bytes.equals(body))
+    complete++
+    res.end('ok')
+  })
+  const open=await start(t,server,{ca:tls.cert,headerMs:5000})
+  const result=await open(undefined,{}, {body})
+  assert.equal((await readBody(result.stream)).toString(),'ok')
+  assert.equal(attempts,2)
+  assert.equal(complete,1)
+})
+
+test('provisional headers count as reply bytes, even when no final status arrives',{timeout:5000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  let count=0
+  const server=https.createServer(tls,(req,res)=>{
+    count++
+    req.resume()
+    req.once('end',()=>{
+      res.writeProcessing()
+      setTimeout(()=>req.socket.destroy(),50)
+    })
+  })
+  const open=await start(t,server,{ca:tls.cert})
+  await assert.rejects(open(),e=>!e.unsent && !e.partial && !e.resetBeforeReply && e.code==='ECONNRESET')
+  assert.equal(count,1)
+})
+
+test('a proxy tunnel and TLS handshake do not count as a reply to the paid POST',{timeout:8000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const body=Buffer.from(JSON.stringify({input:'t'.repeat(512*1024)}))
+  let tunnels=0, complete=0
+  const upstream=https.createServer(tls,async(req,res)=>{
+    assert.ok((await readBody(req)).equals(body))
+    complete++
+    req.socket.destroy()
+  })
+  const proxy=http.createServer()
+  proxy.on('connect',(req,client,head)=>{
+    assert.equal(req.url,'127.0.0.1:'+upstream.address().port)
+    tunnels++
+    const peer=net.connect(upstream.address().port,'127.0.0.1',()=>{
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n')
+      if(head.length)peer.write(head)
+      client.pipe(peer).pipe(client)
+    })
+    client.on('error',()=>peer.destroy())
+    peer.on('error',()=>client.destroy())
+    peer.on('close',()=>client.destroy())
+    client.on('close',()=>peer.destroy())
+  })
+  proxy.listen(0,'127.0.0.1')
+  await once(proxy,'listening')
+  t.after(()=>proxy.close())
+  const open=await start(t,upstream,{ca:tls.cert,proxy:'http://127.0.0.1:'+proxy.address().port})
+  await assert.rejects(open(undefined,{}, {body}),e=>e.resetBeforeReply && !e.partial && !e.unsent)
+  assert.equal(tunnels,1)
+  assert.equal(complete,1)
+})
+
+test('an early server refusal stops a large upload without negotiating another POST',{timeout:7000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const body=Buffer.alloc(8*1024*1024,97)
+  let count=0
+  const server=https.createServer(tls,(req,res)=>{
+    count++
+    req.resume()
+    res.writeHead(413,{'connection':'close'})
+    // Flush the refusal before closing a socket with pending upload bytes.
+    res.write('too large')
+    setTimeout(()=>res.end(),100)
+  })
+  const open=await start(t,server,{ca:tls.cert})
+  const result=await open(undefined,{}, {body})
+  assert.equal(result.status,413)
+  assert.equal((await readBody(result.stream)).toString(),'too large')
+  assert.equal(count,1)
 })
