@@ -6,11 +6,18 @@ using System.Threading;
 using Microsoft.Win32.SafeHandles;
 
 namespace CodexRelay {
-  // Shared by the controller and a small, separate wait process. The latter
-  // has no gateway, tray, credentials, Node runtime or access to Codex settings.
+  // The wait process observes the desktop and file timestamps only. The
+  // controller owns TOML parsing, login checks and any change to the entry.
   static class Follow {
     public const string Watcher="RelayWatch.exe", Marker="follow-next";
+    public const int WaitForProvider=3;
     static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
+    public static string ConfigPath {
+      get {
+        string dir=Environment.GetEnvironmentVariable("CODEX_HOME");
+        return Path.Combine(String.IsNullOrWhiteSpace(dir)?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex"):dir,"config.toml");
+      }
+    }
 #if RELAY_TEST
     public static readonly string Scope=@"Local\CodexRelay.Test."+Path.GetFileName(Root.TrimEnd('\\'));
 #else
@@ -87,29 +94,76 @@ namespace CodexRelay {
     }
     public static bool Pending(string root) {return File.Exists(Path.Combine(root,Marker));}
     static long Skip() {
-      return Int64.Parse(File.ReadAllText(Path.Combine(Root,Marker)));
+      // A successful connection or a manual cancellation may remove this
+      // marker while the panel is rendering. Never infer consent on failure.
+      try {
+        using(var stream=new FileStream(Path.Combine(Root,Marker),FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete))
+        using(var reader=new StreamReader(stream)) {
+          long value;
+          if(Int64.TryParse(reader.ReadToEnd(),out value))return value;
+        }
+      }catch(IOException){}catch(UnauthorizedAccessException){}
+      return Int64.MinValue;
     }
 #if WATCHER
+    static int TryConnect(EventWaitHandle stop) {
+      using(var app=Process.Start(new ProcessStartInfo(Path.Combine(Root,"CodexRelay.exe"),"--follow"){
+          WorkingDirectory=Root,UseShellExecute=false,CreateNoWindow=true})) {
+        // A successful controller keeps running and clears the marker. A
+        // refusal exits quickly, without creating a second wait process.
+        while(!app.WaitForExit(100))if(stop.WaitOne(0) || !Pending(Root))return -1;
+        return app.ExitCode;
+      }
+    }
     static void Main() {
       try {
         bool first;
         using(var single=new Mutex(true,Scope+".watch",out first))
         using(var stop=new EventWaitHandle(false,EventResetMode.ManualReset,Scope+".watchStop")) {
           if(!first || !Pending(Root))return;
-          long skip=Skip();
-          if(skip<0)return; // Only the Windows startup entry handles resident mode.
+          string marker=Path.Combine(Root,Marker),path=ConfigPath;
+          long skip=0,checkedDesktop=0;
+          DateTime intent=DateTime.MinValue,checkedFile=DateTime.MinValue,retry=DateTime.MinValue;
+          int failures=0;
           do {
             if(!Pending(Root))return;
-            long current=Desktop();
-            if(current!=0 && current!=skip && !Busy("") && !Busy(".Setup")) {
-              using(var app=Process.Start(new ProcessStartInfo(Path.Combine(Root,"CodexRelay.exe"),"--follow"){
-                WorkingDirectory=Root,UseShellExecute=false,CreateNoWindow=true}))return;
+            var saved=File.GetLastWriteTimeUtc(marker);
+            if(saved!=intent) {
+              skip=Skip();
+              if(skip==Int64.MinValue)continue;
+              intent=saved;checkedDesktop=0;
+              if(skip<0)return; // Windows startup handles resident mode.
             }
-          } while(!stop.WaitOne(1000));
+            long current=Desktop();
+            if(current==0 || current==skip)continue;
+            var stamp=File.GetLastWriteTimeUtc(path);
+            if(checkedDesktop==current && checkedFile==stamp) {
+              if(DateTime.UtcNow<retry)continue;
+            } else failures=0;
+            if(Busy("") || Busy(".Setup"))continue;
+            // Editors and Codex can replace the file in several writes.
+            if(stop.WaitOne(200))return;
+            if(stamp!=File.GetLastWriteTimeUtc(path) || !Pending(Root) || Busy(".Setup"))continue;
+            checkedDesktop=current;checkedFile=stamp;
+            int result=TryConnect(stop);
+            if(result==-1)return;
+            // No polling of login or quota on a native provider. A slow
+            // login, locked config or busy port gets a bounded backoff.
+            if(result==WaitForProvider)retry=DateTime.MaxValue;
+            else {
+              failures++;
+              retry=DateTime.UtcNow.AddSeconds(failures==1?3:failures==2?15:60);
+            }
+          } while(!stop.WaitOne(desktop==null?1000:500));
         }
       }catch {Environment.ExitCode=1;}
     }
 #else
+    public static bool Paused() {
+      if(!Pending(Root))return false;
+      long skip=Skip();
+      return skip>0 && skip==Desktop();
+    }
     public static bool Due(bool resident) {
       if(!Pending(Root))return false;
       long skip=Skip();
@@ -122,7 +176,14 @@ namespace CodexRelay {
       Local.Atomic(Path.Combine(Root,Marker),resident?"-1":"0");
     }
     public static void Start(string root) {
-      if(!Pending(root) || Busy(".watch"))return;
+      if(!Pending(root))return;
+      if(Busy(".watch")) {
+        // A rapid off/on can overlap the old helper's final wait.
+        EventWaitHandle stopping;
+        if(!EventWaitHandle.TryOpenExisting(Scope+".watchStop",out stopping))return;
+        using(stopping)if(!stopping.WaitOne(0))return;
+        if(!SpinWait.SpinUntil(()=>!Busy(".watch"),500))throw new IOException("跟随助手仍在退出。");
+      }
       Process.Start(new ProcessStartInfo(Path.Combine(root,Watcher)){WorkingDirectory=root,
         UseShellExecute=false,CreateNoWindow=true}).Dispose();
     }

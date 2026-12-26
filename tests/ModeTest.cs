@@ -61,10 +61,10 @@ namespace CodexRelay {
     static T Field<T>(Dashboard panel,string name) {
       return (T)typeof(Dashboard).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(panel);
     }
-    static async Task Wait(Func<bool> condition) {
+    static async Task Wait(Func<bool> condition,int timeout=3000) {
       var time=Stopwatch.StartNew();
       while(!condition()) {
-        if(time.ElapsedMilliseconds>3000)throw new Exception("Missing mode acknowledgement");
+        if(time.ElapsedMilliseconds>timeout)throw new Exception("Missing panel update");
         await Task.Delay(1);
       }
     }
@@ -166,7 +166,11 @@ namespace CodexRelay {
       var quit=Field<Button>(panel,"quit");
       var provider=Field<TextBlock>(panel,"provider");
       await Wait(()=>provider.Text.Contains("north"));
-      if(!quit.IsVisible || Field<Button>(panel,"enable").IsVisible || Field<UniformGrid>(panel,"routes").IsVisible)
+      var enable=Field<Button>(panel,"enable");
+      var note=Field<TextBlock>(panel,"directNote");
+      var follow=Field<Button>(panel,"follow");
+      if(!quit.IsVisible || !enable.IsVisible || follow.IsVisible || !note.Text.Contains("单独计费") ||
+         Field<UniformGrid>(panel,"routes").IsVisible || Follow.Pending(Local.Root))
         throw new Exception("Wrong direct-mode controls");
       var sites=Field<Settings>(panel,"cfg").providers;
       var badge=typeof(Dashboard).GetMethod("Badge",BindingFlags.Instance|BindingFlags.NonPublic);
@@ -177,12 +181,43 @@ namespace CodexRelay {
       if(read(changed)!="关联已变")throw new Exception("Stale site misreported as a missing key");
       Local.Change(c=>c.weekReserve=3,true);
       if(Local.Load().weekReserve!=3)throw new Exception("Failed to save detached preference");
+      Follow.OnNextLogin(false);
+      Local.Signal(".published");
+      await Wait(()=>follow.IsVisible && !enable.IsVisible && note.Text.Contains("自动接入"));
+      follow.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      await Wait(()=>!follow.IsVisible && enable.IsVisible && !Follow.Pending(Local.Root));
+      Console.WriteLine("OK  native panel distinguishes first opt-in from waiting and allows cancelling follow");
       quit.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
       if(panel.IsVisible)throw new Exception("Standalone exit button did not close the panel");
       Console.WriteLine("OK  direct panel, independent credential badges, provider, offline save and visible quit");
     }
     public static void Direct(){Run(true);}
-    public static void Run(bool direct=false) {
+    static async Task ExerciseFollow(Dashboard panel) {
+      var provider=Field<TextBlock>(panel,"provider");
+      var enable=Field<Button>(panel,"enable");
+      var note=Field<TextBlock>(panel,"directNote");
+      var follow=Field<Button>(panel,"follow");
+      var routes=Field<UniformGrid>(panel,"routes");
+      var native=Entry.Read(Local.CodexConfig);
+      await Wait(()=>provider.Text.Contains("north") && enable.IsEnabled && enable.IsVisible);
+      enable.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      await Wait(()=>Follow.Pending(Local.Root) && follow.IsVisible && !enable.IsVisible && note.Text.Contains("自动接入"));
+      if(Entry.Read(Local.CodexConfig)!=native)throw new Exception("Enabling follow took over native route");
+      string original="# default provider, keep user settings\n";
+      for(int i=0;i<2;i++) {
+        Local.Atomic(Local.CodexConfig,original);
+        await Wait(()=>routes.IsVisible && routes.IsEnabled && !Follow.Pending(Local.Root),8000);
+        if(!panel.IsVisible || Entry.Read(Local.CodexConfig)!=Entry.SetRoute(original,Local.Load(),false))
+          throw new Exception("Open panel failed to track the new gateway");
+        Local.Atomic(Local.CodexConfig,Entry.SetRoute(native,Local.Load(),false));
+        await Wait(()=>!routes.IsVisible && follow.IsVisible && note.Text.Contains("自动接入") &&
+          !Local.Running() && Entry.Read(Local.CodexConfig)==native,8000);
+      }
+      panel.Close();
+      if(panel.IsVisible || !Follow.Pending(Local.Root))throw new Exception("Close unexpectedly disabled follow");
+      Console.WriteLine("OK  a single panel follows two live provider round trips with no extra click or prompt");
+    }
+    public static void Run(bool direct=false,bool follow=false) {
       if(!direct)CheckQuotaAlerts();
       var panel=new Dashboard(true,true){ShowInTaskbar=false,ShowActivated=false,Opacity=0,
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=-10000};
@@ -192,7 +227,11 @@ namespace CodexRelay {
       panel.ContentRendered+=async (s,e)=>{
         if(tested)return;
         tested=true;
-        try {if(direct)await ExerciseDirect(panel);else await Exercise(panel);}catch(Exception ex){error=ex;}
+        try {
+          if(follow)await ExerciseFollow(panel);
+          else if(direct)await ExerciseDirect(panel);
+          else await Exercise(panel);
+        }catch(Exception ex){error=ex;}
         if(!direct) {
           Local.Signal(".closePanel");
           try {await Wait(()=>!panel.IsLoaded);}catch(Exception ex){if(error==null)error=ex;}

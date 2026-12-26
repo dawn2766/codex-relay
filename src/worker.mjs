@@ -14,7 +14,7 @@ let config, server, watcher, send, proxy, executable, last = null, stamp, curren
 function publish() {
   const state = {ready:server.listening, pid:process.pid,mode:config.mode,quota:quota.status(recentModel),last,
     login:quota.login,external:config.external && !current?.waitingForInstall,unavailable:config.unavailable,
-    imports:config.imports,paused:availability.paused(recentModel,recentPath),
+    nativeProvider:config.nativeProvider,imports:config.imports,paused:availability.paused(recentModel,recentPath),
     usable:config.usable,unlinked:config.unlinked}
   process.stdout.write(JSON.stringify(state)+'\n')
 }
@@ -46,7 +46,8 @@ function configure(msg,confirm=false) {
     throw new Error('invalid_mode')
   if(!unavailable)availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
-  config = {mode,providers,usable,imports,unlinked,external,unavailable,get login(){return quota.login},strictReserve:msg.strictReserve===true}
+  config = {mode,providers,usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
+    get login(){return quota.login},strictReserve:msg.strictReserve===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
     proxy = msg.proxy

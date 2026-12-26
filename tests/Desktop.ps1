@@ -138,7 +138,7 @@ $fixture=Join-Path $base 'RelayFixture.exe'
 $watch=Join-Path $base 'RelayWatch.exe'
 $marker=Join-Path $base 'follow-next'
 $stub=Join-Path $base 'Fixture.cs'
-[IO.File]::WriteAllText($stub,'class Fixture { static void Main() { System.Threading.Thread.Sleep(70000); } }')
+[IO.File]::WriteAllText($stub,'class Fixture { static void Main() { System.Threading.Thread.Sleep(120000); } }')
 & $compiler /nologo /target:winexe "/out:$fixture" $stub
 if($LASTEXITCODE){throw 'Fixture compilation failed'}
 & $compiler /nologo /target:winexe /define:WATCHER,RELAY_TEST "/out:$watch" (Join-Path $root 'windows\Follow.cs')
@@ -162,10 +162,26 @@ function Test-Connected {
   return $info.ready -and $info.login -eq 'chatgpt' -and !$info.detached -and
     [IO.File]::ReadAllText($file).StartsWith('openai_base_url') -and !(Get-TestRelayProcess $watch)
 }
-function Test-Waiting {
+function Test-Waiting([string]$Expected=$original) {
   return (Test-Path -LiteralPath $marker) -and (Get-TestRelayProcess $watch) -and !(Get-TestRelayProcess $app) -and
-    !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $original -and
+    !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $Expected -and
     !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
+}
+function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
+  $checks=[IO.File]::ReadAllText($log)
+  [IO.File]::WriteAllText($file,$Expected)
+  $duration=[Diagnostics.Stopwatch]::StartNew()
+  do {
+    # A short-lived TOML check can still be running. It must never publish
+    # a gateway, change the file or invoke the login client.
+    if((Test-Path -LiteralPath $status) -or [IO.File]::ReadAllText($file) -cne $Expected -or
+       [IO.File]::ReadAllText($log) -cne $checks -or
+       ([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)) {
+      throw "Unexpected activation during $Label"
+    }
+    Start-Sleep -Milliseconds 90
+  }while($duration.ElapsedMilliseconds -lt 1300)
+  Wait-TestState {Test-Waiting $Expected} $Label
 }
 function Start-TestDesktop {
   Start-Process -FilePath $fixture -WorkingDirectory $base -WindowStyle Hidden -PassThru
@@ -193,8 +209,11 @@ try {
   $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
   try {[void]$event.Set()}finally{$event.Dispose()}
   Wait-TestState {Test-Waiting} 'quit with follow restores direct and stops the running relay'
+  [IO.File]::WriteAllText($file,$foreign)
+  Start-Sleep -Milliseconds 550
+  [IO.File]::WriteAllText($file,$original)
   Start-Sleep -Milliseconds 1400
-  if(!(Test-Waiting)){throw 'Manual quit was undone'}
+  if(!(Test-Waiting)){throw 'Manual quit was undone by a provider change'}
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   $desktop=Start-TestDesktop
   Wait-TestState {Test-Connected} 'restarting after manual quit reconnects automatically'
@@ -207,12 +226,47 @@ try {
   [IO.File]::WriteAllText($file,$foreign)
   $before=[IO.File]::ReadAllText($log)
   $desktop=Start-TestDesktop
-  Wait-TestState {!(Test-Path -LiteralPath $marker) -and !(Get-TestRelayProcess $watch) -and !(Get-TestRelayProcess $app)} 'native provider prevents automatic attachment'
+  Start-Sleep -Milliseconds 2300
+  Wait-TestState {Test-Waiting $foreign} 'starting on a native provider keeps follow with no gateway'
   if([IO.File]::ReadAllText($file) -cne $foreign -or [IO.File]::ReadAllText($log) -cne $before){throw 'Native provider was touched'}
+  $other="openai_base_url = 'https://another.example/v1'"+[Environment]::NewLine+$original
+  Assert-DirectWhileChecking $other 'an unrelated custom gateway remains untouched'
   [IO.File]::WriteAllText($file,$original)
-  Invoke-TestRelay '--follow-next'
+  Wait-TestState {Test-Connected} 'same desktop returns to OpenAI, attaches without a click'
+  $previous=Get-TestRelayProcess $app
+  $withProvider=[IO.File]::ReadAllText($file).Replace($original,$foreign)
+  [IO.File]::WriteAllText($file,$withProvider)
+  Wait-TestState {$previous.HasExited -and (Test-Waiting $foreign)} 'switching to a native provider releases the port and retains follow'
+  Assert-DirectWhileChecking '[incomplete' 'invalid TOML cannot start a gateway'
+  Assert-DirectWhileChecking '' 'a truncated file cannot start a gateway'
+  $swap=Join-Path $base 'config.new'
+  [IO.File]::WriteAllText($swap,$original)
+  [IO.File]::Replace($swap,$file,(Join-Path $base 'config.bak'))
+  Wait-TestState {Test-Connected} 'atomic replacement restores the entry after temporary config errors'
+  [IO.File]::WriteAllText($file,$foreign)
+  Wait-TestState {Test-Waiting $foreign} 'provider and URL replacement in one write preserves follow'
+  $api=Join-Path $base 'api'
+  [IO.File]::WriteAllText($api,'')
+  [IO.File]::WriteAllText($file,$original)
+  $before=[IO.File]::ReadAllText($log)
+  Wait-TestState {[IO.File]::ReadAllText($log) -cne $before -and (Test-Waiting)} 'API login cannot activate Relay on the official provider'
+  [IO.File]::Delete($api)
+  Wait-TestState {Test-Connected} 'delayed ChatGPT login recovers without another config change'
+  [IO.File]::WriteAllText($file,$original)
+  Wait-TestState {!(Get-TestRelayProcess $app) -and !(Get-TestRelayProcess $watch) -and !(Test-Path -LiteralPath $marker)} 'removing just the URL is a deliberate disconnect'
+  [IO.File]::WriteAllText($file,$foreign)
+  & $exe 'panel-follow'
+  if($LASTEXITCODE){throw 'Live follow panel failed'}
+  Wait-TestState {Test-Waiting $foreign} 'closing the direct panel leaves just the wait helper'
+  Invoke-TestRelay '--detach'
+  Wait-TestState {!(Get-TestRelayProcess $watch)} 'disabling follow stops the helper'
+  Invoke-TestRelay '--watch'
+  Wait-TestState {Test-Waiting $foreign} 'explicit follow on a running third-party desktop'
   Invoke-TestRelay '--detach'
   Wait-TestState {!(Test-Path -LiteralPath $marker) -and !(Get-TestRelayProcess $watch)} 'permanent disconnect also stops waiting'
+  [IO.File]::WriteAllText($file,$original)
+  Start-Sleep -Milliseconds 1300
+  if((Get-TestRelayProcess $app) -or (Test-Path -LiteralPath $marker)){throw 'Permanent disconnect was undone'}
   # A damaged installation must still restore the original endpoint.
   [IO.File]::Move($watch,$watch+'.missing')
   $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru

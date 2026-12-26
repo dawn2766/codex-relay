@@ -7,6 +7,11 @@ namespace CodexRelay {
   // Both setup and the tray own exactly one root TOML setting. Never restore
   // a whole saved config: users and Codex continue to edit that file.
   static class Entry {
+    // A native provider or a different gateway owns this configuration.
+    // Until it changes, another login check cannot make the entry eligible.
+    public sealed class OtherProvider : IOException {
+      public OtherProvider(string message):base(message){}
+    }
     static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
     public static string Read(string path) {
       return File.Exists(path)?Utf8.GetString(File.ReadAllBytes(path)):"";
@@ -68,14 +73,16 @@ namespace CodexRelay {
     }
     // A false result means the file changed during validation. Only an
     // automatic connection may retry, and only after a fresh validation.
-    public static Func<bool> PrepareConnection(Settings cfg,string root) {
+    public static Func<bool> PrepareConnection(Settings cfg,string root,bool automatic=false) {
       if(!String.Equals(PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，请检查 CODEX_HOME 后重试。");
       var old=Read(PathFor(cfg));
+      if(automatic && String.IsNullOrWhiteSpace(old.TrimStart('\uFEFF')))
+        throw new IOException("等待 Codex 配置恢复。");
       var scan=Local.Scan(cfg.node,root);
-      if(!scan.official)throw new IOException(Discovery.ProviderHelp);
+      if(!scan.official)throw new OtherProvider(Discovery.ProviderHelp);
+      if(scan.custom && SetRoute(old,cfg,true)==old)throw new OtherProvider("检测到其他模型入口。");
       string next=SetRoute(old,cfg,false);
-      if(scan.custom && next!=old)throw new IOException("检测到其他模型入口。");
       CheckLogin(cfg.executable);
       // Bind the port before publishing an endpoint. Commit rechecks the file.
       return ()=>TryCommit(PathFor(cfg),old,next);

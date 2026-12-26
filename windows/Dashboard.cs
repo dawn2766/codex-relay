@@ -193,15 +193,25 @@ namespace CodexRelay {
     }
     bool Direct {get{return state==null || state.detached || state.external || state.login=="api" || state.login=="signedOut";}}
     void Quit() {
-      if(Direct && !Local.Running()){Close();return;}
+      if(Direct) {
+        // Closing the window keeps follow. Explicit exit skips this desktop.
+        try {
+          if(Follow.Pending(Local.Root) && !cfg.alwaysOn)Follow.Arm(true);
+          Close();
+        }catch {Warn("无法更新跟随设置，请检查安装目录。");}
+        return;
+      }
       if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
       if(!Local.Signal(".pause"))Refresh(true);
     }
     async void Enable() {
-      if(connecting || !Direct || Local.Running())return;
-      if(MessageBox.Show(this,"启用后，本机网关将处理 Codex 的模型请求及认证头。按当前设置切换至备用站点时，该站将收到推理上下文并单独计费。\n\n"+
-         (cfg.alwaysOn?"网关会常驻，并在登录 Windows 时恢复，直到手动退出。":"Relay 将跟随 Codex 启动和退出。等待启动时仅保留轻量助手。")+"\n只在已使用 ChatGPT 登录且默认服务商为 OpenAI 时接入。继续？",
-         Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
+      if(connecting || !Direct || scanning || catalog==null || catalog.custom || Local.Running())return;
+      if(!catalog.official || (!cfg.alwaysOn && Follow.Pending(Local.Root) && !Follow.Paused())) {
+        if(cfg.alwaysOn)return;
+        try {Follow.Arm(false);Refresh(true);}
+        catch {Warn("无法开启跟随，请检查安装文件。");}
+        return;
+      }
       connecting=true;Body.IsEnabled=false;
       Render(cfg,state);
       try {
@@ -255,21 +265,32 @@ namespace CodexRelay {
       bool pending=direct && !connecting && Follow.Pending(Local.Root);
       follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
       follow.ToolTip=direct?"关闭后取消下次自动接入。":"开启后随 Codex 启动和退出。关闭后网关常驻，登录 Windows 时恢复，直到手动退出。";
-      close.ToolTip=direct?"关闭并退出 Relay":"关闭面板，保留托盘服务";
-      quit.ToolTip=direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
+      close.ToolTip=pending?"关闭面板，保留自动接入":direct?"关闭面板":"关闭面板，保留托盘服务";
+      quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
         bool draining=state.phase=="draining";
+        bool pausedHere=pending && !cfg.alwaysOn && Follow.Paused();
+        bool wait=pending && !cfg.alwaysOn && !pausedHere;
+        bool native=catalog!=null && !catalog.official;
+        bool canFollow=native && !cfg.alwaysOn && !wait;
+        const string disclosure="网关会处理模型请求和认证头。使用备用站点时，该站将收到推理上下文并单独计费。";
         provider.Text=connecting?"正在检查登录与模型入口…":draining?"等待当前请求完成":catalog==null?(scanFailed?"无法读取 Codex 配置":"正在读取默认服务商…"):
           "默认服务商   ·   "+(catalog.official?"OpenAI":String.IsNullOrEmpty(catalog.provider)?"其他服务商":catalog.provider);
         directNote.Text=draining?"已停止接收新请求。已发出的请求仍由原站点完成。":
           scanFailed?"请检查 config.toml。Relay 已保留所有站点设置。":
           catalog==null?"正在检查站点关联，不会读取订阅额度。":
-          !catalog.official?"当前由 Codex 直接连接服务商。若希望在对话中切换站点，请在 Codex 选择 OpenAI 并使用 ChatGPT 登录，接入 Relay 后再开始对话。":
           catalog.custom?"Codex 已配置其他模型入口。Relay 会保留该入口。":
+          native && wait?"当前由 Codex 直连。切回 OpenAI 并使用 ChatGPT 登录后，Relay 会自动接入。关闭面板不影响跟随。":
+          canFollow?(pausedHere?"本次跟随已暂停。":"当前由 Codex 直连。")+"开启跟随后，切回 OpenAI 并使用 ChatGPT 登录时将自动接入。"+disclosure:
+          native?"当前由 Codex 直连。请先选择 OpenAI 并使用 ChatGPT 登录，再接入常驻网关。":
           pending && cfg.alwaysOn?"当前保持直连。下次通过 Windows 启动项恢复常驻网关。关闭「登录时接入」可取消。":
-          pending?"当前保持直连。下次启动 Codex 时将自动接入 Relay。关闭「跟随 Codex」可取消，也可现在手动接入。":
-          "使用 ChatGPT 登录后即可接入。三种模式共用同一个入口，建议在开始新对话前接入。";
-        enable.Visibility=!draining && catalog!=null && catalog.official && !catalog.custom?Visibility.Visible:Visibility.Collapsed;
+          pausedHere?"已暂停至下次启动 Codex。也可以现在接入，恢复跟随。":
+          wait?"正在等待自动接入。请确认 Codex 已启动并使用 ChatGPT 登录。":
+          (cfg.alwaysOn?"接入后网关将常驻，直到手动退出。":"使用 ChatGPT 登录后即可接入，随后将跟随 Codex 启停。")+disclosure;
+        string label=canFollow?(pausedHere?"恢复跟随":"开启跟随"):wait?"重新检查":"接入 Relay";
+        ((TextBlock)((StackPanel)enable.Content).Children[1]).Text=label;
+        System.Windows.Automation.AutomationProperties.SetName(enable,label);
+        enable.Visibility=!draining && catalog!=null && !catalog.custom && (!native || canFollow)?Visibility.Visible:Visibility.Collapsed;
         enable.IsEnabled=!connecting && !scanning;
       }
       var paused=(state.paused??new Pause[0]).Where(p=>p.until>Local.Now).ToArray();

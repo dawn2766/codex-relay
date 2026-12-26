@@ -78,6 +78,10 @@ namespace CodexRelay {
         return 0;
       }
       try {
+        if(args.Length>0 && args[0]=="panel-follow") {
+          ModeTest.Run(true,true);
+          return 0;
+        }
         bool desktop=false;
         var initial=Local.Load();
         initial.configPath=Local.CodexConfig;

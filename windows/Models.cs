@@ -90,7 +90,7 @@ namespace CodexRelay {
   public class Activity { public string site,kind; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class State {
-    public bool ready,listening,desktop,external,detached,unavailable;
+    public bool ready,listening,desktop,external,nativeProvider,detached,unavailable;
     public int pid,controller,imports;
     public string mode,phase;
     public string login;
@@ -175,7 +175,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.8.1";
+    public const string Version="1.8.2";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。旧对话可能需要重新加载。站点和密钥会保留。\n\n"+
         (follow?"下次启动 Codex 时将自动接入。若要长期停用，请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
@@ -184,12 +184,7 @@ namespace CodexRelay {
     public static readonly string Config=Path.Combine(Root,"settings.json");
     public static readonly string Status=Path.Combine(Root,"runtime.json");
     public static readonly string Scope=Follow.Scope;
-    public static string CodexConfig {
-      get {
-        string dir=Environment.GetEnvironmentVariable("CODEX_HOME");
-        return Path.Combine(String.IsNullOrWhiteSpace(dir)?Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),".codex"):dir,"config.toml");
-      }
-    }
+    public static string CodexConfig {get{return Follow.ConfigPath;}}
     public static long Now {get{return DateTimeOffset.UtcNow.ToUnixTimeSeconds();}}
     public static string Serialize(object value) {return new JavaScriptSerializer().Serialize(value);}
     public static T Parse<T>(string data) {return new JavaScriptSerializer().Deserialize<T>(data);}

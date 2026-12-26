@@ -78,7 +78,7 @@ namespace CodexRelay {
       follow.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
       ((TextBlock)((StackPanel)action.Content).Children[0]).Text=previous==""?
         (direct?"仅安装":"安装并接入"):(direct?"更新并保留直连":"更新并接入");
-      note.Text=direct?"保留 Codex 当前连接。要接入 Relay，请在 Codex 中使用 ChatGPT 登录并选择 OpenAI。":
+      note.Text=direct?"保留 Codex 当前连接和跟随设置。可在 Relay 面板开启跟随，切回 OpenAI 并使用 ChatGPT 登录后自动接入。":
         "三种模式共用本机网关，随时可在原对话切换。网关将处理模型请求及认证头。";
       if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp),0,9));
       else if(!owned && data.custom)sites.Children.Add(Gap(Paragraph("检测到其他模型入口，将保留现有配置。"),0,9));

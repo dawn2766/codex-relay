@@ -226,7 +226,7 @@ namespace CodexRelay {
       }
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
       if(waiting) {
-        if(!offline)Follow.Disable(Root);
+        if(enable)Follow.Disable(Root);
         else if(!cfg.alwaysOn)Follow.Start(Root);
       }
     }
