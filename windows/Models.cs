@@ -90,6 +90,8 @@ namespace CodexRelay {
     public bool scoped,pending;
     public int[] triggered;
   }
+  public class QuotaCheck { public int id; public long finished; public bool ok; }
+  public enum RefreshStatus { Idle, Reading, Updated, Failed }
   public class Activity { public string site,kind; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class State {
@@ -99,9 +101,17 @@ namespace CodexRelay {
     public string login;
     public Activity last;
     public Quota quota;
+    public QuotaCheck quotaCheck;
     public string[] usable,unlinked;
     public Pause[] paused;
     public bool CanSelect() {return ready && !detached && !external && !unavailable && login=="chatgpt";}
+    public RefreshStatus QuotaStatus(long now) {
+      if(quotaCheck==null || !ready || unavailable || detached)return RefreshStatus.Idle;
+      long end=quotaCheck.finished;
+      if(end==0)return RefreshStatus.Reading;
+      if(!quotaCheck.ok)return quota==null || quota.updated<=end?RefreshStatus.Failed:RefreshStatus.Idle;
+      return now>=end && now-end<3?RefreshStatus.Updated:RefreshStatus.Idle;
+    }
   }
   // Keep notifications local to this tray session. A poll, mode change or
   // brief loss of readings must not restart an ongoing warning.
@@ -178,7 +188,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.11.2";
+    public const string Version="1.11.3";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
         (follow?"本次暂停跟随。下次启动 Codex 时恢复。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");

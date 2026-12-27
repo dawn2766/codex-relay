@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.2'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.3'}})
   })
 }
 
@@ -207,7 +207,7 @@ export class Quota {
     this.identify(result.accountId)
     const now = this.now()
     const windows=limit=>[windowInfo(limit.primary),windowInfo(limit.secondary)].filter(Boolean)
-    const rows=windows(r)
+    const rows=windows(r).filter(w=>!w.reset || w.reset>now)
     this.windows=merge(this.windows,rows,now,{pollVersion:atVersion})
     // Only refresh model bindings previously established by the official response.
     if(this.models.size) {
@@ -218,9 +218,10 @@ export class Quota {
           entry.windows=merge(entry.windows,windows(limit),now,{pollVersion:atVersion})
       }
     }
-    this.updated = now
-    if(atVersion!==this.version)return // An older poll cannot clear a concurrent refusal.
-    const exhausted = rows.filter(w=>w.used>=100 && (!w.reset || w.reset>now))
+    const hasUsage=rows.length>0
+    if(hasUsage)this.updated=now
+    if(atVersion!==this.version)return hasUsage // An older poll cannot clear a concurrent refusal.
+    const exhausted = rows.filter(w=>w.used>=100)
     if (result.ordinaryUsageAllowed === true) {
       this.until = 0
       this.deniedAt = 0
@@ -229,6 +230,7 @@ export class Quota {
       this.until = Math.max(...exhausted.map(w => w.reset || now+60))
       this.deniedAt=now
     } else if (!this.deniedAt) this.until = 0
+    return hasUsage
   }
   modelLimit(model,id) {
     const old=this.models.get(model)
@@ -299,12 +301,13 @@ export class Quota {
 }
 
 export function monitor(quota, executable, notify, read=readLimits, waitMs=10000) {
-  let inFlight,identity,last=0,lastUse=0,lastAuto=-Infinity,closed=false
+  let inFlight,identity,check,last=0,lastUse=0,lastAuto=-Infinity,closed=false
   async function refresh() {
     if(closed)return
     if (inFlight) return inFlight
     last = quota.now()
     const version = quota.version
+    let ok=false
     identity=Promise.withResolvers()
     inFlight = read(executable,account=>{
       if(closed)return
@@ -312,24 +315,45 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=10000
       identity.resolve()
       notify()
     })
-      .then(result => {if(!closed)quota.update(result,version)})
+      .then(result => {if(!closed)ok=!!quota.update(result,version)})
       .catch(() => {}) // Keep the original timestamps on failed reads.
-      .finally(() => { identity.resolve();inFlight=null;if(!closed)notify() })
+      .finally(() => {
+        identity.resolve()
+        inFlight=null
+        if(closed)return
+        if(check && !check.finished)check={...check,finished:quota.now(),ok}
+        notify()
+      })
     return inFlight
   }
+  // A panel visit is a one-shot read. It must not restart the idle polling
+  // window or let one fresh meter hide a stale one. Join any existing read.
+  function request(manual=true) {
+    if(closed)return
+    if(check && !check.finished)return inFlight
+    const now=quota.now()
+    if(!manual && !inFlight && !resetDue(now)) {
+      if(recent(now,10))return
+      if(quota.windows.length && quota.windows.every(w=>quota.live(w) && now-w.seen<30))return
+    }
+    check={id:(check?.id??0)+1}
+    notify()
+    return refresh()
+  }
+  function recent(now,seconds) {return now>=last && now-last<seconds}
   function tick() {
     const now = quota.now()
     // Do not keep starting app servers all week while the PC is idle.
     // The next switchable request joins a fresh poll on return.
     if (now-lastUse >= 600 || quota.login==='api' || quota.login==='signedOut') return
-    if (!quota.verified(quota.account) && now>=last && now-last<60) return
+    if (!quota.verified(quota.account) && recent(now,60)) return
     if (needsRefresh(now,quota.account,false)) refresh()
   }
   function needsRefresh(now,account,foreground,model) {
     if(resetDue(now))return true
     // A failed cold poll must not outlast the client's entire retry window.
     if(foreground && now-last>=2 && !quota.canRoute(account,model))return true
-    if(now>=last && now-last<10)return false
+    if(recent(now,10))return false
     if(!quota.verified(account) || now-quota.verifiedAt>=240)return true
     // Each poll starts an app-server. Only active automatic routing needs
     // extra polls near the reserve. Manual refresh and resets bypass this.
@@ -358,7 +382,8 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=10000
   const timer = setInterval(tick, 10000)
   timer.unref()
   return {
-    refresh,prepare,
+    refresh,prepare,request,
+    get check() {return check},
     async verify(account) {
       if(closed || !account)return false
       if(!quota.verified(account)) {

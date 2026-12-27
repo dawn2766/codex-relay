@@ -87,6 +87,59 @@ namespace CodexRelay {
           throw new Exception("Incorrect route for "+mode);
       }
     }
+    static async Task CheckPanelQuota(Dashboard panel) {
+      var refresh=Field<Button>(panel,"refresh");
+      var label=Field<TextBlock>(panel,"refreshLabel");
+      var updated=Field<TextBlock>(panel,"updated");
+      var gauges=Field<Grid>(panel,"gauges");
+      var spin=Field<System.Windows.Media.RotateTransform>(panel,"spin");
+      Func<State> current=()=>Field<State>(panel,"state");
+      Action click=()=>refresh.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      var before=current();
+      var prior=gauges.Children[0];
+      var hold=Path.Combine(Local.Root,"hold-quota");
+      var soon=Path.Combine(Local.Root,"short-quota");
+      File.WriteAllText(hold,"1");
+      try {
+        click();click();
+        if(refresh.IsEnabled || label.Text!="刷新中")throw new Exception("No immediate quota feedback");
+        await Wait(()=>current().quotaCheck!=null && File.Exists(Path.Combine(Local.Root,"reading-quota")));
+        panel.Render(Local.Load(),current());
+        if(refresh.IsEnabled || current().revision!=before.revision+1 || current().quotaCheck.finished!=0 ||
+           prior!=gauges.Children[0])throw new Exception("Login or status update interrupted quota feedback");
+        panel.Close();
+        if(spin.HasAnimatedProperties)throw new Exception("Hidden panel kept the quota animation alive");
+        Local.Signal(".activate");
+        await Wait(()=>panel.IsVisible);
+        if(refresh.IsEnabled)throw new Exception("Reopening lost the pending quota request");
+      } finally {File.Delete(hold);}
+      await Wait(()=>refresh.IsEnabled && label.Text=="重试");
+      if(!updated.Text.Contains("刷新失败") || current().quota.updated!=before.quota.updated ||
+         current().quotaCheck.ok || prior!=gauges.Children[0])throw new Exception("Failed read changed the last good quota");
+      File.WriteAllText(soon,"1");
+      try {
+        click();
+        await Wait(()=>refresh.IsEnabled && updated.Text.Contains("已更新"));
+        if(current().quotaCheck.id!=2 || !current().quotaCheck.ok || spin.HasAnimatedProperties)
+          throw new Exception("Quota retry did not finish cleanly");
+        // No inference is sent in this fixture. Let a reset force the same
+        // auto check as a long idle period without sleeping for 30 seconds.
+        int revision=current().revision;
+        long reset=current().quota.windows.First(w=>w.mins==300).reset;
+        panel.Close();
+        await Wait(()=>Local.Now>=reset);
+        Local.Signal(".activate");
+        await Wait(()=>panel.IsVisible && current().quotaCheck.id==3 && current().quotaCheck.ok);
+        reset=current().quota.windows.First(w=>w.mins==300).reset;
+        File.Delete(soon);
+        await Wait(()=>Local.Now>=reset);
+        typeof(Window).GetMethod("OnActivated",BindingFlags.NonPublic|BindingFlags.Instance).Invoke(panel,new object[]{EventArgs.Empty});
+        await Wait(()=>current().quotaCheck.id==4 && current().quotaCheck.ok);
+        if(current().revision!=revision || current().pid!=before.pid)
+          throw new Exception("A panel visit reconfigured or replaced the worker");
+      } finally {File.Delete(soon);}
+      Console.WriteLine("OK  quota progress, coalescing, hide, failure, retry, tray reopen and focus without reloading keys");
+    }
     static async Task Exercise(Dashboard panel) {
       var routes=Field<UniformGrid>(panel,"routes");
       var status=Field<TextBlock>(panel,"status");
@@ -99,6 +152,7 @@ namespace CodexRelay {
       if(panel.Left<0 || panel.Top<0 || panel.Topmost || !panel.IsVisible)
         throw new Exception("First tray activation failed to bring the off-screen window back");
       Console.WriteLine("OK  first tray activation presents preloaded window on the desktop");
+      await CheckPanelQuota(panel);
       var original=Local.Read<State>(Local.Status);
       var route=Entry.Read(Local.CodexConfig);
       var stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);

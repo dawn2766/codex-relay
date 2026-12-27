@@ -133,6 +133,87 @@ test('first request joins startup poll and reset boundary is refreshed, includin
   assert.equal(calls,3)
 })
 
+test('returning to the panel checks each meter once, without restarting idle polls',async t=>{
+  t.mock.timers.enable({apis:['setInterval']})
+  let now=10000,reads=0
+  const q=new Quota(()=>now)
+  const w=monitor(q,'fixture',()=>{},async()=>{reads++;return sample(60,40,now)})
+  t.after(()=>w.close())
+  await w.refresh()
+  now+=29
+  await w.request(false)
+  assert.equal(reads,1)
+  // The weekly reading is still 30 seconds old despite a live 5h update.
+  now++
+  q.observeHeaders('acct','gpt-6',headers(46,10200))
+  await Promise.all([w.request(false),w.request(false)])
+  assert.equal(reads,2)
+  now+=120
+  t.mock.timers.tick(10000)
+  assert.equal(reads,2)
+  now+=900
+  await w.request(false)
+  assert.equal(reads,3)
+  assert.equal(q.status().windows.length,2)
+  now+=120
+  t.mock.timers.tick(10000)
+  assert.equal(reads,3)
+})
+
+test('a panel check joins startup and dispatch, and only usage completes it',async t=>{
+  const q=new Quota(()=>10000)
+  q.configure()
+  const usage=Promise.withResolvers()
+  let reads=0,identity
+  const changes=[]
+  const w=monitor(q,'fixture',()=>changes.push(w.check),(_,identify)=>{
+    reads++
+    identity=identify
+    return usage.promise
+  })
+  t.after(()=>w.close())
+  const pending=[w.refresh(),w.request(false),w.request(true),w.prepare('acct')]
+  identity('acct')
+  assert.equal(reads,1)
+  assert.deepEqual(changes,[{id:1},{id:1}])
+  usage.resolve(sample(3,42,10000))
+  await Promise.all(pending)
+  assert.deepEqual(w.check,{id:1,finished:10000,ok:true})
+  assert.equal(q.decision('acct').reason,'reserve')
+  await w.request(true)
+  assert.equal(reads,2)
+  assert.deepEqual(w.check,{id:2,finished:10000,ok:true})
+})
+
+test('panel checks retry on reset, throttle failures and never report empty usage as success',async t=>{
+  let now=4000,reads=0
+  const q=new Quota(()=>now)
+  const w=monitor(q,'fixture',()=>{},async()=>{
+    reads++
+    if(reads===2)throw Error('offline')
+    const result=sample(50,40,now)
+    if(reads===1)result.rateLimits.primary.resetsAt=now+2
+    if(reads===3)return sample(null,null,now)
+    if(reads===4)return sample(50,40,now-1000)
+    return result
+  })
+  t.after(()=>w.close())
+  await w.refresh()
+  now+=2
+  await w.request(false)
+  assert.deepEqual(w.check,{id:1,finished:now,ok:false})
+  await w.request(false)
+  assert.equal(reads,2)
+  for(const id of [2,3]) {
+    await w.request(true)
+    assert.deepEqual(w.check,{id,finished:now,ok:false})
+    assert.equal(q.updated,4000)
+  }
+  await w.request(true)
+  assert.deepEqual(w.check,{id:4,finished:now,ok:true})
+  assert.equal(q.updated,now)
+})
+
 test('closed monitor and old account polls do not overwrite a newer reading',async()=>{
   const q=new Quota(()=>5000)
   q.configure()

@@ -99,10 +99,20 @@ namespace CodexRelay {
           Console.WriteLine(Local.Serialize(new {id=2,result=new {account=new {type="apiKey"}}}));
           return 0;
         }
-        Console.WriteLine(Local.Serialize(new {id=2,result=new {account=new {type="chatgpt"}}}));
+        var hold=Path.Combine(Local.Root,"hold-quota");
+        bool fail=File.Exists(hold);
+        Console.WriteLine(Local.Serialize(new {id=2,result=new {account=new {type="chatgpt"},
+          workspaceRouting=fail?new {chatgptAccountId="test-account"}:null}}));
         Console.ReadLine();
+        if(fail) {
+          File.WriteAllText(Path.Combine(Local.Root,"reading-quota"),"1");
+          for(int i=0;i<500 && File.Exists(hold);i++)Thread.Sleep(10);
+          Console.WriteLine(Local.Serialize(new {id=3,error=new {code=-1}}));
+          return 0;
+        }
+        int reset=File.Exists(Path.Combine(Local.Root,"short-quota"))?2:60;
         Console.WriteLine(Local.Serialize(new {id=3,result=new {accountId="test-account",ordinaryUsageAllowed=true,
-          rateLimits=new {limitId="codex",primary=new {usedPercent=95,windowDurationMins=300,resetsAt=Local.Now+60},
+          rateLimits=new {limitId="codex",primary=new {usedPercent=95,windowDurationMins=300,resetsAt=Local.Now+reset},
             secondary=new {usedPercent=98,windowDurationMins=10080,resetsAt=Local.Now+600}}}}));
         return 0;
       }

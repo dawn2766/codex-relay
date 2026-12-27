@@ -9,6 +9,7 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Shapes;
 using System.Windows.Threading;
 
@@ -22,7 +23,13 @@ namespace CodexRelay {
     readonly UniformGrid routes=new UniformGrid{Columns=3};
     readonly TextBlock updated=Txt("",12,"#C2D5DF"),status=Txt("",12,Teal,true),recent=Txt("",12,Gray);
     readonly TextBlock count=Txt("",12,Gray,true);
-    readonly Button follow,enable,quit,close,pin;
+    readonly Button follow,enable,quit,close,pin,refresh;
+    readonly TextBlock refreshLabel=Txt("刷新",13,"#B5F8E9",true);
+    readonly RotateTransform spin=new RotateTransform();
+    readonly Viewbox success=Symbol("check",Signal,15);
+    bool refreshing;
+    int previousCheck;
+    long requestDeadline;
     readonly Popup picker=new Popup{AllowsTransparency=true,StaysOpen=true,Placement=PlacementMode.Bottom,VerticalOffset=5};
     readonly StackPanel choices=new StackPanel();
     readonly RotateTransform chevron=new RotateTransform();
@@ -39,7 +46,8 @@ namespace CodexRelay {
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
     readonly Button import;
     DateTime lastSettings,lastStatus;
-    string gaugeStamp,uiStamp,requested,shownMode;
+    readonly Period[] displayed=new Period[2];
+    string uiStamp,requested,shownMode;
     bool saving,closeAfterSave,leaving;
     readonly bool cachePanel;
     readonly DispatcherTimer idle=new DispatcherTimer();
@@ -77,12 +85,20 @@ namespace CodexRelay {
       if(leaving)return;
       idle.Stop();
       if(OwnedWindows.Count>0){BringForward(OwnedWindows[0]);return;}
+      bool active=IsActive;
       if(!IsVisible) {
         Refresh(false);
         Show();
         timer.Start();
       }
       BringForward(this);
+      // Activated covers a normal focus change. Explorer may retain focus,
+      // or a tray click may target the already active panel.
+      if(active || !IsActive)ViewQuota();
+    }
+    void ViewQuota() {
+      if(!leaving && !Direct && state.ready && !state.unavailable && OwnedWindows.Count==0)
+        Local.Signal(".viewQuota");
     }
     static void BringForward(Window window) {
       if(window.WindowState==WindowState.Minimized)window.WindowState=WindowState.Normal;
@@ -129,8 +145,16 @@ namespace CodexRelay {
       directCard=Box(direct,Ink,18,17,Ink);
       Body.Children.Add(directCard);
       var summary=new StackPanel();
-      var refresh=IconButton("refresh","刷新额度和密钥",()=>{Local.Signal(".refresh");updated.Text="正在刷新…";gaugeStamp=null;},"#D4E0EF");
-      summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),Row(updated,Gap(refresh,6))));
+      var arrow=Symbol("refresh","#B5F8E9",16);
+      arrow.RenderTransformOrigin=new Point(.5,.5);
+      arrow.RenderTransform=spin;
+      refresh=Btn("",RequestRefresh,"#1657E5C1");
+      refresh.Content=Row(arrow,Gap(refreshLabel,5));
+      refresh.Width=86;refresh.Height=30;refresh.Padding=new Thickness(0);
+      refresh.BorderBrush=B("#4557E5C1");refresh.BorderThickness=new Thickness(1);
+      ToolTipService.SetShowOnDisabled(refresh,true);
+      summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),
+        Row(Gap(success,0,0,4),updated,Gap(refresh,12))));
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       summary.Children.Add(Gap(gauges,0,3,8,0));
@@ -167,6 +191,9 @@ namespace CodexRelay {
       UpdateLink(null);
       Body.Children.Add(Gap(Pair(bottom,updateLink),2,8,0,0));
       if(live) {
+        Activated+=(s,e)=>ViewQuota();
+        refresh.IsVisibleChanged+=(s,e)=>AnimateRefresh();
+        StateChanged+=(s,e)=>AnimateRefresh();
         shutdown=Listen(".closePanel",ExitPanel);
         activate=Listen(".activate",Present);
         checkUpdates=Listen(".updates",ShowUpdates);
@@ -189,7 +216,6 @@ namespace CodexRelay {
           Updates.Cleanup();
           if(cfg==null || Direct)Refresh(true);
           timer.Start();
-          if(!Direct && state.ready && (state.quota==null || Local.Now-state.quota.updated>=60))Local.Signal(".refresh");
         };
       }
     }
@@ -300,6 +326,7 @@ namespace CodexRelay {
       close.ToolTip=pending?"关闭面板，保留自动接入":direct?"关闭面板":"关闭面板，保留托盘服务";
       quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
+        requestDeadline=0;
         bool draining=state.phase=="draining";
         bool pausedHere=pending && !cfg.alwaysOn && Follow.Paused();
         bool wait=pending && !cfg.alwaysOn && !pausedHere;
@@ -330,20 +357,61 @@ namespace CodexRelay {
       else DismissPicker();
       RenderSites(direct,paused);
     }
+    int CheckId {get{return state.quotaCheck==null?0:state.quotaCheck.id;}}
+    void RequestRefresh() {
+      if(!refresh.IsEnabled || Direct)return;
+      previousCheck=CheckId;
+      // Cover the brief gap before the worker acknowledges this click.
+      // Neither a config publish nor a new timestamp is an acknowledgement.
+      requestDeadline=Local.Now+(Local.Signal(".refresh")?5:0);
+      RenderRefresh();
+    }
+    void AnimateRefresh() {
+      bool run=refreshing && refresh.IsVisible && WindowState!=WindowState.Minimized && SystemParameters.ClientAreaAnimation;
+      if(run==spin.HasAnimatedProperties)return;
+      DoubleAnimation animation=null;
+      if(run) {
+        animation=new DoubleAnimation(0,360,TimeSpan.FromSeconds(1)){RepeatBehavior=RepeatBehavior.Forever};
+        Timeline.SetDesiredFrameRate(animation,24);
+      }
+      spin.BeginAnimation(RotateTransform.AngleProperty,animation);
+    }
+    void RenderRefresh() {
+      long now=Local.Now,read=state.quota==null?0:state.quota.updated;
+      bool ready=state.ready && !state.unavailable;
+      if(!ready || CheckId!=previousCheck)requestDeadline=0;
+      var check=requestDeadline==0?state.QuotaStatus(now):now<requestDeadline?RefreshStatus.Reading:RefreshStatus.Failed;
+      refreshing=check==RefreshStatus.Reading;
+      bool failed=check==RefreshStatus.Failed,done=check==RefreshStatus.Updated;
+      string time=Clock(read,"HH:mm:ss");
+      updated.Text=failed?"刷新失败"+(read>0?" · 上次 "+time:""):
+        done?"已更新 "+time:read==0?(refreshing?"":"等待读取额度"):
+        (refreshing || now-read>=180?"上次读取 ":"更新于 ")+time;
+      updated.Foreground=B(failed?Amber:done?Signal:"#C2D5DF");
+      success.Visibility=done?Visibility.Visible:Visibility.Collapsed;
+      refresh.IsEnabled=ready && !refreshing;
+      refreshLabel.Text=refreshing?"刷新中":failed?"重试":"刷新";
+      string tip=!ready?"等待网关就绪":refreshing?"正在读取 ChatGPT 订阅额度":failed?
+        "未能读取订阅额度，请检查登录和网络后重试。":"刷新订阅额度与密钥";
+      refresh.ToolTip=tip;
+      System.Windows.Automation.AutomationProperties.SetName(refresh,tip);
+      AnimateRefresh();
+    }
     void RenderRouting(Pause[] paused) {
       var q=state.quota;
-      string g=Local.Serialize(q)+"|"+(Local.Now/60).ToString()+"|"+state.ready;
-      if(g!=gaugeStamp) {
-        gaugeStamp=g;
-        gauges.Children.Clear();
-        for(int i=0;i<2;i++){
-          var w=q==null || q.windows==null?null:q.windows.FirstOrDefault(p=>p.mins==(i==0?300:10080));
-          var block=Gauge(w,i==0?"5 小时剩余":"每周剩余",i==0?Signal:Amber);
-          Gap(block,i==0?0:17,0,i==0?17:0);
-          Grid.SetColumn(block,i);gauges.Children.Add(block);
+      RenderRefresh();
+      for(int i=0;i<2;i++){
+        var w=q==null || q.windows==null?null:q.windows.FirstOrDefault(p=>p.mins==(i==0?300:10080));
+        if(w!=null && w.reset>0 && w.reset<=Local.Now)w=null;
+        var old=displayed[i];
+        if(gauges.Children.Count>i) {
+          if(w==old || (w!=null && old!=null && w.used==old.used && w.reset==old.reset))continue;
+          gauges.Children.RemoveAt(i);
         }
-        updated.Text=q==null || q.updated==0?"等待读取额度":
-          (Local.Now-q.updated>300?"上次读取 ":"更新于 ")+Clock(q.updated,"HH:mm:ss");
+        displayed[i]=w;
+        var block=Gauge(w,i==0?"5 小时剩余":"每周剩余",i==0?Signal:Amber);
+        Gap(block,i==0?0:17,0,i==0?17:0);
+        Grid.SetColumn(block,i);gauges.Children.Insert(i,block);
       }
       string next=cfg.mode=="auto"?"自动 · 官方优先":cfg.mode=="official"?"仅使用官方":"已固定 "+cfg.mode;
       bool switched=q!=null && q.until>Local.Now && !String.IsNullOrEmpty(q.reason);
@@ -474,7 +542,7 @@ namespace CodexRelay {
       return brush;
     }
     static StackPanel Gauge(Period w,string name,string color) {
-      bool known=w!=null && (w.reset==0||w.reset>Local.Now);
+      bool known=w!=null;
       double left=known?Math.Max(0,Math.Min(100,100-w.used)):0;
       var data=new StackPanel();
       var value=Txt(known?Math.Round(left)+"%":"—",30,White,true);

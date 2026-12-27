@@ -16,7 +16,7 @@ namespace CodexRelay {
     readonly Func<string> findCodex;
     readonly int self=Process.GetCurrentProcess().Id;
     readonly Gateway gate;
-    readonly Notification changes;
+    readonly Notification changes,refresh,viewQuota;
     Settings cfg;
     Func<bool> connectEntry;
     Process child;
@@ -76,11 +76,16 @@ namespace CodexRelay {
         detached=waitingForInstall=true;
       }
       gate=new Gateway(cfg.port);
-      changes=new Notification(".configure",()=>dispatcher.BeginInvoke(new Action(()=>{
+      changes=Listen(".configure",()=>{
         Reload();
         if(child==null)Tick();
-      })));
+      });
+      refresh=Listen(".refresh",()=>Refresh());
+      viewQuota=Listen(".viewQuota",()=>Refresh(false));
       try {Tick();}catch{Dispose();throw;}
+    }
+    Notification Listen(string name,Action action) {
+      return new Notification(name,()=>dispatcher.BeginInvoke(action));
     }
     public bool Suspend(StopReason reason=StopReason.Disconnect) {
       if(Retiring)return true;
@@ -190,16 +195,17 @@ namespace CodexRelay {
         Configure();Publish();
       } catch { /* retain the last valid configuration */ }
     }
-    public void Refresh() {
-      if(Retiring)return;
-      Reload();
-      if(child==null)Tick(); else Write(new {command="refresh"});
+    public void Refresh(bool manual=true) {
+      if(closing || Retiring)return;
+      if(manual)Reload();
+      else if(detached || !state.ready || state.unavailable)return;
+      if(child==null)Tick(); else Write(new {command="refresh",manual});
     }
     void StopWorker() {
       gate.Target=null;
       var proc=child;
       child=null;
-      state.ready=false;state.pid=0;state.paused=null;state.mode=null;state.quota=null;
+      state.ready=false;state.pid=0;state.paused=null;state.mode=null;state.quota=null;state.quotaCheck=null;
       if(proc!=null) {
         try {
           proc.StandardInput.Close();
@@ -292,7 +298,7 @@ namespace CodexRelay {
       Publish(false);
     }
     public void Dispose() {
-      closing=true;changes.Dispose();gate.Dispose();StopWorker();
+      closing=true;changes.Dispose();refresh.Dispose();viewQuota.Dispose();gate.Dispose();StopWorker();
       try {File.Delete(Local.Status);Local.Signal(".published");} catch {}
     }
   }
@@ -375,7 +381,9 @@ namespace CodexRelay {
         catch {MessageBox.Show("无法保存设置，请稍后重试。","Codex Relay");}
       };
       menu.Items.Add(follow);
-      menu.Items.Add("刷新额度与密钥",null,(s,e)=>host.Refresh());
+      var check=host.Current.QuotaStatus(Local.Now);
+      menu.Items.Add(check==RefreshStatus.Reading?"正在刷新额度…":check==RefreshStatus.Failed?"重试刷新额度与密钥":"刷新额度与密钥",
+        null,(s,e)=>host.Refresh()).Enabled=check!=RefreshStatus.Reading;
       string available=Updates.Hint().Available();
       menu.Items.Add(available==null?"检查更新…":"更新至 "+available+"…",null,(s,e)=>ShowPanel(updates:true));
       menu.Items.Add(new ToolStripSeparator());
@@ -456,7 +464,6 @@ namespace CodexRelay {
         try {
           using(var stop=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".stop"))
           using(var official=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".official"))
-          using(var refresh=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".refresh"))
           using(var retire=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".retire"))
           using(var pause=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".pause"))
           using(var control=new Control())
@@ -489,7 +496,6 @@ namespace CodexRelay {
                 if(retire.WaitOne(0))Retire(host,false,false);
                 else if(pause.WaitOne(0))Retire(host,false);
                 if(official.WaitOne(0))ChangeMode(host,"official");
-                if(refresh.WaitOne(0))host.Refresh();
                 host.Tick();
                 if(host.Config.alwaysOn || host.Detached || host.Current.desktop || Follow.Busy(".Setup"))absent.Reset();
                 else if(!absent.IsRunning)absent.Start();
@@ -512,6 +518,11 @@ namespace CodexRelay {
                 });
                 string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.ready?
                   (host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
+                switch(host.Current.QuotaStatus(Local.Now)) {
+                  case RefreshStatus.Reading:tip+=" · 正在刷新额度";break;
+                  case RefreshStatus.Updated:tip+=" · 额度已更新";break;
+                  case RefreshStatus.Failed:tip+=" · 额度刷新失败";break;
+                }
                 if(tray.Text!=tip)tray.Text=tip;
               };
               timer.Start();

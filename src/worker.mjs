@@ -13,7 +13,7 @@ let recentModel, recentPath
 let config, server, watcher, send, proxy, executable, last = null, stamp, current, recheck, draining=false
 function publish() {
   const state = {ready:server.listening, pid:process.pid,revision:current?.revision,mode:config.mode,quota:quota.status(recentModel),last,
-    login:quota.login,external:config.external && !current?.waitingForInstall,unavailable:config.unavailable,
+    quotaCheck:watcher?.check,login:quota.login,external:config.external && !current?.waitingForInstall,unavailable:config.unavailable,
     nativeProvider:config.nativeProvider,imports:config.imports,paused:availability.paused(recentModel,recentPath),
     usable:config.usable,unlinked:config.unlinked}
   process.stdout.write(JSON.stringify(state)+'\n')
@@ -99,7 +99,7 @@ input.on('line',line=>{
         server.closeTunnels()
         server.close()
         break
-      case 'refresh': watcher?.refresh(); break
+      case 'refresh': watcher?.request(msg.manual); break
       case 'ping': publish(); break
       default: throw new Error('invalid_command')
     }

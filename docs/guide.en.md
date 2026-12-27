@@ -88,7 +88,7 @@ To use more of your subscription quota before switching, open **Reserves and ale
 - **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
 - **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
 - **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
-- **Background checks.** Relay checks less often in pinned and official-only modes and after a minute of inactivity in Automatic mode. Manual refresh, quota resets and checks before automatic routing retain their usual timing.
+- **Background checks.** Relay checks less often in pinned and official-only modes and after a minute of inactivity in Automatic mode. After 10 minutes without inference requests, background checks pause. You can still open the panel to check your quota.
 
 </details>
 
@@ -107,9 +107,11 @@ To use more of your subscription quota before switching, open **Reserves and ale
 The upper-right corner of the panel shows the active mode. **Latest inference** at the bottom shows the time, endpoint, and result of the last request. **Switching endpoints does not change the model name.** Make sure your fallback supports the original model. Automatic mode skips disabled endpoints and those without a usable key, and prefers endpoints that support the original model.
 
 <details>
-<summary>Reordering endpoints, choosing a fixed endpoint, and managing notifications</summary>
+<summary>Refreshing quota, reordering endpoints, choosing a fixed endpoint, and managing notifications</summary>
 
 - **Open and move the panel.** Click the tray icon to open it. Drag a blank area at the top of the window, its icon, or its title to move it. Hovering over the tray icon preloads the panel; Relay releases it if you do not open it within 15 seconds. When Relay is connected, clicking × pauses panel refreshes. Reopening within 60 seconds reuses the window.
+- **Check your subscription quota.** While connected, Relay checks both quota windows when you open the panel from the tray or switch back to it. It reuses valid readings less than 30 seconds old and checks again after a reset. Hovering over the tray icon does not query your quota. Opening the panel leaves idle background polling paused.
+- **Refresh manually.** Click **Refresh** (刷新) on the quota card or **Refresh quota and keys** (刷新额度与密钥) in the tray menu to check immediately and reload keys. Relay shares a query already in progress. On success, the panel shows **Updated** (已更新) and the reading time. If the refresh fails, check your ChatGPT sign-in and network, then click **Retry** (重试).
 - **Fixed endpoint.** Click the button to expand the list. Check the name and domain before choosing an endpoint. To collapse the list, click the button again, press `Esc`, or click elsewhere in the panel. Opening or closing the list, or selecting the same endpoint again, does not change routing.
 - **Fallback order.** Drag the six-dot handle to the left of an endpoint, or focus the handle with the keyboard and press `Alt + ↑ / ↓`. Dropping it in its original position does not save a change.
 - **Notification frequency.** During a single run, each window triggers one alert while its quota stays below the reserve. Relay alerts again if quota recovers and then drops back to the threshold. Confirmed exhaustion triggers a separate alert. Windows notification permissions and Do Not Disturb can suppress pop-ups.
