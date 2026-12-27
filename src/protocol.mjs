@@ -90,7 +90,7 @@ export function officialHeaders(source) {
 
 const messageMetadata='internal_chat_message_metadata_passthrough'
 const usesUpload=parts=>Array.isArray(parts) && parts.some(part=>
-  part?.file_id && (part.type==='input_file' || part.type==='input_image'))
+  part?.file_id && (part.type==='input_file' || part.type==='input_image' || part.type==='input_audio'))
 
 // Only automatic failover needs portable input. A pinned provider can resolve
 // its own IDs. Inspect protocol fields, never text, schemas or JSON examples.

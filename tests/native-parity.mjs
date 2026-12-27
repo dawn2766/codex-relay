@@ -2,6 +2,8 @@
 // built-in provider through Relay. Both upstreams are synthetic, loopback only.
 import http from 'node:http'
 import {once} from 'node:events'
+import {writeFileSync} from 'node:fs'
+import {join} from 'node:path'
 import {Readable} from 'node:stream'
 import assert from 'node:assert/strict'
 import {emulateDesktop,runClient} from './codex-client.mjs'
@@ -11,11 +13,14 @@ import {decode,readBody} from '../src/protocol.mjs'
 
 const prefix='/12345678123456781234567812345678/codex'
 // Same ID as the desktop account header. The tool's text belongs to the conversation.
-const usageTool={name:'fixture_usage',output:JSON.stringify({accountId:'fixture-account',usedPercent:95})}
+const usageText=JSON.stringify({accountId:'fixture-account',usedPercent:95})
+const usageTool={name:'fixture_usage',contentItems:[{type:'inputText',text:usageText}]}
 const cases=['normal','503','429','model_not_found','context_length_exceeded','before-headers','after-created','after-output']
 const frame=(type,fields)=>'event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n'
 async function exercise(mode,scenario,websockets=false) {
   const native=mode==='native'
+  const audio=scenario==='audio'
+  const tool=audio?audioTool:scenario==='normal'?usageTool:undefined
   const calls=[]
   const quota=new Quota()
   const config={mode,providers:['first','second'].map(id=>({id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
@@ -39,8 +44,8 @@ async function exercise(mode,scenario,websockets=false) {
     if(scenario==='context_length_exceeded'||scenario==='model_not_found')
       return json(400,{error:{type:'invalid_request_error',code:scenario,message:'fixture error'}})
     // A tool result forces another HTTP request within the first turn.
-    const item=first && scenario==='normal'
-      ? {type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:usageTool.name,arguments:'{}'}
+    const item=first && tool
+      ? {type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:tool.name,arguments:'{}'}
       : {type:'message',id:'msg_'+scenario+calls.length,role:'assistant',content:[{type:'output_text',text:'fixture'}]}
     const response={id:'resp_'+scenario+calls.length}
     const usage=scenario==='normal'?{input_tokens:4096,output_tokens:8,total_tokens:4104,
@@ -76,26 +81,24 @@ async function exercise(mode,scenario,websockets=false) {
     upgrades++
     if(native)socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
   })
-  server.prependListener('request',req=>{
+  server.prependListener('request',(req,res)=>{
     if(!req.url.endsWith('/responses'))return
     assert.equal(req.method,'POST')
     assert.equal(req.httpVersion,'1.1')
     if(native)return
     const chunks=[]
     req.on('data',chunk=>chunks.push(chunk))
-    originals.push({chunks,encoding:req.headers['content-encoding']})
+    originals.push({chunks,encoding:req.headers['content-encoding'],res})
   })
   try {
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
     const endpoint='http://127.0.0.1:'+server.address().port+prefix
-    const results=await runClient(endpoint,scenario==='normal'?2:1,(_,id)=>{
+    const results=await runClient(endpoint,tool?2:1,(_,id)=>{
       thread=id
-      if(!native && (scenario==='before-headers'||scenario.startsWith('after-'))) {
-        config.mode='auto'
-        quota.denied('fixture-account',quota.now()+120,'gpt-6.3-astra')
-      }
-    },{native,priority:scenario==='normal',websockets,tool:scenario==='normal'?usageTool:undefined})
+      if(!native && (scenario==='before-headers'||scenario.startsWith('after-')))config.mode='auto'
+      if(config.mode==='auto')quota.denied('fixture-account',quota.now()+120,'gpt-6.3-astra')
+    },{native,priority:scenario==='normal',websockets,tool,attachments:audio?audioInputs:undefined})
     const outcome={test:scenario,...results[0],sites:calls.map(c=>c.site).join(',')}
     const {body,headers}=calls[0]
     if(scenario==='normal') {
@@ -110,7 +113,7 @@ async function exercise(mode,scenario,websockets=false) {
         assert.deepEqual(body.tools,previous.tools)
         assert.equal(body.instructions,previous.instructions)
         const result=body.input.find(i=>i.type==='function_call_output' && i.call_id==='call_fixture')
-        assert.equal(result.output,usageTool.output)
+        assert.equal(result.output,usageText)
         assert.equal(headers['chatgpt-account-id'],undefined)
       }
       for(const call of calls) {
@@ -126,6 +129,7 @@ async function exercise(mode,scenario,websockets=false) {
         assert.equal(JSON.parse(call.headers['x-codex-turn-metadata']).thread_id,thread)
       }
     }
+    if(audio)await checkAudio(mode,results,calls,originals)
     if(!native)for(const [i,{body,headers}] of calls.entries()) {
       assert.equal(headers.authorization,'Bearer fixture-first')
       assert.ok(!headers.cookie && !headers['chatgpt-account-id'])
@@ -139,6 +143,59 @@ async function exercise(mode,scenario,websockets=false) {
     return {outcome,body,headers}
   }finally{server.close();server.closeAllConnections()}
 }
+
+// Short, deterministic 16 kHz mono PCM test signal.
+function wav() {
+  const bytes=Buffer.alloc(44+8000)
+  bytes.write('RIFF')
+  bytes.writeUInt32LE(bytes.length-8,4)
+  bytes.write('WAVEfmt ',8)
+  bytes.writeUInt32LE(16,16)
+  bytes.writeUInt16LE(1,20)
+  bytes.writeUInt16LE(1,22)
+  bytes.writeUInt32LE(16000,24)
+  bytes.writeUInt32LE(32000,28)
+  bytes.writeUInt16LE(2,32)
+  bytes.writeUInt16LE(16,34)
+  bytes.write('data',36)
+  bytes.writeUInt32LE(bytes.length-44,40)
+  for(let i=0;i<4000;i++)bytes.writeInt16LE(Math.round(1800*Math.sin(i*i/16000)),44+2*i)
+  return bytes
+}
+const samples=wav()
+const audioUrl='data:audio/wav;base64,'+samples.toString('base64')
+const audioTool={name:'fixture_audio',contentItems:[{type:'inputAudio',audioUrl}]}
+function audioInputs(dir,turn) {
+  if(turn===2)return [{type:'audio',fileId:'file_fixture'}]
+  const path=join(dir,'input.wav')
+  writeFileSync(path,samples)
+  return [{type:'localAudio',path},{type:'audio',url:audioUrl}]
+}
+
+// The real client serializes both local audio and the tool result. Only
+// the final turn depends on a file that belongs to the original provider.
+async function checkAudio(mode,results,calls,originals) {
+  const blocked=mode==='auto'
+  assert.deepEqual(results.map(r=>r.status),['completed',blocked?'failed':'completed'])
+  assert.deepEqual(calls.map(c=>c.site),Array(blocked?2:3).fill('first'))
+  const inline={type:'input_audio',audio_url:audioUrl}
+  const parts=body=>body.input.flatMap(i=>Array.isArray(i.content)?i.content:[]).filter(p=>p.type==='input_audio')
+  assert.deepEqual(parts(calls[0].body),[inline,inline])
+  const tool=calls[1].body.input.find(i=>i.type==='function_call_output' && i.call_id==='call_fixture')
+  assert.deepEqual(tool.output,[inline])
+  let last=calls[2]?.body
+  if(blocked) {
+    assert.equal(originals.length,3)
+    const {chunks,encoding,res}=originals[2]
+    assert.equal(res.statusCode,400)
+    last=JSON.parse(await decode(Buffer.concat(chunks),encoding))
+  }
+  assert.deepEqual(parts(last),[inline,inline,{type:'input_audio',file_id:'file_fixture'}])
+}
+
+for(const mode of ['native','first','auto'])await exercise(mode,'audio')
+console.log('OK  native WAV, audio URL and tool audio preserved, file IDs stay with their provider on automatic failover')
+
 const rows=[]
 await exercise('native','normal',true)
 console.log('OK  WebSocket opt-in falls back to complete HTTP requests after 426')

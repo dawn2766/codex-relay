@@ -24,7 +24,7 @@ export function emulateDesktop(server) {
   })
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -46,7 +46,8 @@ export async function runClient(url, turns, before, {native=false,priority=false
       const turn=results.length+1
       usage=undefined
       before(turn,threadId)
-      rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}],
+      const input=[{type:'text',text:'user-test-'+turn},...(attachments?.(dir,turn)??[])]
+      rpc('turn/start',10+turn,{threadId,input,
         ...(priority?{serviceTier:'priority'}:{})})
     }
     rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'},
@@ -63,7 +64,7 @@ export async function runClient(url, turns, before, {native=false,priority=false
       if(id===2){threadId=result.thread.id;next()}
       if(method==='item/tool/call') {
         assert.equal(params.tool,tool.name)
-        proc.stdin.write(JSON.stringify({id,result:{success:true,contentItems:[{type:'inputText',text:tool.output}]}})+'\n')
+        proc.stdin.write(JSON.stringify({id,result:{success:true,contentItems:tool.contentItems}})+'\n')
       }
       if(method==='thread/tokenUsage/updated' && params.threadId===threadId)usage=params.tokenUsage.last
       if(method==='turn/completed' && params.threadId===threadId) {

@@ -228,7 +228,7 @@ It depends on the endpoint's context window, tool support, and compaction endpoi
 - **Official only** sends the request to OpenAI. **Fixed endpoint** passes the references to your selected provider for resolution. Choose the provider that holds the original data.
 - **Automatic** checks input and remote references when it needs to switch providers. If switching is impossible, Relay passes through any quota refusal already received from OpenAI. If the reserve or a confirmed limit applies before dispatch, Relay keeps the request local and prompts you to select the original provider.
 
-This check only examines request structure. Account IDs in tool results, JSON examples in text, inline images, and cache breakpoints do not trigger it.
+The check only examines request structure. A file, image, or audio clip referenced by `file_id` in a message or tool result prevents automatic switching. Inline images and audio can travel with the request if the destination model supports them. Account IDs in tool results, JSON examples in text, and cache breakpoints do not trigger this check.
 
 </details>
 

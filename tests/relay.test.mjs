@@ -731,6 +731,7 @@ test('untrusted origins, wrong paths and invalid provider URLs are denied',async
   assert.deepEqual(r.calls,[])
 })
 
+const savedAudio={type:'input_audio',file_id:'file_audio'}
 const linkedInputs=[
   {previous_response_id:'resp_saved',input:'continue'},
   {conversation:'conv_saved',input:[]},
@@ -740,7 +741,10 @@ const linkedInputs=[
   {input:[{id:'item_saved'}]},
   {input:[{role:'user',content:[{type:'input_file',file_id:'file_saved'}]}]},
   {input:[{type:'message',role:'user',content:[{type:'input_image',file_id:'file_saved'}]}]},
-  {input:[{type:'function_call_output',call_id:'c',output:[{type:'input_file',file_id:'file_saved'}]}]}
+  {input:[{type:'function_call_output',call_id:'c',output:[{type:'input_file',file_id:'file_saved'}]}]},
+  {input:[{type:'message',role:'user',content:[{type:'input_text',text:'listen'},savedAudio]}]},
+  {input:[{type:'function_call_output',call_id:'c',output:[savedAudio]}]},
+  {input:[{type:'custom_tool_call_output',call_id:'c',output:[savedAudio]}]}
 ]
 
 test('a pinned endpoint resolves its own references on responses and compaction',async t=>{
@@ -778,13 +782,23 @@ test('automatic reserve does not send remote references or missing input to any 
   r.quota.configure()
   r.quota.update(rate(95,40,true))
   const withMetadata={input:[{id:'item_saved',internal_chat_message_metadata_passthrough:{}}]}
-  for(const fields of [{},{input:null},withMetadata,...linkedInputs]) {
-    const answer=await r.request('/responses',{model:prompt.model,...fields})
+  for(const path of ['/responses','/responses/compact'])for(const fields of [{},{input:null},withMetadata,...linkedInputs]) {
+    const answer=await r.request(path,{model:prompt.model,...fields})
     assert.equal(answer.status,400)
     assert.match((await answer.json()).error.message,/original provider/)
   }
   assert.deepEqual(r.calls,[])
   assert.ok(r.events.every(([site,kind])=>site==='local' && kind==='context'))
+})
+
+test('an audio file in tool output keeps a quota refusal on the original provider',async t=>{
+  const r=await setup(t,noQuota)
+  const body={...prompt,input:input.map(i=>i.type==='function_call_output'?{...i,output:[savedAudio]}:i)}
+  const answer=await r.request('/responses',body)
+  assert.equal(answer.status,429)
+  assert.equal((await answer.json()).error.type,'usage_limit_reached')
+  assert.deepEqual(r.targets(),['chatgpt.com'])
+  assert.deepEqual(JSON.parse(r.calls[0].body),body)
 })
 
 test('an official quota refusal survives intact when the request cannot move',async t=>{
@@ -817,6 +831,7 @@ test('inline attachments, cache markers and reference examples remain portable',
   const body={model:prompt.model,metadata:{previous_response_id:'example'},input:[
     {id:'msg_1',role:'user',content:[{type:'input_file',file_data:'data:text/plain;base64,QQ=='},
       {type:'input_image',image_url:'https://images.test/item.png'},
+      {type:'input_audio',audio_url:'https://media.test/item.wav'},
       {type:'input_text',text:JSON.stringify(linkedInputs)}]},
     {type:'function_call_output',call_id:'c',output:JSON.stringify(linkedInputs)},
     {type:'prompt_cache_breakpoint'}]}
