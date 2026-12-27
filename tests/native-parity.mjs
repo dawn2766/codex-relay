@@ -10,6 +10,8 @@ import {Quota} from '../src/quota.mjs'
 import {decode,readBody} from '../src/protocol.mjs'
 
 const prefix='/12345678123456781234567812345678/codex'
+// Same ID as the desktop account header. The tool's text belongs to the conversation.
+const usageTool={name:'fixture_usage',output:JSON.stringify({accountId:'fixture-account',usedPercent:95})}
 const cases=['normal','503','429','model_not_found','context_length_exceeded','before-headers','after-created','after-output']
 const frame=(type,fields)=>'event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n'
 async function exercise(mode,scenario,websockets=false) {
@@ -38,9 +40,11 @@ async function exercise(mode,scenario,websockets=false) {
       return json(400,{error:{type:'invalid_request_error',code:scenario,message:'fixture error'}})
     // A tool result forces another HTTP request within the first turn.
     const item=first && scenario==='normal'
-      ? {type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:'unknown_fixture_tool',arguments:'{}'}
+      ? {type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:usageTool.name,arguments:'{}'}
       : {type:'message',id:'msg_'+scenario+calls.length,role:'assistant',content:[{type:'output_text',text:'fixture'}]}
     const response={id:'resp_'+scenario+calls.length}
+    const usage=scenario==='normal'?{input_tokens:4096,output_tokens:8,total_tokens:4104,
+      input_tokens_details:{cached_tokens:1024*(calls.length-1),cache_write_tokens:512}}:undefined
     const stream=Readable.from((async function*(){
       yield Buffer.from(frame('response.created',{response}))
       if(first && scenario.startsWith('after-')) {
@@ -52,7 +56,7 @@ async function exercise(mode,scenario,websockets=false) {
         throw Object.assign(new Error('fixture reset'),{code:'ECONNRESET'})
       }
       yield Buffer.from(frame('response.output_item.done',{output_index:0,item})+
-        frame('response.completed',{response:{...response,status:'completed',output:[item]}}))
+        frame('response.completed',{response:{...response,status:'completed',output:[item],usage}}))
     })())
     return {status:200,headers:{'content-type':'text/event-stream','x-codex-turn-state':'state-'+calls.length},stream}
   }
@@ -91,13 +95,24 @@ async function exercise(mode,scenario,websockets=false) {
         config.mode='auto'
         quota.denied('fixture-account',quota.now()+120,'gpt-6.3-astra')
       }
-    },{native,priority:scenario==='normal',websockets})
+    },{native,priority:scenario==='normal',websockets,tool:scenario==='normal'?usageTool:undefined})
     const outcome={test:scenario,...results[0],sites:calls.map(c=>c.site).join(',')}
     const {body,headers}=calls[0]
     if(scenario==='normal') {
       assert.ok(results.every(r=>r.status==='completed'))
+      assert.deepEqual(results.map(r=>r.usage?.cachedInputTokens),[1024,2048])
+      assert.deepEqual(results.map(r=>r.usage?.cacheWriteInputTokens),[512,512])
       assert.equal(upgrades,native && !websockets?0:1)
       assert.deepEqual(calls.map(c=>c.headers['x-codex-turn-state']),[undefined,'state-1',undefined])
+      for(const [i,{body,headers}] of calls.slice(1).entries()) {
+        const previous=calls[i].body
+        assert.deepEqual(body.input.slice(0,previous.input.length),previous.input)
+        assert.deepEqual(body.tools,previous.tools)
+        assert.equal(body.instructions,previous.instructions)
+        const result=body.input.find(i=>i.type==='function_call_output' && i.call_id==='call_fixture')
+        assert.equal(result.output,usageTool.output)
+        assert.equal(headers['chatgpt-account-id'],undefined)
+      }
       for(const call of calls) {
         assert.equal(call.body.prompt_cache_key,thread)
         assert.equal(call.headers['thread-id'],thread)
@@ -143,4 +158,4 @@ for(const field of ['model','service_tier','instructions','tools','parallel_tool
 for(const name of ['user-agent','accept','accept-encoding','x-codex-exclude','x-codex-exclude-stream-fields',
   'x-codex-beta-features','x-openai-internal-codex-responses-lite'])
   assert.equal(relay.headers[name],direct.headers[name],name+' changed')
-console.log('OK  native and Relay match on headers, metadata fields, turn-state replay, retries and inference options')
+console.log('OK  native and Relay preserve cache prefixes, cache usage, tool output including accountId, headers, metadata and turn state')

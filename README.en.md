@@ -32,7 +32,7 @@ CC Switch is a better fit for managing several tools together, such as Claude Co
 
 By default, Relay [switches early](docs/guide.en.md#automatic-switching) when **5% of five-hour quota** or **2% of weekly quota** remains. It also tries to switch when OpenAI confirms that quota is exhausted. If Codex has already disabled the Send button, Relay cannot re-enable it.
 
-> **Third-party API usage is billed separately.** The provider may receive the full conversation, code, attachments, and tool results. Add only providers you trust. Select **Official only** (仅官方) when working on sensitive projects. [Read about data and privacy](docs/guide.en.md#data-and-privacy).
+> **Third-party API usage is billed separately.** The provider may receive the full conversation, code, attachments, and tool results. Relay does not redact this content. Add only providers you trust. Select **Official only** (仅官方) when working on sensitive projects. [Read about data and privacy](docs/guide.en.md#data-and-privacy).
 
 <p align="center">
   <img src="assets/dashboard.png" width="480" alt="Relay dashboard showing both subscription quota windows, the inference mode, fallback endpoints, and the destination of the latest request">

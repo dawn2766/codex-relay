@@ -88,42 +88,31 @@ export function officialHeaders(source) {
   return headers
 }
 
-// Credential fields have meaning on the request and tool envelopes, not
-// inside arbitrary user metadata, parameter schemas or examples. Actual
-// login and provider secrets are still checked across the serialized input.
-function checkEnvelope(value) {
-  if(!value || typeof value!=='object')return
-  if(value.type==='mcp' && (value.headers || value.authorization))throw new Error('nested_credentials')
-  for(const key of Object.keys(value)) {
-    if(/^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|api[_-]?key|access_token|refresh_token|account_id)$/i.test(key)
-        && typeof value[key]==='string' && value[key])throw new Error('nested_credentials')
-  }
-  if(Array.isArray(value.tools))value.tools.forEach(checkEnvelope)
-}
+// Only a self-contained request can move between providers. This parsed
+// object belongs to the paid route. The original official bytes stay intact.
+export function relayBody(body,decoded) {
+  const {input}=body
+  if(body.previous_response_id || body.conversation || body.prompt ||
+     !(Array.isArray(input) || typeof input==='string'))return
 
-// The built-in provider adds internal ChatGPT message data that the native
-// Responses provider doesn't send. Keep client_metadata and the cache key intact.
-export function relayBody(original) {
-  const {account_id,identity,internal_chat_message_metadata_passthrough,...out}=original
-  if(original.previous_response_id || original.conversation || original.prompt ||
-      !(Array.isArray(out.input) || typeof out.input==='string'))
-    throw new Error('incomplete_context')
-  if(out.image && Object.hasOwn(out.image,'identity')){
-    const {identity,...image}=out.image
-    out.image=image
+  // Remove only built-in provider fields at their protocol-defined locations.
+  // Tool definitions, outputs and model-visible text are opaque to Relay.
+  let changed=false
+  function omit(object,key) {
+    if(object && Object.hasOwn(object,key)) {
+      delete object[key]
+      changed=true
+    }
   }
-  checkEnvelope(out)
-  checkEnvelope(out.client_metadata)
-  // Keep nested tool schemas and user metadata intact, even when a property
-  // has the same name as a built-in message field.
-  if(Array.isArray(out.input))out.input=out.input.map(item=>{
-    if(item?.type==='item_reference')throw new Error('incomplete_context')
-    checkEnvelope(item)
-    if(!item || !Object.hasOwn(item,'internal_chat_message_metadata_passthrough'))return item
-    const {internal_chat_message_metadata_passthrough,...rest}=item
-    return rest
-  })
-  return JSON.stringify(out)
+  omit(body,'account_id')
+  omit(body,'identity')
+  omit(body.image,'identity')
+  omit(body,'internal_chat_message_metadata_passthrough')
+  if(Array.isArray(input))for(const item of input) {
+    if(item?.type==='item_reference')return
+    omit(item,'internal_chat_message_metadata_passthrough')
+  }
+  return changed?Buffer.from(JSON.stringify(body)):decoded
 }
 
 const providerOnly=new Set([
@@ -131,31 +120,15 @@ const providerOnly=new Set([
   'content-encoding','content-length'
 ])
 
-function relayHeaders(source) {
+export function relayHeaders(source,providers) {
   const headers=officialHeaders(source)
-  // Codex sends uncompressed JSON to a native provider. The transport sets
-  // its length and each attempt uses the selected provider's API key.
+  // Keep authentication on its own connection, including copies in extension
+  // headers. The transport sets the decoded length and the site's own key.
+  const credentials=[source.authorization.slice(7),...providers.map(p=>p.key).filter(k=>k?.length>=12)]
   for(const name of Object.keys(headers))
-    if(providerOnly.has(name) || /^(?:x-)?chatgpt-/.test(name))delete headers[name]
+    if(providerOnly.has(name) || /^(?:x-)?chatgpt-/.test(name) ||
+       credentials.some(key=>headers[name].includes(key)))delete headers[name]
   return headers
-}
-
-// Prepare once even if more than one endpoint is tried.
-export function preparePayload(body,source,providers) {
-  const json=relayBody(body)
-  const headers=relayHeaders(source)
-  const account=source['chatgpt-account-id']
-  const secrets=[source.authorization.slice(7),account,...providers.map(p=>p.key)]
-  const agent=headers['user-agent']
-  if(!agent || /@|\bbearer\s|\b(?:authorization|cookie|api[-_ ]?key|token)\s*[:=]|\bsk-/i.test(agent) ||
-     secrets.some(s=>s && agent.includes(s)))delete headers['user-agent']
-  const fields=JSON.stringify(headers)
-  for(const [i,s] of secrets.entries()) {
-    if(!s || (i!==0 && s.length<12))continue
-    const value=JSON.stringify(s).slice(1,-1)
-    if(json.includes(value) || fields.includes(value))throw new Error('nested_credentials')
-  }
-  return {headers,body:Buffer.from(json)}
 }
 
 // Keep third-party rate limits and extensions. Only actual ChatGPT quota
@@ -181,14 +154,16 @@ export function parseJSON(bytes) {
   try { return JSON.parse(bytes) } catch { return null }
 }
 
-// JSON and SSE gateways can report output or usage on either envelope.
-// Some omit the total and return only input/output or prompt/completion counts.
+// A gateway may report cache reads or writes even when it omits token totals.
+const cacheUsed=details=>details?.cached_tokens>0 || details?.cache_write_tokens>0
 function hasResult(value) {
   const usage=value?.usage
   return !!(value?.output?.length || value?.output_text || value?.item || value?.delta || value?.tool_calls?.length) ||
     usage?.total_tokens>0 || usage?.input_tokens>0 ||
     usage?.output_tokens>0 || usage?.prompt_tokens>0 || usage?.completion_tokens>0 ||
-    usage?.input_tokens_details?.cached_tokens>0 || usage?.input_tokens_details?.cache_write_tokens>0
+    usage?.cached_input_tokens>0 || usage?.cache_write_input_tokens>0 ||
+    usage?.cache_read_input_tokens>0 || usage?.cache_creation_input_tokens>0 ||
+    cacheUsed(usage?.input_tokens_details) || cacheUsed(usage?.prompt_tokens_details)
 }
 export function hasOutput(value) {
   return hasResult(value) || hasResult(value?.response)

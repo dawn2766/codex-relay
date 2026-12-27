@@ -11,7 +11,7 @@
 Bring your own third-party endpoint compatible with the **Responses API** and a separate API key. The installer includes the runtime; you do not need to install Node.js separately. The current release is not code-signed and does not include a provider, an API key, or free quota.
 
 > [!IMPORTANT]
-> **Third-party API usage is billed separately.** Relay uses the endpoint's own key and does not send your ChatGPT sign-in token to it. To continue a conversation, the endpoint may receive the full conversation, code, attachments, tool definitions, and tool results. When Relay switches endpoints automatically, multiple providers you authorized may receive the same content. Enable only providers you trust. Select **Official only** (仅官方) for sensitive projects.
+> **Third-party API usage is billed separately.** Relay authenticates with the endpoint's own key. The endpoint may receive the full conversation, code, attachments, tool definitions, and tool results without redaction. When Relay switches endpoints automatically, multiple providers you authorized may receive the same content. Enable only providers you trust. Select **Official only** (仅官方) for sensitive projects.
 
 1. **Stay signed in with your subscription.** [Sign in with ChatGPT](https://developers.openai.com/codex/auth/) in Codex for Windows and choose **OpenAI** under **Settings → Model provider**.
 2. **Connect Relay.** Run the installer, review the domain names, and select only fallback endpoints you trust. Leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, then click **Install and connect** (安装并接入).
@@ -152,9 +152,11 @@ Changing the default provider does not migrate conversations that are already lo
 
 ## Data and privacy
 
-**What can a third-party endpoint see?** Relay sends the selected endpoint the context that Codex supplies for the inference request. Code, attachments, and tool output may contain sensitive information. Check the provider's data retention policy first. Priority service, cache retention, and retries can all affect cost. The provider's bill is the source of truth.
+**What can a third-party endpoint see?** Relay sends the selected endpoint the context that Codex supplies for inference. As with a direct connection, an `accountId` and usage figures in a tool result retain their original values. The endpoint can see them again whenever Codex includes that history in a later request.
 
-**What client information can the endpoint see?** As with a direct Codex connection, the endpoint can receive original session, thread, window and installation IDs, `client_metadata`, tool calls and the client version. These IDs may allow providers to correlate requests when you switch endpoints. Relay uses the endpoint's API key and omits the ChatGPT sign-in token, account headers, cookies and internal ChatGPT message data. Codex controls whether to send `store` and which value to use.
+**Does Relay redact the request body?** No. Relay does not scan conversations, files, or tool results for account IDs or keys. Passwords, tokens, and other sensitive data already in that content may reach the endpoint. Review the provider's data retention policy first. If a conversation contains sensitive information, keep it on **Official only** and start a fresh conversation for third-party use.
+
+**How does Relay handle authentication and client information?** Relay uses the destination's API key and removes ChatGPT authentication headers, account headers, cookies, and internal ChatGPT message data. The endpoint can receive original session, thread, window and installation IDs, `client_metadata`, tool calls and the client version. These IDs may allow providers to correlate requests when you switch endpoints. Codex controls whether to send `store` and which value to use.
 
 **What does Relay store locally?** The local service must process official requests and authentication headers. Its runtime state file records only the current mode, quota, endpoint availability, and status of the latest inference request. It does not log request bodies, replies, authentication headers, or API keys. Windows encrypts manually entered keys with the current user's DPAPI. With environment variables, Relay settings store only the variable name.
 
@@ -166,7 +168,7 @@ Changing the default provider does not migrate conversations that are already lo
 | Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
 | Relay connected, Official only | Preserves the request body, compression, and client identifier sent by Codex. Relay forwards data as it uploads and passes the reply back as it arrives. |
 | Relay connected, Automatic | Checks subscription quota. Only desktop inference requests that might switch endpoints require reading the full input. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
-| Fallback API in use | Uses the endpoint's API key and forwards Codex API fields and response headers by default. Sends uncompressed JSON as a direct client would. Streams responses as they arrive and leaves retries to Codex. |
+| Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when there are no built-in provider fields to remove. Streams responses as they arrive and leaves retries to Codex. |
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
 
@@ -181,7 +183,7 @@ For official streams using gzip, zstd, br or deflate, Relay reads quota events a
 <details>
 <summary>How does caching work, and why can switching endpoints affect cost?</summary>
 
-A cache on one endpoint usually cannot be reused on another. Even on the same endpoint, tool definitions, model parameters, context compaction, request intervals, and upstream routing can affect the result. For a useful comparison, keep the endpoint, model, and conversation fixed. Look separately at the first turn, consecutive turns, and turns after compaction. If the upstream reports usage, divide total `cached_tokens` across the turns by total `input_tokens` across those turns. The cache-read ratio and the amount billed are different measures: the bill also depends on read and write prices.
+A cache on one endpoint usually cannot be reused on another. Even on the same endpoint, tool definitions, model parameters, context compaction, request intervals, and upstream routing can affect the result. For a useful comparison, keep the endpoint, model, and conversation fixed. Look separately at the first turn, consecutive turns, and turns after compaction. If the upstream reports usage, divide total `cached_tokens` across the turns by total `input_tokens` across those turns. Read and write prices, priority service, cache retention, and retries can all affect the final cost. Check the provider's bill for the actual charge.
 
 Relay preserves the original `prompt_cache_key`, `session-id`, `thread-id` and `x-client-request-id`, including distinct values for subagents. It passes `x-codex-turn-state` back to Codex for use after tool calls in the same turn. If you switch endpoints mid-turn and Relay recognizes the previous endpoint's state, it uses the destination's own state for this turn or omits the old value on first contact. Relay keeps these values in memory for up to 128 recent turns and clears them on restart.
 
@@ -218,7 +220,7 @@ Choose **Refresh quota and keys** (刷新额度与密钥) from the tray menu. Ch
 <details>
 <summary>Can every long conversation continue?</summary>
 
-It depends on the fallback endpoint's context window, tool support, and compaction endpoint. If a request contains only remote references that the original provider can resolve, Relay stops forwarding and prompts you to use Official only so that context is not lost.
+It depends on the fallback endpoint's context window, tool support, and compaction endpoint. If a request lacks full input or references a response, conversation, prompt template, or item stored by the original provider, Relay stops forwarding and prompts you to use Official only. An account ID in a tool result does not trigger this message.
 
 </details>
 
@@ -319,7 +321,7 @@ npm.cmd run test:client
 
 The installer is written to `dist\`. The build verifies the bundled Node.js runtime and license files. The UI screenshots are generated with sample data using `tools\Preview.ps1`.
 
-The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PATH`, or `codex` on PATH if it is unset. The [direct-connection parity tests](../tests/native-parity.mjs) use a temporary `CODEX_HOME`, fictitious credentials and local mock services to compare request headers, body fields and client metadata on both routes. They check that Codex echoes routing state after a tool call and clears it on the next turn. They also cover rate limits, server errors, model or context errors and disconnects at three different stages. The [conversation tests](../tests/codex-session.mjs) check six turns of history, endpoint switching, the original cache key, title generation, composer predictions and retries after a quota refresh. The [provider-switching tests](../tests/config-lifecycle.mjs) check where new and existing conversations go before and after changing the default provider. These tests do not measure a real upstream provider's cache hit rate or bill.
+The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PATH`, or `codex` on PATH if it is unset. The [direct-connection parity tests](../tests/native-parity.mjs) use a temporary `CODEX_HOME`, fictitious credentials and local mock services to compare request headers, body fields and client metadata on both routes. They verify that the conversation prefix and tool output, including an account ID, stay intact and Codex receives the same simulated cache read and write counts. They also check that Codex echoes routing state after a tool call and clears it on the next turn. Other cases cover rate limits, server errors, model or context errors and disconnects at three different stages. The [conversation tests](../tests/codex-session.mjs) check six turns of history, endpoint switching, the original cache key, title generation, composer predictions and retries after a quota refresh. The [provider-switching tests](../tests/config-lifecycle.mjs) check where new and existing conversations go before and after changing the default provider. These tests do not measure a real upstream provider's cache hit rate or bill.
 
 - [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
 - [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.

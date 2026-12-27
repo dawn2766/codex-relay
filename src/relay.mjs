@@ -2,7 +2,7 @@ import http from 'node:http'
 import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
-import {readBody,decode,parseJSON,officialHeaders,preparePayload,
+import {readBody,decode,parseJSON,officialHeaders,relayHeaders,relayBody,
   publicHeaders,hasOutput,switchableTurn,classify,observeFrames} from './protocol.mjs'
 
 const OFFICIAL='https://chatgpt.com/backend-api/codex'
@@ -230,9 +230,10 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     }
 
     const raw=await readBody(req)
-    let body
-    try{body=parseJSON(await decode(raw,headers['content-encoding']))}catch{}
+    let decoded
+    try{decoded=await decode(raw,headers['content-encoding'])}catch{}
     if(signal.aborted)return
+    const body=parseJSON(decoded)
     const kind=classify(body)
     if(kind!=='inference') {
       if(kind==='unknown') {
@@ -269,24 +270,24 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       if(auto)report('local','reserve',0)
       return localError(res,400,auto?'Reserve protected. Add a working site or select official mode.':'No independent API key available.')
     }
-    return paid(res,{headers,signal,path,body,cfg,selected,turn})
-  }
-
-  async function paid(res,{headers,signal,path,body,cfg,selected,turn}) {
-    const account=headers['chatgpt-account-id']
     if(signal.aborted)return
     if(!await authorize(account)) {
       report('local','account',0)
       return localError(res,400,'Cannot verify that the desktop account is active.')
     }
-    const {mode,providers}=cfg
-    const auto=mode==='auto',compact=path==='/responses/compact',model=body.model
-    let payload
-    try{payload=preparePayload(body,headers,providers)}
-    catch{
+    if(signal.aborted)return
+    const payload=relayBody(body,decoded)
+    if(!payload) {
       report('local','context',0)
-      return localError(res,400,'Replay requires complete input without linked credentials. Use official mode.')
+      return localError(res,400,'Switching providers requires full input without remote references. Use official mode.')
     }
+    return paid(res,{account,mode,selected,turn,model,path,signal,
+      headers:relayHeaders(headers,providers),body:payload})
+  }
+
+  // Every attempt uses the same native payload with its own site authorization.
+  async function paid(res,{account,mode,selected,turn,model,path,signal,headers,body}) {
+    const auto=mode==='auto',compact=path==='/responses/compact'
     if(auto) {
       const paused=availability.paused(model,path)
       const ready=selected.filter(s=>!paused.some(p=>p.id===s.id))
@@ -305,7 +306,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       let remote
       try {
         remote=await sendTurn(turn,site.id+'@'+site.baseUrl,{url:site.baseUrl+path,method:'POST',
-          headers:{...payload.headers,authorization:'Bearer '+site.key},body:payload.body,signal,allowed})
+          headers:{...headers,authorization:'Bearer '+site.key},body,signal,allowed})
       } catch(err) {
         if(signal.aborted)return
         if(err.code==='RELAY_ROUTE_CHANGED')return changedRoute(res)

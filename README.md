@@ -32,7 +32,7 @@ CC Switch 更适合统一管理 Claude Code、Codex、Gemini CLI 等工具。它
 
 Relay 默认在 **5 小时额度剩 5%** 或 **每周额度剩 2%** 时[提前切换](docs/guide.md#自动切换规则)。官方确认额度耗尽时也会尝试切换。如果 Codex 已禁用发送，Relay 无法解锁输入框。
 
-> **第三方 API 单独计费。** 站点可能收到完整对话、代码、附件和工具结果。请只添加可信站点，处理敏感项目时选「仅官方」。[了解数据与隐私](docs/guide.md#数据与隐私)
+> **第三方 API 单独计费。** 站点可能收到完整对话、代码、附件和工具结果。Relay 不对这些内容脱敏。请只添加可信站点，处理敏感项目时选「仅官方」。[了解数据与隐私](docs/guide.md#数据与隐私)
 
 <p align="center">
   <img src="assets/dashboard.png" width="480" alt="Relay 面板显示两档订阅额度、推理方式、备用站点和最近一次推理的去向">

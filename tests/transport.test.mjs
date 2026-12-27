@@ -6,7 +6,7 @@ import http from 'node:http'
 import https from 'node:https'
 import {PassThrough} from 'node:stream'
 import {gzipSync} from 'node:zlib'
-import {preparePayload,readBody} from '../src/protocol.mjs'
+import {relayHeaders,readBody} from '../src/protocol.mjs'
 import {execFileSync} from 'node:child_process'
 import {mkdtempSync,writeFileSync,readFileSync,unlinkSync,rmdirSync,existsSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -152,8 +152,9 @@ test('local HTTPS upstream receives only the incoming User-Agent or none, with i
   const open=await start(t,server,{ca:tls.cert})
   const ua='Codex Desktop/0.180.0 (Windows 10.0; x86_64)'
   for(const value of [ua,undefined]) {
-    const source={'user-agent':value,authorization:'Bearer account-private',cookie:'secret=1'}
-    const {headers}=preparePayload({input:[]},source,[])
+    const source={authorization:'Bearer account-private',cookie:'secret=1'}
+    if(value)source['user-agent']=value
+    const headers=relayHeaders(source,[])
     const result=await open(undefined,{...headers,authorization:'Bearer test-site'})
     result.stream.resume()
     await once(result.stream,'end')

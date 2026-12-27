@@ -24,7 +24,7 @@ export function emulateDesktop(server) {
   })
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -34,7 +34,7 @@ export async function runClient(url, turns, before, {native=false,priority=false
     :'openai_base_url="'+url+'"'
   const env=fixtureEnv(dir)
   const results=[]
-  let proc,threadId
+  let proc,threadId,usage
   try {
     writeFileSync(join(dir,'config.toml'),'cli_auth_credentials_store="file"\nanalytics.enabled=false\n'+config+'\n')
     writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
@@ -44,22 +44,30 @@ export async function runClient(url, turns, before, {native=false,priority=false
     const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
     const next=()=>{
       const turn=results.length+1
+      usage=undefined
       before(turn,threadId)
       rpc('turn/start',10+turn,{threadId,input:[{type:'text',text:'user-test-'+turn}],
         ...(priority?{serviceTier:'priority'}:{})})
     }
-    rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'}})
+    rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'},
+      capabilities:{experimentalApi:!!tool}})
     for await(const line of createInterface({input:proc.stdout})) {
       const {id,method,params,result,error}=JSON.parse(line)
       if(error)throw new Error('RPC '+id+' failed: '+error.code)
       if(id===1) {
         rpc('initialized')
         rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider,cwd:dir,threadSource,
+          dynamicTools:tool && [{type:'function',name:tool.name,description:'Fixture',inputSchema:{type:'object',properties:{}}}],
           ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
       }
       if(id===2){threadId=result.thread.id;next()}
+      if(method==='item/tool/call') {
+        assert.equal(params.tool,tool.name)
+        proc.stdin.write(JSON.stringify({id,result:{success:true,contentItems:[{type:'inputText',text:tool.output}]}})+'\n')
+      }
+      if(method==='thread/tokenUsage/updated' && params.threadId===threadId)usage=params.tokenUsage.last
       if(method==='turn/completed' && params.threadId===threadId) {
-        results.push({status:params.turn.status,kind:params.turn.error?.codexErrorInfo})
+        results.push({status:params.turn.status,kind:params.turn.error?.codexErrorInfo,usage})
         if(results.length===turns)break
         next()
       }

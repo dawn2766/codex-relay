@@ -453,7 +453,7 @@ namespace CodexRelay {
       }
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
-        a.kind=="context"?"上下文无法转发":a.kind=="rejected"?"请求被拒绝 "+a.code:
+        a.kind=="context"?"缺少完整上下文，请选仅官方":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";

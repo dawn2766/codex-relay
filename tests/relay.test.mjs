@@ -108,17 +108,21 @@ test('official-only, no-key, CLI and auxiliary traffic stream before upload or g
   }
 })
 
-test('paid payload never supplies its own instructions or replaces explicit inference settings',()=>{
+test('paid payload never supplies its own instructions or replaces explicit inference settings',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
   const params={parallel_tool_calls:false,temperature:0,top_p:0.9,top_logprobs:3,max_tool_calls:5,
     tool_choice:'auto',max_output_tokens:220,reasoning:{effort:'medium'},text:{verbosity:'low'},
     service_tier:'priority',stream_options:{include_usage:true},future_inference_option:{enabled:true}}
-  const actual=JSON.parse(relayBody({...prompt,...params}))
+  await r.request('/responses',{...prompt,...params})
+  const actual=JSON.parse(r.calls[0].body)
   assert.ok(!Object.hasOwn(actual,'instructions'))
   assert.deepEqual(actual.metadata,prompt.metadata)
   assert.deepEqual(actual.client_metadata,prompt.client_metadata)
   assert.equal(actual.store,prompt.store)
   for(const [k,v] of Object.entries(params))assert.deepEqual(actual[k],v)
-  assert.equal(JSON.parse(relayBody({...prompt,instructions:''})).instructions,'')
+  await r.request('/responses',{...prompt,instructions:''})
+  assert.equal(JSON.parse(r.calls[1].body).instructions,'')
 })
 
 test('compressed replies preserve exact bytes, retry hints and request IDs on both routes',async t=>{
@@ -249,6 +253,13 @@ test('partial or billable results never negotiate a different cache field or pro
     [422,{error:cacheError,usage:{input_tokens_details:{cached_tokens:1024}}},'a.test'],
     [422,{error:cacheError,response:{usage:{output_tokens:1}}},'a.test'],
     [429,{error:quotaError,usage:{total_tokens:4}},'chatgpt.com'],
+    [429,{error:quotaError,usage:{input_tokens_details:{cached_tokens:1024}}},'chatgpt.com'],
+    [429,{error:quotaError,usage:{input_tokens_details:{cache_write_tokens:2048}}},'a.test'],
+    [429,{error:quotaError,usage:{prompt_tokens_details:{cached_tokens:1024}}},'a.test'],
+    [429,{error:quotaError,usage:{cached_input_tokens:512}},'a.test'],
+    [429,{error:quotaError,usage:{cache_write_input_tokens:512}},'a.test'],
+    [429,{error:quotaError,usage:{cache_read_input_tokens:1024}},'a.test'],
+    [429,{error:quotaError,usage:{cache_creation_input_tokens:512}},'a.test'],
     [429,{response:{error:quotaError,output:[{type:'function_call'}]}},'chatgpt.com'],
     [429,{response:{error:quotaError,usage:{total_tokens:4}}},'a.test'],
     [429,{error:quotaError,usage:{prompt_tokens:4}},'a.test'],
@@ -264,6 +275,7 @@ test('partial or billable results never negotiate a different cache field or pro
 test('an SSE failure with output or billed tokens is forwarded without replay',async t=>{
   for(const [from,details] of [
     ['chatgpt.com',{usage:{input_tokens:3}}],
+    ['chatgpt.com',{usage:{input_tokens_details:{cached_tokens:128}}}],
     ['chatgpt.com',{output:[{type:'function_call'}]}],
     ['a.test',{usage:{total_tokens:3}}],
     ['a.test',{item:{type:'function_call',name:'test'}}],
@@ -329,14 +341,12 @@ test('both routes keep the genuine Codex user agent without copying private head
   assert.equal(r.calls[1].headers['chatgpt-account-id'],undefined)
 })
 
-test('unexpected and sensitive user agents are never reflected to a third party',async t=>{
+test('user agent text is preserved without guessing credentials from its format',async t=>{
   const r=await setup(t)
   r.config.mode='north'
-  for(const value of ['','Codex Desktop/1 (Bearer value)','Codex Desktop/1 (chatgpt-private)',
-    'Codex Desktop/1 (alice)','Codex Desktop/1 (c-key)',
-    'Codex/1 (user@example.com)','Codex Desktop/1 (sk-personal)']) {
+  for(const value of ['Codex Desktop/1 (alice)','Codex/1 (package@1.2.3)','Codex Desktop/1 (sk-layout)']) {
     await r.request('/responses',prompt,{'user-agent':value})
-    assert.equal(r.calls.at(-1).headers['user-agent'],undefined)
+    assert.equal(r.calls.at(-1).headers['user-agent'],value)
   }
 })
 
@@ -380,16 +390,12 @@ test('a changed mode or newly protected route stops official uploads before disp
   }
 })
 
-test('wrong account, missing key or nested bearer never initiates payment',async t=>{
+test('a wrong account or missing site key never initiates payment',async t=>{
   const r=await setup(t, success, async account=>account==='alice')
   r.config.mode='studio'
   assert.equal((await r.request('/responses',prompt,{'chatgpt-account-id':'another'})).status,400)
-  assert.equal((await r.request('/responses',{...prompt,instructions:chat.authorization})).status,400)
   r.config.mode='orbit'
   assert.equal((await r.request()).status,400)
-  r.config.mode='studio'
-  r.config.providers=[...sites,{id:'elsewhere',baseUrl:'https://elsewhere.test/v1',key:'other-site-fixture'}]
-  assert.equal((await r.request('/responses',{...prompt,instructions:'other-site-fixture'})).status,400)
   assert.deepEqual(r.calls,[])
 })
 
@@ -434,6 +440,7 @@ test('official 429 -> same Codex request on north -> next eligible site with its
     response(400,{error:{code:'model_not_found'}}):success())
   const answer=await r.request('/responses?account=private',zstdCompressSync(JSON.stringify(prompt)),{'content-encoding':'zstd'})
   assert.deepEqual(r.targets(),hosts)
+  assert.strictEqual(r.calls[1].body,r.calls[2].body)
   assert.match(await answer.text(),/你好/)
   for (const [i,req] of r.calls.slice(1).entries()) {
     assert.equal(req.headers.authorization,'Bearer '+(i?'c':'a')+'-key')
@@ -714,16 +721,27 @@ test('separate compaction endpoint retains the full ordered context',async t=>{
   assert.equal(JSON.parse(r.calls[0].body).input.length,input.length)
 })
 
-test('untrusted origins, wrong path and incomplete linked context are denied',async t=>{
+test('untrusted origins, wrong paths and invalid provider URLs are denied',async t=>{
   const r=await setup(t)
   r.config.mode='north'
   assert.equal((await fetch(r.address+'/responses')).status,404)
   assert.equal((await r.request('/responses',prompt,{origin:'https://other.test'})).status,404)
-  assert.equal((await r.request('/responses',{...prompt,previous_response_id:'opaque'})).status,400)
-  assert.throws(()=>relayBody({...prompt,tools:[{type:'mcp',headers:{secret:'hidden'}}]}))
   assert.throws(()=>parseProviders([{id:'http',baseUrl:'http://other.test',key:'x'}]))
   assert.throws(()=>parseProviders([{id:'bad',baseUrl:'https://a.test?a=1',key:'x'}]))
   assert.deepEqual(r.calls,[])
+})
+
+test('only missing input or remote references yield the incomplete context error',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  for(const fields of [{input:undefined},{input:null},{previous_response_id:'opaque'},
+    {conversation:'remote'},{prompt:{id:'prompt_1'}},{input:[{type:'item_reference',id:'item_1'}]}]) {
+    const answer=await r.request('/responses',{...prompt,...fields})
+    assert.equal(answer.status,400)
+    assert.match((await answer.json()).error.message,/full input without remote references/)
+  }
+  assert.deepEqual(r.calls,[])
+  assert.ok(r.events.every(([site,kind])=>site==='local' && kind==='context'))
 })
 
 test('6% to 4% live official header switches on the next request without a poll',async t=>{
@@ -1006,8 +1024,9 @@ test('a growing conversation keeps its prefix and original cache key across swit
   const r=await setup(t)
   r.config.mode='north'
   const tools=[{type:'function',name:'sum',parameters:{type:'object'}}]
-  const start={...prompt,tools,instructions:'stable',prompt_cache_key:'client-key'}
-  const more={...start,input:[...input,{type:'message',role:'user',content:'another turn'}]}
+  const start={...prompt,tools,instructions:'stable',prompt_cache_key:'client-key',
+    prompt_cache_options:{mode:'explicit',retention:'24h'},input:[...input,{type:'prompt_cache_breakpoint'}]}
+  const more={...start,input:[...start.input,{type:'message',role:'user',content:'another turn'}]}
   await r.request('/responses',start)
   r.config.mode='studio'
   await r.request('/responses',more)
@@ -1018,6 +1037,9 @@ test('a growing conversation keeps its prefix and original cache key across swit
   assert.equal(a.prompt_cache_key,start.prompt_cache_key)
   assert.equal(a.prompt_cache_key,b.prompt_cache_key)
   assert.equal(a.prompt_cache_key,c.prompt_cache_key)
+  assert.deepEqual(a.prompt_cache_options,start.prompt_cache_options)
+  assert.deepEqual(c.prompt_cache_options,start.prompt_cache_options)
+  assert.deepEqual(a.input.at(-1),{type:'prompt_cache_breakpoint'})
   assert.deepEqual(c.input.slice(0,a.input.length),a.input)
   assert.deepEqual(c.tools,a.tools)
   assert.equal(c.instructions,a.instructions)
@@ -1078,30 +1100,67 @@ test('a subagent round-trips native routing headers, metadata and new API fields
   }
 })
 
-test('forwarded extensions cannot carry login credentials or another site key',async t=>{
+test('authentication stays isolated even when duplicated in extension headers',async t=>{
   const r=await setup(t)
   r.config.mode='north'
   r.config.providers=[...sites,{id:'extra',baseUrl:'https://extra.test',key:'site-secret-fixture'}]
-  for(const secret of ['chatgpt-private','site-secret-fixture']) {
-    assert.equal((await r.request('/responses',prompt,{'x-opaque':secret})).status,400)
-    assert.equal((await r.request('/responses',{...prompt,client_metadata:{data:secret}})).status,400)
-  }
-  assert.deepEqual(r.calls,[])
+  const extra={'x-opaque':'site-secret-fixture','user-agent':'Codex/1 (chatgpt-private)',
+    'x-api-key':'private','api-key':'private','x-chatgpt-workspace':'private','openai-organization':'private'}
+  assert.equal((await r.request('/responses',prompt,extra)).status,200)
+  const {headers}=r.calls[0]
+  for(const k of Object.keys(extra))assert.equal(headers[k],undefined,k)
+  assert.equal(headers.authorization,'Bearer a-key')
 })
 
-test('business metadata and schema examples with account fields survive the paid route',async t=>{
+test('native JSON is reused byte for byte, including through decompression and failover',async t=>{
+  const r=await setup(t,(_,n)=>n===1?response(401,{}):success())
+  r.quota.update(rate(100,40))
+  const bytes=Buffer.from('{ "model":"gpt-6.3-astra", "input":"hello", "metadata":{"n":9007199254740993} }\n')
+  assert.strictEqual(relayBody(JSON.parse(bytes),bytes),bytes)
+  await r.request('/responses',zstdCompressSync(bytes),{'content-encoding':'zstd'})
+  assert.deepEqual(r.targets(),['a.test','c.test'])
+  assert.deepEqual(r.calls[0].body,bytes)
+  assert.strictEqual(r.calls[0].body,r.calls[1].body)
+})
+
+test('usage output with the active account ID survives history, reserve routing and compaction',async t=>{
+  const r=await setup(t)
+  const accountId='00000000-0000-4000-8000-000000000011'
+  const usage=rate(95,45,true,accountId)
+  r.quota.configure({fiveHour:5,week:2})
+  r.quota.update(usage)
+  const history=[
+    {type:'custom_tool_call',call_id:'c',name:'exec',input:'get_usage_limits()'},
+    {type:'custom_tool_call_output',call_id:'c',output:[{type:'input_text',text:JSON.stringify(usage)}]},
+    {type:'message',role:'user',content:'continue'}
+  ]
+  for(const [path,mode] of [['/responses','auto'],['/responses/compact','studio']]) {
+    r.config.mode=mode
+    const result=await r.request(path,{...prompt,input:[...input,...history]},{'chatgpt-account-id':accountId})
+    assert.equal(result.status,200)
+    const sent=r.calls.at(-1)
+    assert.deepEqual(JSON.parse(sent.body).input.slice(-3),history)
+    assert.equal(sent.headers['chatgpt-account-id'],undefined)
+  }
+  assert.deepEqual(r.targets(),['a.test','c.test'])
+  assert.ok(!JSON.stringify(r.events).includes(accountId))
+})
+
+test('only built-in protocol fields are omitted, even with matching names in tool data',async t=>{
   const r=await setup(t)
   r.config.mode='north'
-  const metadata={account_id:'client-1234'}
+  const metadata={account_id:'client-1234',identity:'public',internal_chat_message_metadata_passthrough:'example'}
   const tools=[{type:'function',name:'lookup',parameters:{type:'object',
-    properties:{account_id:{type:'string'}},examples:[metadata]}}]
-  const res=await r.request('/responses',{...prompt,tools,metadata})
+    properties:{account_id:{type:'string'}},examples:[metadata]}},
+    {type:'mcp',server_label:'fixture',headers:{'X-Client-Version':'v1'}}]
+  const expected={model:prompt.model,metadata,tools,client_metadata:{account_id:'business'},
+    instructions:'Explain the fields authorization, cookie and api_key. Keep account_id unchanged.',
+    input:[{type:'message',role:'user',content:'text',metadata}],image:{metadata}}
+  const res=await r.request('/responses',{...expected,account_id:'internal',identity:'internal',
+    internal_chat_message_metadata_passthrough:{},image:{metadata,identity:'internal'},
+    input:[{...expected.input[0],internal_chat_message_metadata_passthrough:{}}]})
   assert.equal(res.status,200)
-  const sent=JSON.parse(r.calls[0].body)
-  assert.deepEqual(sent.metadata,metadata)
-  assert.deepEqual(sent.tools,tools)
-  assert.equal((await r.request('/responses',{...prompt,metadata:{account_id:'chatgpt-private'}})).status,400)
-  assert.deepEqual(r.targets(),['a.test'])
+  assert.deepEqual(JSON.parse(r.calls[0].body),expected)
 })
 
 test('a mid-turn switch starts each provider fresh even while Codex echoes the first state',async t=>{

@@ -54,7 +54,7 @@ namespace CodexRelay {
     public readonly List<Site> Selected=new List<Site>();
     readonly List<Tuple<Site,CheckBox>> choices=new List<Tuple<Site,CheckBox>>();
     public ImportDialog(Discovery data,List<Site> existing):base("从 Codex 导入",570,true) {
-      Body.Children.Add(Paragraph("仅识别用户级配置中的独立凭据。请核对域名，勾选允许接收对话并按量计费的站点。"));
+      Body.Children.Add(Paragraph("请核对域名，只勾选可信站点。站点可能收到未经脱敏的对话和工具结果，并按量计费。"));
       var entries=new StackPanel();
       foreach(var p in data.sites) {
         var before=existing.FirstOrDefault(x=>String.Equals(p.id,x.id,StringComparison.OrdinalIgnoreCase));
@@ -136,7 +136,7 @@ namespace CodexRelay {
       Body.Children.Add(Gap(enabled,0,15));
       if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后，推理方式会变为「仅官方」。"),0,9));
       if(original.imported) Body.Children.Add(Gap(Paragraph("已关联 Codex。修改地址或凭据将解除关联。"),0,10));
-      Body.Children.Add(Gap(Paragraph("启用后，推理所需的历史、代码和工具结果可能发送到该站并产生费用。请核对地址。"),0,9));
+      Body.Children.Add(Gap(Paragraph("请核对地址。该站可能收到未经脱敏的对话、代码和工具结果，并按量计费。"),0,9));
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true};

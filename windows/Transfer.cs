@@ -28,7 +28,7 @@ namespace CodexRelay {
       Body.Children.Add(Box(hero,Ink,20,14,Ink));
       Body.Children.Add(Gap(Txt("关联 Codex 中的备用站点",16,Ink,true),0,19,0,3));
       Body.Children.Add(sites);
-      Body.Children.Add(Gap(Paragraph("只勾选可信站点。中转时会发送推理所需的对话、代码和工具结果，并按该站费率计费。安装后仍可添加或调整。"),0,12));
+      Body.Children.Add(Gap(Paragraph("只勾选可信站点。站点会收到推理所需的对话、代码和工具结果，并按该站费率计费。内容未经脱敏，可能含账号标识或密钥。"),0,12));
       Body.Children.Add(Gap(automatic,0,15,0,0));
       Body.Children.Add(Gap(follow,0,12,0,14));
       Body.Children.Add(Separator());
