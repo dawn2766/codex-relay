@@ -6,7 +6,7 @@ import {Readable} from 'node:stream'
 import {gzipSync,zstdCompressSync} from 'node:zlib'
 import {createRelay} from '../src/relay.mjs'
 import {Quota,limitError,monitor} from '../src/quota.mjs'
-import {parseProviders,relayBody} from '../src/protocol.mjs'
+import {observeFrames,parseProviders,relayBody} from '../src/protocol.mjs'
 
 const prefix='/0123456789abcdef0123456789abcdef/codex'
 const chat={'authorization':'Bearer chatgpt-private','chatgpt-account-id':'alice',
@@ -139,6 +139,50 @@ test('compressed replies preserve exact bytes, retry hints and request IDs on bo
     for await(const b of res)chunks.push(b)
     assert.deepEqual(Buffer.concat(chunks),bytes)
     assert.deepEqual(r.targets(),[mode==='auto'?'chatgpt.com':'a.test'])
+  }
+})
+
+test('compressed official SSE preserves the wire bytes and updates the next route',async t=>{
+  const data=frame('response.created')+frame('response.output_text.delta',{delta:'first'})+
+    frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:96,reset_after_seconds:200}}})
+  for(const [encoding,compress] of [['gzip',gzipSync],['zstd',zstdCompressSync]]) {
+    const bytes=compress(data)
+    const r=await setup(t,(_,n)=>n===1?{status:200,headers:{
+      'content-type':'text/event-stream','content-encoding':encoding},
+      stream:Readable.from([bytes.subarray(0,8),bytes.subarray(8)])}:success())
+    r.quota.configure()
+    r.quota.update(rate(94,40,true))
+    const req=http.request(r.address+prefix+'/responses',{method:'POST',headers:chat})
+    const reply=once(req,'response')
+    req.end(JSON.stringify(prompt))
+    const [res]=await reply,chunks=[]
+    for await(const chunk of res)chunks.push(chunk)
+    assert.equal(res.headers['content-encoding'],encoding)
+    assert.deepEqual(Buffer.concat(chunks),bytes)
+    await (await r.request()).text()
+    assert.deepEqual(r.targets(),['chatgpt.com','a.test'],encoding)
+  }
+})
+
+test('a compressed official refusal switches only before any output',async t=>{
+  const failed=frame('response.failed',{response:{error:{code:'usage_limit_reached'}}})
+  for(const before of ['',frame('response.output_text.delta',{delta:'first'})]) {
+    const bytes=gzipSync(before+failed)
+    const r=await setup(t,(_,n)=>n===1?{status:200,headers:{
+      'content-type':'text/event-stream','content-encoding':'gzip'},stream:Readable.from([bytes])}:success())
+    const reply=await (await r.request()).text()
+    assert.equal(reply.includes('response.failed'),!!before)
+    assert.deepEqual(r.targets(),before?['chatgpt.com']:['chatgpt.com','a.test'])
+  }
+})
+
+test('unreadable compression leaves the original stream available to the client',{timeout:2000},async()=>{
+  const chunks=[Buffer.from('malformed'),Buffer.from(' reply')]
+  for(const encoding of ['gzip','zstd','br','deflate','unknown']) {
+    const events=[]
+    const result=await Array.fromAsync(observeFrames(Readable.from(chunks),e=>events.push(e),encoding))
+    assert.deepEqual(result,chunks)
+    assert.ok(!events.some(Boolean))
   }
 })
 
@@ -791,6 +835,48 @@ test('context, content and permission refusals never disclose input to a second 
   }
 })
 
+test('typed refusals and missing inputs do not imply a missing model or compact endpoint',async t=>{
+  for(const [path,status,error] of [
+    ['/responses/compact',404,{type:'permission_denied',message:'Access denied'}],
+    ['/responses/compact',404,{type:'invalid_request_error',message:'Referenced input file not found'}],
+    ['/responses/compact',404,{message:'File not found'}],
+    ['/responses',400,{type:'permission_denied',message:'Model not found in the allowed set'}]
+  ]) {
+    const r=await setup(t,(_,n)=>n===1?response(status,{error}):success())
+    r.quota.update(rate(100,40))
+    const reply=await r.request(path)
+    assert.deepEqual(r.targets(),['a.test'])
+    assert.deepEqual(await reply.json(),{error})
+    await (await r.request(path)).text()
+    assert.deepEqual(r.targets(),['a.test','a.test'])
+  }
+})
+
+test('a bare missing compact endpoint can fail over, an unrelated plain-text 404 cannot',async t=>{
+  for(const [data,advance] of [[['404 page not found\n'],true],[['Referenced file not found'],false],
+    [{error:{type:'endpoint_not_found'}},true],[{error:{code:'endpoint_not_found'}},true]]) {
+    const r=await setup(t,(_,n)=>n===1?response(404,data):success())
+    r.quota.update(rate(100,40))
+    await (await r.request('/responses/compact')).text()
+    assert.deepEqual(r.targets(),advance?['a.test','c.test']:['a.test'])
+  }
+})
+
+test('a named quota refusal applies only to its model even without numeric windows',async t=>{
+  const r=await setup(t,(_,n)=>{
+    if(n!==1)return success()
+    const reply=noQuota()
+    reply.headers['x-codex-active-limit']='codex_special'
+    return reply
+  })
+  r.quota.configure()
+  r.quota.update(rate(20,50,true))
+  await (await r.request()).text()
+  await (await r.request('/responses',{...prompt,model:'gpt-5'})).text()
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test','chatgpt.com'])
+  assert.equal(r.quota.decision('alice',prompt.model)?.scoped,true)
+})
+
 test('a quota event mixed with output in either order affects only the following request',async t=>{
   const text=frame('response.output_text.delta',{delta:'first'})
   const error=frame('response.failed',{response:{error:{code:'usage_limit_reached'}}})
@@ -1001,6 +1087,21 @@ test('forwarded extensions cannot carry login credentials or another site key',a
     assert.equal((await r.request('/responses',{...prompt,client_metadata:{data:secret}})).status,400)
   }
   assert.deepEqual(r.calls,[])
+})
+
+test('business metadata and schema examples with account fields survive the paid route',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  const metadata={account_id:'client-1234'}
+  const tools=[{type:'function',name:'lookup',parameters:{type:'object',
+    properties:{account_id:{type:'string'}},examples:[metadata]}}]
+  const res=await r.request('/responses',{...prompt,tools,metadata})
+  assert.equal(res.status,200)
+  const sent=JSON.parse(r.calls[0].body)
+  assert.deepEqual(sent.metadata,metadata)
+  assert.deepEqual(sent.tools,tools)
+  assert.equal((await r.request('/responses',{...prompt,metadata:{account_id:'chatgpt-private'}})).status,400)
+  assert.deepEqual(r.targets(),['a.test'])
 })
 
 test('a mid-turn switch starts each provider fresh even while Codex echoes the first state',async t=>{

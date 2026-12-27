@@ -20,20 +20,47 @@ namespace CodexRelay {
       return String.IsNullOrEmpty(cfg.configPath)?Local.CodexConfig:cfg.configPath;
     }
     public static string Endpoint(Settings cfg){return "http://127.0.0.1:"+cfg.port+cfg.prefix;}
+    // Only inspect the prefix of a moved entry. Comments and completed
+    // strings may contain examples of table headers or even our exact URL.
+    // Recovery must also work without Node or a fully valid config file.
+    static bool RootLine(string text,int end) {
+      bool start=true;
+      for(int i=0;i<end;i++) {
+        char c=text[i];
+        if(c=='\n'){start=true;continue;}
+        if(c==' ' || c=='\t' || c=='\r')continue;
+        if(c=='#'){while(i+1<end && text[i+1]!='\n')i++;continue;}
+        if(start && c=='[')return false;
+        start=false;
+        if(c!='"' && c!='\'')continue;
+        bool multi=i+2<end && text[i+1]==c && text[i+2]==c;
+        if(multi)i+=2;
+        while(++i<end) {
+          if(c=='"' && text[i]=='\\'){i++;continue;}
+          if(!multi && text[i]=='\n')return false;
+          if(text[i]!=c)continue;
+          if(!multi)break;
+          int first=i;
+          while(i+1<end && text[i+1]==c)i++;
+          if(i-first>=2)break;
+        }
+        if(i>=end)return false;
+      }
+      return true;
+    }
     public static string SetRoute(string original,Settings cfg,bool remove) {
       string bom=original.StartsWith("\uFEFF",StringComparison.Ordinal)?"\uFEFF":"";
       string text=original.Substring(bom.Length);
       var matches=Regex.Matches(text,"(?m)^[ \\t]*[\"']?openai_base_url[\"']?[ \\t]*=[^\\n]*(?:\\n|$)");
       if(matches.Count>0) {
-        var owned=Regex.Match(text,"(?m)^[ \\t]*(?:openai_base_url|\"openai_base_url\"|'openai_base_url')[ \\t]*=[ \\t]*[\"']"+
+        var matchesHere=Regex.Matches(text,"(?m)^[ \\t]*(?:openai_base_url|\"openai_base_url\"|'openai_base_url')[ \\t]*=[ \\t]*[\"']"+
           Regex.Escape(Endpoint(cfg))+"[\"'][ \\t]*(?:#[^\\r\\n]*)?(?:\\r?\\n|$)");
-        if(owned.Success) {
-          var before=text.Substring(0,owned.Index);
-          if(Regex.IsMatch(before,@"(?m)^[ \t]*\[") || before.Contains("\"\"\"") || before.Contains("'''"))
-            throw new IOException("无法确认本机入口是否位于配置顶层。请检查 config.toml。");
+        foreach(Match owned in matchesHere) {
+          if(!RootLine(text,owned.Index))continue;
           if(remove)return bom+text.Remove(owned.Index,owned.Length);
           return original;
         }
+        if(matchesHere.Count>0)throw new IOException("无法确认本机入口是否位于配置顶层。请检查 config.toml。");
         if(remove && text.IndexOf(Endpoint(cfg),StringComparison.Ordinal)<0)return original;
         throw new IOException("检测到其他 openai_base_url，已保留原配置。");
       }

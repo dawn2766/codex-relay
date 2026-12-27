@@ -1,7 +1,13 @@
-import { gunzip, inflate, brotliDecompress, zstdDecompress } from 'node:zlib'
+import { gunzip, inflate, brotliDecompress, zstdDecompress,
+  createGunzip, createInflate, createBrotliDecompress, createZstdDecompress } from 'node:zlib'
 import { promisify } from 'node:util'
 
-const decoders = {gzip:gunzip,deflate:inflate,br:brotliDecompress,zstd:zstdDecompress}
+const codecs = new Map([
+  ['gzip',{decode:promisify(gunzip),stream:createGunzip}],
+  ['deflate',{decode:promisify(inflate),stream:createInflate}],
+  ['br',{decode:promisify(brotliDecompress),stream:createBrotliDecompress}],
+  ['zstd',{decode:promisify(zstdDecompress),stream:createZstdDecompress}]
+])
 const MAX_BODY = 128 * 1024 * 1024
 
 export async function readBody(stream, max = MAX_BODY) {
@@ -16,8 +22,9 @@ export async function readBody(stream, max = MAX_BODY) {
 }
 export async function decode(bytes, encoding, limit = MAX_BODY) {
   if (!encoding || encoding === 'identity') return bytes
-  if (!Object.hasOwn(decoders,encoding)) throw new Error('unknown_encoding')
-  return promisify(decoders[encoding])(bytes, {maxOutputLength:limit})
+  const codec=codecs.get(encoding)
+  if (!codec) throw new Error('unknown_encoding')
+  return codec.decode(bytes, {maxOutputLength:limit})
 }
 
 export function parseProviders(entries) {
@@ -81,6 +88,19 @@ export function officialHeaders(source) {
   return headers
 }
 
+// Credential fields have meaning on the request and tool envelopes, not
+// inside arbitrary user metadata, parameter schemas or examples. Actual
+// login and provider secrets are still checked across the serialized input.
+function checkEnvelope(value) {
+  if(!value || typeof value!=='object')return
+  if(value.type==='mcp' && (value.headers || value.authorization))throw new Error('nested_credentials')
+  for(const key of Object.keys(value)) {
+    if(/^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|api[_-]?key|access_token|refresh_token|account_id)$/i.test(key)
+        && typeof value[key]==='string' && value[key])throw new Error('nested_credentials')
+  }
+  if(Array.isArray(value.tools))value.tools.forEach(checkEnvelope)
+}
+
 // The built-in provider adds internal ChatGPT message data that the native
 // Responses provider doesn't send. Keep client_metadata and the cache key intact.
 export function relayBody(original) {
@@ -92,21 +112,18 @@ export function relayBody(original) {
     const {identity,...image}=out.image
     out.image=image
   }
+  checkEnvelope(out)
+  checkEnvelope(out.client_metadata)
   // Keep nested tool schemas and user metadata intact, even when a property
   // has the same name as a built-in message field.
   if(Array.isArray(out.input))out.input=out.input.map(item=>{
     if(item?.type==='item_reference')throw new Error('incomplete_context')
+    checkEnvelope(item)
     if(!item || !Object.hasOwn(item,'internal_chat_message_metadata_passthrough'))return item
     const {internal_chat_message_metadata_passthrough,...rest}=item
     return rest
   })
-  return JSON.stringify(out, (k,v) => {
-    if (typeof v==='string' && v &&
-        /^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|api[_-]?key|access_token|refresh_token|account_id)$/i.test(k))
-      throw new Error('nested_credentials')
-    if (v?.type === 'mcp' && (v.headers || v.authorization)) throw new Error('nested_credentials')
-    return v
-  })
+  return JSON.stringify(out)
 }
 
 const providerOnly=new Set([
@@ -177,11 +194,10 @@ export function hasOutput(value) {
   return hasResult(value) || hasResult(value?.response)
 }
 
-// Read metadata without changing the bytes or waiting for a complete event to
-// forward text. Discard oversized frames from this observer only.
-export async function* observeFrames(stream,onEvent) {
+// Discard oversized frames from this observer only.
+function frameReader(onEvent) {
   let frame='',skip=false,content=false,opening=true
-  for await(const bytes of stream) {
+  return bytes=>{
     const data=bytes.toString('latin1')
     let start=0
     while(start<data.length) {
@@ -205,6 +221,29 @@ export async function* observeFrames(stream,onEvent) {
         skip=false
       }
     }
-    yield bytes
   }
+}
+
+// Observe one upstream chunk at a time. Forward the original bytes, including
+// compression, even if the optional quota reader cannot decode the stream.
+export async function* observeFrames(stream,onEvent,encoding) {
+  const inspect=frameReader(onEvent)
+  if(!encoding || encoding==='identity') {
+    for await(const bytes of stream){inspect(bytes);yield bytes}
+    return
+  }
+  const decoder=codecs.get(encoding)?.stream()
+  if(!decoder){yield* stream;return}
+  let pending
+  decoder.on('data',inspect)
+  decoder.on('error',()=>{onEvent(null);pending?.()})
+  try {
+    for await(const bytes of stream) {
+      if(!decoder.destroyed)await new Promise(resolve=>{
+        pending=resolve
+        decoder.write(bytes,resolve)
+      })
+      yield bytes
+    }
+  } finally {decoder.destroy()}
 }

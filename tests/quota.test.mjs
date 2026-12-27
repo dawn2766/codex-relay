@@ -319,6 +319,17 @@ test('only a specifically identified model limit affects that model',()=>{
   assert.equal(q.decision('acct','gpt-5').scoped,true)
   assert.equal(q.decision('acct'),null)
 })
+test('an explicit return to the shared meter supersedes an old model binding',()=>{
+  const q=new Quota(()=>1000)
+  q.configure()
+  q.update(sample(90,40,1000))
+  q.observeHeaders('acct','gpt-6',{'x-codex-active-limit':'codex_special',
+    'x-codex-special-primary-used-percent':'42','x-codex-special-primary-window-minutes':'300'})
+  q.observeHeaders('acct','gpt-6',{'x-codex-active-limit':'codex'})
+  q.denied('acct',1110,'gpt-6')
+  assert.equal(q.decision('acct','gpt-5')?.reason,'exhausted')
+  assert.equal(q.models.has('gpt-6'),false)
+})
 test('foreground skips redundant polls when response readings stay fresh',async t=>{
   let now=20000,calls=0
   const q=new Quota(()=>now)
@@ -336,4 +347,24 @@ test('foreground skips redundant polls when response readings stay fresh',async 
   now+=80
   await watcher.prepare('acct')
   assert.equal(calls,2)
+})
+
+test('fixed routes avoid frequent near-reserve polls while automatic requests still refresh',async t=>{
+  let now=5000,calls=0
+  const q=new Quota(()=>now)
+  q.configure()
+  const w=monitor(q,'fixture',()=>{},async()=>{calls++;return sample(6,40,now)})
+  t.after(()=>w.close())
+  await w.refresh()
+  for(let i=0;i<11;i++){now+=10;w.active()}
+  assert.equal(calls,1)
+  now+=10
+  w.active()
+  assert.equal(calls,2)
+  await w.refresh()
+  now+=15
+  await w.prepare('acct','gpt-6')
+  assert.equal(calls,3)
+  await w.refresh()
+  assert.equal(calls,4)
 })

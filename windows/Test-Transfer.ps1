@@ -61,6 +61,19 @@ try {
   'Verified setup import counts and accessible names for direct and gateway installs'
   $entry::Commit($fixture,$direct,$next)
   if($entry::SetRoute($next,$cfg,$false) -cne $next){throw 'Config not idempotent'}
+  $owned=$entry::SetRoute('',$cfg,$false)
+  $multiline='developer_instructions = """'+[Environment]::NewLine+'[notes]'+[Environment]::NewLine+'"""'
+  foreach ($prelude in @('# example """',$multiline,"developer_instructions = '''sample'''")) {
+    $before=$prelude+[Environment]::NewLine
+    $edited=$before+$owned+$original
+    if($entry::SetRoute($edited,$cfg,$true) -cne ($before+$original)){throw 'Could not restore after multiline TOML'}
+  }
+  foreach ($prelude in @('[profiles.dev]','developer_instructions = """')) {
+    $nested=$prelude+[Environment]::NewLine+$owned
+    $blocked=$false
+    try {$blocked=$entry::SetRoute($nested,$cfg,$true) -ceq $nested} catch {$blocked=$true}
+    if(!$blocked){throw 'Removed a nested TOML example'}
+  }
   $blocked=$false
   try {$null=$entry::SetRoute($next.Replace('127.0.0.1','other.example'),$cfg,$false)}catch{$blocked=$true}
   if(!$blocked){throw 'Other route overwritten'}

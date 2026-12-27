@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.1'}})
   })
 }
 
@@ -230,6 +230,14 @@ export class Quota {
       this.deniedAt=now
     } else if (!this.deniedAt) this.until = 0
   }
+  modelLimit(model,id) {
+    const old=this.models.get(model)
+    if(old?.id===id)return old
+    const entry={id,windows:[]}
+    if(!old && this.models.size>=64)this.models.delete(this.models.keys().next().value)
+    this.models.set(model,entry)
+    return entry
+  }
   observe(account,model,id,rows) {
     if(!account || account!==this.account || !id || !rows.some(Boolean))return false
     const now=this.now()
@@ -239,18 +247,17 @@ export class Quota {
       this.windows=merge(this.windows,rows,now,{liveVersion})
       this.updated=now
     } else {
-      const old=this.models.get(model)
-      const entry=old?.id===id?old:{id,windows:[]}
+      const entry=this.modelLimit(model,id)
       entry.windows=merge(entry.windows,rows,now,{liveVersion})
-      if(!this.models.has(model) && this.models.size>=64)this.models.delete(this.models.keys().next().value)
-      this.models.set(model,entry)
     }
     return true
   }
   observeHeaders(account,model,headers) {
     const now=this.now()
     const active=normalizeId(headers['x-codex-active-limit'])
-    let changed=false
+    // A shared reading can accompany a model-specific reading. Only an
+    // explicit active meter replaces the previous model association.
+    let changed=active==='codex' && account===this.account && this.models.delete(model)
     for(const id of new Set(['codex',active].filter(Boolean))) {
       const rows=['primary','secondary'].map(slot=>{
         const get=field=>headers['x-'+id+'-'+slot+'-'+field]
@@ -267,12 +274,17 @@ export class Quota {
       w && reading(w.used_percent,w.window_minutes,w.reset_at,w.reset_after_seconds,this.now()))
     return this.observe(account,model,id,rows)
   }
-  denied(account, until, model) {
+  denied(account, until, model, activeLimit) {
     if(this.account && account!==this.account)return
     this.switchAccount(account)
     this.version++
+    // A refusal may name the active limit without sending any percentages.
+    // Prefer this request's own meter over readings from parallel requests.
+    const id=normalizeId(activeLimit)
     const scoped=this.models.get(model)
-    const target=scoped?.windows.some(w=>this.live(w))?scoped:this
+    let target=this
+    if(id && id!=='codex' && model)target=this.modelLimit(model,id)
+    else if(!id && scoped?.windows.some(w=>this.live(w)))target=scoped
     target.deniedAt=this.now()
     target.until=until
   }
@@ -287,7 +299,7 @@ export class Quota {
 }
 
 export function monitor(quota, executable, notify, read=readLimits, waitMs=6500) {
-  let inFlight,identity,last=0,lastUse=0,closed=false
+  let inFlight,identity,last=0,lastUse=0,lastAuto=-Infinity,closed=false
   async function refresh() {
     if(closed)return
     if (inFlight) return inFlight
@@ -313,13 +325,17 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=6500)
     if (!quota.verified(quota.account) && now>=last && now-last<60) return
     if (needsRefresh(now,quota.account,false)) refresh()
   }
-  function needsRefresh(now,account,foreground) {
+  function needsRefresh(now,account,foreground,model) {
     if(resetDue(now))return true
     // A failed cold poll must not outlast the client's entire retry window.
-    if(foreground && now-last>=2 && !quota.canRoute(account))return true
+    if(foreground && now-last>=2 && !quota.canRoute(account,model))return true
     if(now>=last && now-last<10)return false
-    if(!quota.verified(account) || !quota.updated || now-quota.verifiedAt>=240)return true
-    if(quota.decision(account))return now-last>=60
+    if(!quota.verified(account) || now-quota.verifiedAt>=240)return true
+    // Each poll starts an app-server. Only active automatic routing needs
+    // extra polls near the reserve. Manual refresh and resets bypass this.
+    if(!foreground && now-lastAuto>=60 && now-last<120)return false
+    if(!quota.updated)return true
+    if(quota.decision(account,model))return now-last>=60
     const age=quota.near()?(foreground?12:20):(foreground?90:120)
     const oldest=Math.min(quota.updated,...quota.windows.filter(w=>quota.cutoff(w)).map(w=>w.seen))
     return now-Math.max(last,oldest)>=age || now-oldest>=FRESH-5
@@ -329,8 +345,8 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=6500)
   }
   async function prepare(account,model) {
     const now=quota.now()
-    lastUse=now
-    if(!inFlight && !needsRefresh(now,account,true))return
+    lastUse=lastAuto=now
+    if(!inFlight && !needsRefresh(now,account,true,model))return
     const pending=inFlight || refresh()
     // An already protected or healthy turn need not wait for a routine poll.
     if(quota.canRoute(account,model) && (!quota.near() || quota.decision(account,model)))return
@@ -351,7 +367,7 @@ export function monitor(quota, executable, notify, read=readLimits, waitMs=6500)
       }
       return !closed && quota.verified(account)
     },
-    active() { lastUse = quota.now(); tick() },
+    active() { lastUse=quota.now();lastAuto=-Infinity;tick() },
     close() {closed=true;identity?.resolve();clearInterval(timer)}
   }
 }

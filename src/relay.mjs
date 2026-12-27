@@ -81,7 +81,7 @@ async function officialOpening(remote,observe) {
       open=false
     } else if(refusal)denied=true
     return open
-  })
+  },remote.headers['content-encoding'])
   let timer,pending,size=0
   const head=[]
   const deadline=new Promise(resolve=>{timer=setTimeout(resolve,32)})
@@ -97,12 +97,13 @@ async function officialOpening(remote,observe) {
     }
   }finally{clearTimeout(timer);open=false}
   remote.stream=resume(head,it,pending)
+  if(denied)remote.closeOpening=()=>it.return()
   return denied
 }
 
 // A site-specific refusal can move a request. Content, context, permission,
 // rate-limit and server errors belong to the client, including its retries.
-function rejection(status,json,compact) {
+function rejection(status,json,compact,bytes) {
   if(hasOutput(json))return 0
   const e=json?.error??json
   if(status===401)return 60
@@ -111,9 +112,16 @@ function rejection(status,json,compact) {
     'usage_limit_reached','usage_limit_exceeded'].includes(code))return 60
   if([400,404,422].includes(status)) {
     if(['model_not_found','unsupported_model','model_not_supported'].includes(code))return 300
-    if(!e?.code && /^(?:(?:the )?model (?:['"\x60]?[\w.-]+['"\x60]? )?(?:is not supported|not found|does not exist)\b|模型不存在)/i.test(e?.message??''))return 300
+    if(!code && /^(?:(?:the )?model (?:['"\x60]?[\w.-]+['"\x60]? )?(?:is not supported|not found|does not exist)\b|模型不存在)/i.test(e?.message??''))return 300
   }
-  return compact && [404,405,501].includes(status) && (!e?.code || e.code==='endpoint_not_found')?300:0
+  if(!compact || ![404,405,501].includes(status))return 0
+  if(code)return code==='endpoint_not_found'?300:0
+  // Bare HTTP refusals are common for gateways without /compact. A
+  // missing file or another request-specific 404 must stay on this site.
+  if(e && typeof e==='object' && !Object.keys(e).length)return 300
+  const message=e==null?bytes.toString().trim():e.message??e.detail??e
+  if(message==='')return 300
+  return typeof message==='string' && /^(?:404 page not found|not found|method not allowed|not implemented)$/i.test(message)?300:0
 }
 
 export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=>{},authorize=async()=>true,
@@ -163,7 +171,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const refused=data=>{
       const until=limitError(data,quota.now())
       if(!until)return false
-      quota.denied(account,until,model)
+      quota.denied(account,until,model,headers['x-codex-active-limit'])
       changed()
       return true
     }
@@ -172,13 +180,12 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       const data=parseJSON(await smallReply(remote))
       return !hasOutput(data) && refused(data)
     }
-    if(headers['content-encoding'] && headers['content-encoding']!=='identity')return false
     const observe=event=>{
       if(quota.observeEvent(account,model,event))changed()
       return canSwitch && (event?.type==='response.failed' || event?.type==='error') && refused(event)
     }
     if(canSwitch)return officialOpening(remote,observe)
-    remote.stream=observeFrames(remote.stream,observe)
+    remote.stream=observeFrames(remote.stream,observe,headers['content-encoding'])
     return false
   }
 
@@ -254,7 +261,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       if(!await checkOfficial(remote,account,model,selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
-      source.destroy()
+      if(remote.closeOpening)await remote.closeOpening()
+      else source.destroy()
       report('official','quota',remote.status)
     }
     if(!selected.length) {
@@ -320,7 +328,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       const source=remote.stream
       const bytes=await smallReply(remote)
       const json=parseJSON(bytes)
-      const hold=next && bytes && rejection(status,json,compact)
+      const hold=next && bytes && rejection(status,json,compact,bytes)
       // A replaced site cannot pause its successor. The next candidate
       // rechecks its own binding and the current mode before dispatch.
       if(hold && allowed())availability.mark(site,model,path,hold)

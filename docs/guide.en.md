@@ -85,8 +85,10 @@ To use more of your subscription quota before switching, open **Reserves and ale
 
 - **Stale reading.** With a reserve enabled and a usable fallback key, the next inference request waits for a quota refresh. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
 - **Reply already underway.** Relay reads quota from official response headers and streaming events. It forwards that same request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. It does not switch providers or resend a reply that has already started streaming.
+- **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
 - **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
 - **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
+- **Background checks.** Relay checks less often in pinned and official-only modes and after a minute of inactivity in Automatic mode. Manual refresh, quota resets and checks before automatic routing retain their usual timing.
 
 </details>
 
@@ -166,6 +168,8 @@ Changing the default provider does not migrate conversations that are already lo
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
 
+For official streams using gzip, zstd, br or deflate, Relay reads quota events as it forwards the original compressed bytes to Codex. Third-party streams pass through directly and do not affect Relay's subscription readings. Servers should honor the client's `Accept-Encoding` header. The Codex build tested here advertises zstd and gzip. Forcing another compression format can trigger client retries.
+
 **Why might I see 426?** The built-in provider can try WebSocket first. For desktop inference that can switch endpoints, Relay returns 426 so Codex falls back to HTTP and supplies the full context. You can still change the next request's destination while pinned to an endpoint or using Official only. A reused [WebSocket connection](https://developers.openai.com/api/docs/guides/websocket-mode/) may carry only new input and a previous response ID. Another endpoint cannot retrieve that history. HTTP may upload more data, but the server can still reuse cached prefixes. Official connections such as voice that stay on one endpoint can still use WebSocket.
 
 **How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. Quota readings inform the panel and Automatic mode. They never redirect pinned requests. Relay does not import provider-specific headers, query parameters, retry policies or WebSocket settings. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
@@ -238,7 +242,7 @@ Codex handles ordinary rate limits with its own retry policy. In Automatic mode,
 Stay in the original conversation first and let [Codex retry](https://developers.openai.com/codex/config-reference). Relay neither sends extra retries to the same endpoint nor sets a retry count.
 
 - **Ordinary errors.** Relay preserves the original status, error code, and retry hints where possible for rate limits, server failures, and context length limits. If the connection drops before response headers arrive, the gateway returns HTTP 502. If it drops mid-stream, the client receives an interrupted stream.
-- **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. Fixed endpoint mode stays with the selected endpoint.
+- **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. A compaction 404 that reports a permissions issue or a missing input file goes back to Codex without a second submission. Fixed endpoint mode stays with the selected endpoint.
 - **Endpoint errors.** Fallback authentication and subscription limits do not override your official subscription status. The gateway blocks redirects, errors that contain the endpoint's key, and unusually large error bodies.
 - **Retries may be billed twice.** The upstream may already have processed a request when the connection dropped. If failures persist, check the provider's records before retrying.
 
