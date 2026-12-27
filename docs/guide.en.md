@@ -167,7 +167,8 @@ Changing the default provider does not migrate conversations that are already lo
 | --- | --- |
 | Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
 | Relay connected, Official only | Preserves the request body, compression, and client identifier sent by Codex. Relay forwards data as it uploads and passes the reply back as it arrives. |
-| Relay connected, Automatic | Checks subscription quota. Only desktop inference requests that might switch endpoints require reading the full input. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
+| Relay connected, Automatic | Checks subscription quota. Only checks for provider-specific references when a fallback is needed. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
+| Relay connected, Fixed endpoint | Sends inference and compaction requests to the selected endpoint. That endpoint resolves history and file references. A failure never sends the request to another provider. |
 | Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when there are no built-in provider fields to remove. Streams responses as they arrive and leaves retries to Codex. |
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
@@ -185,7 +186,9 @@ For official streams using gzip, zstd, br or deflate, Relay reads quota events a
 
 A cache on one endpoint usually cannot be reused on another. Even on the same endpoint, tool definitions, model parameters, context compaction, request intervals, and upstream routing can affect the result. For a useful comparison, keep the endpoint, model, and conversation fixed. Look separately at the first turn, consecutive turns, and turns after compaction. If the upstream reports usage, divide total `cached_tokens` across the turns by total `input_tokens` across those turns. Read and write prices, priority service, cache retention, and retries can all affect the final cost. Check the provider's bill for the actual charge.
 
-Relay preserves the original `prompt_cache_key`, `session-id`, `thread-id` and `x-client-request-id`, including distinct values for subagents. It passes `x-codex-turn-state` back to Codex for use after tool calls in the same turn. If you switch endpoints mid-turn and Relay recognizes the previous endpoint's state, it uses the destination's own state for this turn or omits the old value on first contact. Relay keeps these values in memory for up to 128 recent turns and clears them on restart.
+Relay preserves the original `prompt_cache_key`, `session-id`, `thread-id` and `x-client-request-id`, including distinct values for subagents.
+
+Codex echoes `x-codex-turn-state` after tool calls in the same turn. If you switch endpoints, change the URL or rotate the API key, Relay replaces a recognized old value with the state for the current endpoint and key, or omits it on first contact. Refreshing unchanged settings preserves that state. Relay keeps routing state in memory for up to 128 recent turns and clears it on restart.
 
 Relay honors the client's cache options. It does not add a retention period, insert cache breakpoints, or pre-warm the upstream cache. If the provider rejects a parameter, Codex receives the error. Codex itself may generate different tool instructions for built-in and custom providers, so the first turn after switching endpoints may need to rebuild the cache. See [OpenAI's prompt caching guide](https://developers.openai.com/api/docs/guides/prompt-caching/).
 
@@ -220,7 +223,12 @@ Choose **Refresh quota and keys** (刷新额度与密钥) from the tray menu. Ch
 <details>
 <summary>Can every long conversation continue?</summary>
 
-It depends on the fallback endpoint's context window, tool support, and compaction endpoint. If a request lacks full input or references a response, conversation, prompt template, or item stored by the original provider, Relay stops forwarding and prompts you to use Official only. An account ID in a tool result does not trigger this message.
+It depends on the endpoint's context window, tool support, and compaction endpoint. If Codex supplies just an ID for a response, conversation, prompt template, item or uploaded file, another provider usually cannot retrieve it. Switching manually does not transfer the underlying data.
+
+- **Official only** sends the request to OpenAI. **Fixed endpoint** passes the references to your selected provider for resolution. Choose the provider that holds the original data.
+- **Automatic** checks input and remote references when it needs to switch providers. If switching is impossible, Relay passes through any quota refusal already received from OpenAI. If the reserve or a confirmed limit applies before dispatch, Relay keeps the request local and prompts you to select the original provider.
+
+This check only examines request structure. Account IDs in tool results, JSON examples in text, inline images, and cache breakpoints do not trigger it.
 
 </details>
 

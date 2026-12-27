@@ -88,13 +88,28 @@ export function officialHeaders(source) {
   return headers
 }
 
-// Only a self-contained request can move between providers. This parsed
-// object belongs to the paid route. The original official bytes stay intact.
-export function relayBody(body,decoded) {
-  const {input}=body
-  if(body.previous_response_id || body.conversation || body.prompt ||
-     !(Array.isArray(input) || typeof input==='string'))return
+const messageMetadata='internal_chat_message_metadata_passthrough'
+const usesUpload=parts=>Array.isArray(parts) && parts.some(part=>
+  part?.file_id && (part.type==='input_file' || part.type==='input_image'))
 
+// Only automatic failover needs portable input. A pinned provider can resolve
+// its own IDs. Inspect protocol fields, never text, schemas or JSON examples.
+export function canReplay(body) {
+  if(body.previous_response_id || body.conversation || body.prompt)return false
+  const {input}=body
+  if(typeof input==='string')return true
+  if(!Array.isArray(input))return false
+  for(const item of input) {
+    // ItemReference may omit its type and contain only an ID.
+    if(item?.type==='item_reference')return false
+    if(item?.id && !item.type && Object.keys(item).every(k=>k==='id' || k===messageMetadata))return false
+    if(usesUpload(item?.content) || usesUpload(item?.output))return false
+  }
+  return true
+}
+
+// The paid route owns the parsed object. The original official bytes stay intact.
+export function relayBody(body,decoded) {
   // Remove only built-in provider fields at their protocol-defined locations.
   // Tool definitions, outputs and model-visible text are opaque to Relay.
   let changed=false
@@ -107,11 +122,8 @@ export function relayBody(body,decoded) {
   omit(body,'account_id')
   omit(body,'identity')
   omit(body.image,'identity')
-  omit(body,'internal_chat_message_metadata_passthrough')
-  if(Array.isArray(input))for(const item of input) {
-    if(item?.type==='item_reference')return
-    omit(item,'internal_chat_message_metadata_passthrough')
-  }
+  omit(body,messageMetadata)
+  if(Array.isArray(body.input))for(const item of body.input)omit(item,messageMetadata)
   return changed?Buffer.from(JSON.stringify(body)):decoded
 }
 

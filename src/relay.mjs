@@ -1,14 +1,18 @@
 import http from 'node:http'
+import {hash} from 'node:crypto'
 import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {readBody,decode,parseJSON,officialHeaders,relayHeaders,relayBody,
-  publicHeaders,hasOutput,switchableTurn,classify,observeFrames} from './protocol.mjs'
+  publicHeaders,hasOutput,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
 
 const OFFICIAL='https://chatgpt.com/backend-api/codex'
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
 const TURN_STATE='x-codex-turn-state'
+// A new key can represent a different upstream account. Never keep the raw
+// key in turn history or use this local identifier as a prompt cache key.
+const siteBinding=site=>site.id+'@'+site.baseUrl+'#'+hash('sha256',site.key)
 const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
 const localError=(res,status,message)=>{
@@ -252,37 +256,39 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report('local','pending',0)
       return localError(res,503,'Waiting for current subscription limits. No inference was sent.')
     }
+    let refusal
     if(auto && !quota.decision(account,model)) {
       // A parallel response may reach the reserve during DNS/TLS setup.
       const remote=await official(raw,()=>{
         const s=settings()
         return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
       })
-      const source=remote.stream
       if(!await checkOfficial(remote,account,model,selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
-      if(remote.closeOpening)await remote.closeOpening()
-      else source.destroy()
       report('official','quota',remote.status)
+      refusal=remote
     }
     if(!selected.length) {
       if(auto)report('local','reserve',0)
       return localError(res,400,auto?'Reserve protected. Add a working site or select official mode.':'No independent API key available.')
     }
+    // Keep the original status, stream and retry hints when failover is impossible.
+    if(auto && !canReplay(body)) {
+      if(refusal)return forward(res,refusal,true)
+      report('local','context',0)
+      return localError(res,400,'Automatic switching requires full input without remote references. Select the original provider in Relay.')
+    }
+    if(refusal?.closeOpening)await refusal.closeOpening()
+    else if(refusal)refusal.stream.destroy()
     if(signal.aborted)return
     if(!await authorize(account)) {
       report('local','account',0)
       return localError(res,400,'Cannot verify that the desktop account is active.')
     }
     if(signal.aborted)return
-    const payload=relayBody(body,decoded)
-    if(!payload) {
-      report('local','context',0)
-      return localError(res,400,'Switching providers requires full input without remote references. Use official mode.')
-    }
     return paid(res,{account,mode,selected,turn,model,path,signal,
-      headers:relayHeaders(headers,providers),body:payload})
+      headers:relayHeaders(headers,providers),body:relayBody(body,decoded)})
   }
 
   // Every attempt uses the same native payload with its own site authorization.
@@ -305,7 +311,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       const next=auto && index+1<selected.length
       let remote
       try {
-        remote=await sendTurn(turn,site.id+'@'+site.baseUrl,{url:site.baseUrl+path,method:'POST',
+        remote=await sendTurn(turn,turn && siteBinding(site),{url:site.baseUrl+path,method:'POST',
           headers:{...headers,authorization:'Bearer '+site.key},body,signal,allowed})
       } catch(err) {
         if(signal.aborted)return

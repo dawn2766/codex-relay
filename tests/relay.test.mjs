@@ -731,17 +731,98 @@ test('untrusted origins, wrong paths and invalid provider URLs are denied',async
   assert.deepEqual(r.calls,[])
 })
 
-test('only missing input or remote references yield the incomplete context error',async t=>{
+const linkedInputs=[
+  {previous_response_id:'resp_saved',input:'continue'},
+  {conversation:'conv_saved',input:[]},
+  {conversation:{id:'conv_saved'},input:'continue'},
+  {prompt:{id:'pmpt_saved',variables:{text:'hello'}}},
+  {input:[{type:'item_reference',id:'item_saved'}]},
+  {input:[{id:'item_saved'}]},
+  {input:[{role:'user',content:[{type:'input_file',file_id:'file_saved'}]}]},
+  {input:[{type:'message',role:'user',content:[{type:'input_image',file_id:'file_saved'}]}]},
+  {input:[{type:'function_call_output',call_id:'c',output:[{type:'input_file',file_id:'file_saved'}]}]}
+]
+
+test('a pinned endpoint resolves its own references on responses and compaction',async t=>{
   const r=await setup(t)
   r.config.mode='north'
-  for(const fields of [{input:undefined},{input:null},{previous_response_id:'opaque'},
-    {conversation:'remote'},{prompt:{id:'prompt_1'}},{input:[{type:'item_reference',id:'item_1'}]}]) {
-    const answer=await r.request('/responses',{...prompt,...fields})
+  r.quota.update(rate(100,40))
+  for(const path of ['/responses','/responses/compact'])for(const fields of linkedInputs) {
+    const body={model:prompt.model,prompt_cache_key:'original',...fields}
+    const answer=await r.request(path,zstdCompressSync(JSON.stringify({...body,identity:'internal'})),
+      {'content-encoding':'zstd'})
+    assert.equal(answer.status,200)
+    const sent=r.calls.at(-1)
+    assert.equal(sent.url,sites[0].baseUrl+path)
+    assert.equal(sent.headers.authorization,'Bearer a-key')
+    assert.equal(sent.headers['chatgpt-account-id'],undefined)
+    assert.deepEqual(JSON.parse(sent.body),body)
+  }
+  assert.equal(r.calls.length,linkedInputs.length*2)
+})
+
+test('a pinned endpoint reports a missing reference without a rewrite or a second attempt',async t=>{
+  const error={error:{code:'previous_response_not_found',message:'No saved response'}}
+  const r=await setup(t,()=>response(404,error))
+  r.config.mode='studio'
+  const body=Buffer.from(JSON.stringify({model:prompt.model,...linkedInputs[0]},null,2))
+  const answer=await r.request('/responses',body)
+  assert.equal(answer.status,404)
+  assert.deepEqual(await answer.json(),error)
+  assert.deepEqual(r.targets(),['c.test'])
+  assert.deepEqual(r.calls[0].body,body)
+})
+
+test('automatic reserve does not send remote references or missing input to any site',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  r.quota.update(rate(95,40,true))
+  const withMetadata={input:[{id:'item_saved',internal_chat_message_metadata_passthrough:{}}]}
+  for(const fields of [{},{input:null},withMetadata,...linkedInputs]) {
+    const answer=await r.request('/responses',{model:prompt.model,...fields})
     assert.equal(answer.status,400)
-    assert.match((await answer.json()).error.message,/full input without remote references/)
+    assert.match((await answer.json()).error.message,/original provider/)
   }
   assert.deepEqual(r.calls,[])
   assert.ok(r.events.every(([site,kind])=>site==='local' && kind==='context'))
+})
+
+test('an official quota refusal survives intact when the request cannot move',async t=>{
+  for(const sse of [false,true]) {
+    const failure={error:{code:'usage_limit_reached',resets_in_seconds:120}}
+    const data=sse?frame('response.created')+frame('response.failed',{response:failure}):JSON.stringify(failure)
+    const r=await setup(t,(_,n)=>{
+      if(n>1)return success()
+      const remote=response(sse?200:429,[gzipSync(data)],sse)
+      remote.headers['content-encoding']='gzip'
+      remote.headers['retry-after']='120'
+      return remote
+    })
+    const bytes=zstdCompressSync(JSON.stringify({model:prompt.model,...linkedInputs[0]}))
+    const answer=await r.request('/responses',bytes,{'content-encoding':'zstd'})
+    assert.equal(answer.status,sse?200:429)
+    assert.equal(answer.headers.get('retry-after'),'120')
+    assert.equal(await answer.text(),data)
+    assert.deepEqual(r.calls[0].body,bytes)
+    assert.deepEqual(r.events.at(-1),['official','quota',answer.status])
+    assert.equal(r.quota.decision('alice',prompt.model)?.reason,'exhausted')
+    assert.equal((await r.request()).status,200)
+    assert.deepEqual(r.targets(),['chatgpt.com','a.test'])
+  }
+})
+
+test('inline attachments, cache markers and reference examples remain portable',async t=>{
+  const r=await setup(t)
+  r.quota.update(rate(100,40))
+  const body={model:prompt.model,metadata:{previous_response_id:'example'},input:[
+    {id:'msg_1',role:'user',content:[{type:'input_file',file_data:'data:text/plain;base64,QQ=='},
+      {type:'input_image',image_url:'https://images.test/item.png'},
+      {type:'input_text',text:JSON.stringify(linkedInputs)}]},
+    {type:'function_call_output',call_id:'c',output:JSON.stringify(linkedInputs)},
+    {type:'prompt_cache_breakpoint'}]}
+  assert.equal((await r.request('/responses',body)).status,200)
+  assert.deepEqual(r.targets(),['a.test'])
+  assert.deepEqual(JSON.parse(r.calls[0].body),body)
 })
 
 test('6% to 4% live official header switches on the next request without a poll',async t=>{
@@ -1189,6 +1270,26 @@ test('a mid-turn switch starts each provider fresh even while Codex echoes the f
   assert.deepEqual(r.targets(),['chatgpt.com','a.test','a.test','c.test','a.test','chatgpt.com','a.test'])
   assert.deepEqual(r.calls.map(c=>c.headers['x-codex-turn-state']),
     [undefined,undefined,second,undefined,second,first,undefined])
+})
+
+test('turn state follows a site binding through settings refresh, key rotation and address changes',async t=>{
+  const r=await setup(t,(_,n)=>{
+    const reply=success()
+    reply.headers['x-codex-turn-state']='state-'+n
+    return reply
+  })
+  r.config.mode='north'
+  const headers={'x-codex-turn-metadata':JSON.stringify({turn_id:'active-turn'})}
+  await (await r.request('/responses',prompt,headers)).text()
+  headers['x-codex-turn-state']='state-1'
+  const rotated={...sites[0],key:'fixture-replacement'}
+  for(const site of [{...sites[0]},rotated,{...rotated},{...rotated,baseUrl:'https://new.test/v1'}]) {
+    r.config.providers=[site]
+    await (await r.request('/responses',prompt,headers)).text()
+  }
+  assert.deepEqual(r.calls.map(c=>c.headers['x-codex-turn-state']),
+    [undefined,'state-1',undefined,'state-3',undefined])
+  assert.ok(r.calls.every(c=>JSON.parse(c.body).prompt_cache_key===prompt.prompt_cache_key))
 })
 
 test('explicit cache field errors are forwarded without changing or resending the request',async t=>{
