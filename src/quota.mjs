@@ -54,7 +54,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.1'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.11.2'}})
   })
 }
 
@@ -298,7 +298,7 @@ export class Quota {
   }
 }
 
-export function monitor(quota, executable, notify, read=readLimits, waitMs=6500) {
+export function monitor(quota, executable, notify, read=readLimits, waitMs=10000) {
   let inFlight,identity,last=0,lastUse=0,lastAuto=-Infinity,closed=false
   async function refresh() {
     if(closed)return

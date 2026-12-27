@@ -167,6 +167,30 @@ test('a healthy turn never waits for routine polling, and simultaneous cold star
   assert.equal(q.decision('acct').reason,'reserve')
 })
 
+test('automatic requests wait up to ten seconds without cancelling the quota read',async t=>{
+  t.mock.timers.enable({apis:['setTimeout']})
+  const q=new Quota(()=>5000)
+  q.configure()
+  const usage=Promise.withResolvers()
+  let reads=0,finished=false
+  const watcher=monitor(q,'unused',()=>{},()=>{reads++;return usage.promise})
+  t.after(()=>watcher.close())
+  const first=watcher.prepare('acct').then(()=>{finished=true})
+  t.mock.timers.tick(9999)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(finished,false)
+  t.mock.timers.tick(1)
+  await new Promise(resolve=>setImmediate(resolve))
+  assert.equal(finished,true)
+  await first
+  assert.equal(q.canRoute('acct'),false)
+  const retry=watcher.prepare('acct')
+  usage.resolve(sample(80,70,5000))
+  await retry
+  assert.equal(reads,1)
+  assert.equal(q.canRoute('acct'),true)
+})
+
 test('verified workspace unlocks only its own fixed route before slow usage RPC completes',
   {timeout:2500},async t=>{
   const q=new Quota(()=>5000)

@@ -83,7 +83,7 @@ To use more of your subscription quota before switching, open **Reserves and ale
 <details>
 <summary>What if a quota reading is stale, a reply has started, or no fallback key is available?</summary>
 
-- **Stale reading.** With a reserve enabled and a usable fallback key, the next inference request waits for a quota refresh. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
+- **Stale reading.** In Automatic mode with a reserve enabled and a usable fallback key, the next inference request waits up to 10 seconds for a quota refresh. Relay routes the request as soon as it confirms the quota. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
 - **Reply already underway.** Relay reads quota from official response headers and streaming events. It forwards that same request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. It does not switch providers or resend a reply that has already started streaming.
 - **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
 - **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
