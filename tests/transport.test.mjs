@@ -6,7 +6,7 @@ import http from 'node:http'
 import https from 'node:https'
 import {PassThrough} from 'node:stream'
 import {gzipSync} from 'node:zlib'
-import {desktopAgent,relayHeaders,readBody} from '../src/protocol.mjs'
+import {preparePayload,readBody} from '../src/protocol.mjs'
 import {execFileSync} from 'node:child_process'
 import {mkdtempSync,writeFileSync,readFileSync,unlinkSync,rmdirSync,existsSync} from 'node:fs'
 import {tmpdir} from 'node:os'
@@ -94,6 +94,7 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
     req.end()
   })
   assert.equal(await upgrade('/responses','Codex Desktop'),426)
+  assert.equal(await upgrade('/responses',''),426)
   assert.equal(await upgrade('/realtime','Codex Desktop',''),403)
   const closed=[]
   const official=[['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop'],
@@ -152,7 +153,8 @@ test('local HTTPS upstream receives only the incoming User-Agent or none, with i
   const ua='Codex Desktop/0.180.0 (Windows 10.0; x86_64)'
   for(const value of [ua,undefined]) {
     const source={'user-agent':value,authorization:'Bearer account-private',cookie:'secret=1'}
-    const result=await open(undefined,relayHeaders('test-site',desktopAgent(source,{},[])))
+    const {headers}=preparePayload({input:[]},source,[])
+    const result=await open(undefined,{...headers,authorization:'Bearer test-site'})
     result.stream.resume()
     await once(result.stream,'end')
   }

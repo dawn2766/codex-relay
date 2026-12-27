@@ -1,6 +1,6 @@
 // Real local Codex, temporary home and synthetic identity. No production
 // routes, conversations, provider credentials or billable inference.
-import {runClient} from './codex-client.mjs'
+import {emulateDesktop,runClient} from './codex-client.mjs'
 import {Readable} from 'node:stream'
 import {once} from 'node:events'
 import {randomBytes} from 'node:crypto'
@@ -34,7 +34,7 @@ async function send(req) {
     assert.equal(req.headers['user-agent'],originalAgent)
     for(const name of groupingHeaders) {
       assert.equal(req.headers[name],body.prompt_cache_key)
-      assert.notEqual(req.headers[name],threadId)
+      assert.equal(req.headers[name],threadId)
     }
     if(turn===4 || turn===5) {
       const first=!recovery.some(r=>r.turn===turn)
@@ -53,7 +53,7 @@ async function send(req) {
   }
   seen.push({number:turn,previous:Array.from({length:turn-1},(_,i)=>text.includes('reply-test-'+(i+1))),
     full:!body.previous_response_id && text.includes('user-test-1'),
-    independent:hostname==='chatgpt.com' || !req.headers['chatgpt-account-id'] && !body.client_metadata})
+    independent:hostname==='chatgpt.com' || !req.headers['chatgpt-account-id'] && body.client_metadata?.thread_id===threadId})
   const item={type:'message',id:'msg_'+turn,role:'assistant',content:[{type:'output_text',text:'reply-test-'+turn}]}
   const response={id:'resp_'+turn}
   const frames=[{type:'response.created',response},
@@ -62,13 +62,10 @@ async function send(req) {
   return mock(200,frames.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),'text/event-stream')
 }
 const relay=createRelay({prefix,settings:()=>cfg,quota,send})
-// The fixture CLI signs in with a dummy key, so emulate only the two desktop
-// envelope fields. Cache hints, tools and history come from the real client.
+emulateDesktop(relay)
 relay.prependListener('request',req=>{
   originalAgent=req.headers['user-agent']
   groupingHeaders=['thread-id','session-id','thread_id','session_id'].filter(name=>threadId && req.headers[name]===threadId)
-  req.headers['chatgpt-account-id']='test-account'
-  req.headers.originator='Codex Desktop'
 })
 relay.listen(0,'127.0.0.1')
 await once(relay,'listening')
@@ -88,13 +85,13 @@ try {
   console.log('Routes:',targets,'\nTranscript checks:',seen)
   assert.deepEqual(targets,['chatgpt.com','chatgpt.com','first.test','first.test','other.test','other.test','first.test','first.test','chatgpt.com'])
   assert.deepEqual(recovery.map(r=>r.turn),[4,4,5,5])
+  // Codex can assign fresh request telemetry on a retry.
+  const inference=({body:{client_metadata,...body},...rest})=>({...rest,body})
   for(let i=0;i<recovery.length;i+=2)
-    assert.ok(JSON.stringify(recovery[i])===JSON.stringify(recovery[i+1]),'retry changed the billed request')
+    assert.deepEqual(inference(recovery[i]),inference(recovery[i+1]),'retry changed the billed request')
   assert.equal(seen.length,6)
   assert.ok(seen.every(r=>r.full && r.independent && r.previous.every(Boolean)))
-  const [a,b,c,d]=paid.map(p=>p.prompt_cache_key)
-  assert.match(a,/^[a-f0-9]{64}$/)
-  assert.ok(a===b && a!==c && a===d && a!==threadId)
+  assert.ok(paid.every(p=>p.prompt_cache_key===threadId))
   for(let i=1;i<paid.length;i++) {
     const previous=paid[i-1]
     assert.ok(JSON.stringify(paid[i].input.slice(0,previous.input.length))===JSON.stringify(previous.input),'history prefix changed')

@@ -2,11 +2,13 @@ import http from 'node:http'
 import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
-import {readBody,decode,parseJSON,officialHeaders,preparePayload,relayHeaders,desktopAgent,cacheRoute,
-  publicHeaders,hasOutput,desktopRequest,auxiliaryRequest,classify,observeFrames} from './protocol.mjs'
+import {readBody,decode,parseJSON,officialHeaders,preparePayload,
+  publicHeaders,hasOutput,switchableTurn,classify,observeFrames} from './protocol.mjs'
 
 const OFFICIAL='https://chatgpt.com/backend-api/codex'
 const LIMIT=64*1024
+const MAX_RECENT_TURNS=128
+const TURN_STATE='x-codex-turn-state'
 const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
 const localError=(res,status,message)=>{
@@ -23,6 +25,16 @@ async function forward(res,remote,official) {
   if(remote.bytes){res.end(remote.bytes);return}
   res.flushHeaders()
   await pipeline(remote.stream,res)
+}
+
+// When an error body cannot be passed through, keep the provider's backoff.
+function providerError(res,remote,status,message) {
+  for(const name of ['retry-after','retry-after-ms']) {
+    const value=remote.headers[name]
+    if(value && (/^\d+$/.test(value) || (name==='retry-after' && Number.isFinite(Date.parse(value)))))
+      res.setHeader(name,value)
+  }
+  return localError(res,status,message)
 }
 
 async function* resume(head,it,pending) {
@@ -108,6 +120,31 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
   bridgePort,changed=()=>{},availability=new Availability(()=>quota.now())}) {
   if(!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix))throw new Error('bad_prefix')
   let host=''
+
+  // Codex echoes the first state of a turn even when we change destinations
+  // mid-turn. Only in that case use the new destination's own first state.
+  const turns=new Map()
+  async function sendTurn(turn,site,request) {
+    if(!turn)return send(request)
+    const states=turns.get(turn)
+    const incoming=request.headers[TURN_STATE]
+    if(states && incoming && states.get(site)!==incoming && states.values().some(value=>value===incoming)) {
+      if(states.has(site))request.headers[TURN_STATE]=states.get(site)
+      else delete request.headers[TURN_STATE]
+    }
+    const remote=await send(request)
+    const state=remote.headers[TURN_STATE]
+    if(!state || remote.status!==200)return remote
+    let current=turns.get(turn)
+    if(!current) {
+      if(turns.size>=MAX_RECENT_TURNS)turns.delete(turns.keys().next().value)
+      current=new Map()
+      turns.set(turn,current)
+    }
+    if(!current.has(site))current.set(site,state)
+    return remote
+  }
+
   function endpoint(req) {
     if(!host || req.headers.host!==host || req.headers.origin || req.headers['sec-fetch-site'] ||
       !req.url.startsWith(prefix+'/') || (bridgePort?req.socket.remoteAddress!=null:req.socket.remoteAddress!=='127.0.0.1'))return
@@ -162,14 +199,15 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report('local','login',0)
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
-    const desktop=modelRequest && desktopRequest(headers) && !auxiliaryRequest(headers)
+    const desktop=modelRequest && switchableTurn(headers)
+    const turn=desktop?.turn_id && JSON.stringify([account,desktop.thread_id ?? headers['thread-id'],desktop.turn_id])
     const auto=mode==='auto'
     // A transient TOML edit disables paid routing. Never silently redirect
     // a pinned desktop turn to the subscription while settings are unreadable.
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
       (!s.unavailable || (!desktop && s.login==='chatgpt' && !!account))
     if(!canUseOfficial(cfg))return localError(res,400,'Cannot read the Codex configuration. Check config.toml and retry.')
-    const official=(body,allowed=()=>canUseOfficial(settings()))=>send({url:OFFICIAL+suffix,
+    const official=(body,allowed=()=>canUseOfficial(settings()))=>sendTurn(turn,OFFICIAL,{url:OFFICIAL+suffix,
       method:req.method,headers:officialHeaders(headers),body,signal,allowed})
     if(!desktop)return forward(res,await official(req),true)
     const eligible=p=>p.key && p.key!==headers.authorization.slice(7) && (auto || p.id===mode)
@@ -223,23 +261,24 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       if(auto)report('local','reserve',0)
       return localError(res,400,auto?'Reserve protected. Add a working site or select official mode.':'No independent API key available.')
     }
-    return paid(res,{headers,account,signal,path,body,mode,providers,selected})
+    return paid(res,{headers,signal,path,body,cfg,selected,turn})
   }
 
-  async function paid(res,{headers,account,signal,path,body,mode,providers,selected}) {
+  async function paid(res,{headers,signal,path,body,cfg,selected,turn}) {
+    const account=headers['chatgpt-account-id']
     if(signal.aborted)return
     if(!await authorize(account)) {
       report('local','account',0)
       return localError(res,400,'Cannot verify that the desktop account is active.')
     }
+    const {mode,providers}=cfg
     const auto=mode==='auto',compact=path==='/responses/compact',model=body.model
-    let encode
-    try{encode=preparePayload(body,compact,headers,providers)}
+    let payload
+    try{payload=preparePayload(body,headers,providers)}
     catch{
       report('local','context',0)
       return localError(res,400,'Replay requires complete input without linked credentials. Use official mode.')
     }
-    const agent=desktopAgent(headers,body,providers)
     if(auto) {
       const paused=availability.paused(model,path)
       const ready=selected.filter(s=>!paused.some(p=>p.id===s.id))
@@ -255,12 +294,10 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       }
       if(!allowed())return changedRoute(res)
       const next=auto && index+1<selected.length
-      const grouping=compact?undefined:cacheRoute(prefix,site,body,headers)
-      const key=body.prompt_cache_key?grouping?.key:undefined
       let remote
       try {
-        remote=await send({url:site.baseUrl+path,method:'POST',headers:relayHeaders(site.key,agent,grouping,headers),
-          body:encode(key),signal,allowed})
+        remote=await sendTurn(turn,site.id+'@'+site.baseUrl,{url:site.baseUrl+path,method:'POST',
+          headers:{...payload.headers,authorization:'Bearer '+site.key},body:payload.body,signal,allowed})
       } catch(err) {
         if(signal.aborted)return
         if(err.code==='RELAY_ROUTE_CHANGED')return changedRoute(res)
@@ -269,32 +306,36 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
         return localError(res,502,'Upstream connection interrupted.')
       }
       const {status}=remote
-      if(status>=300 && status<400) {
+      // Pass through successful streams immediately. Only inspect rejections
+      // when deciding whether another approved site may take the request.
+      if(status<300) {
+        report(site.id,'http',status)
+        return forward(res,remote,false)
+      }
+      if(status<400) {
         remote.stream.destroy()
         report(site.id,'redirect',status)
         return localError(res,403,'Provider redirect blocked.')
       }
-      if(status>=400) {
-        const source=remote.stream
-        const bytes=await smallReply(remote)
-        const json=parseJSON(bytes)
-        const hold=next && bytes && rejection(status,json,compact)
-        if(hold && allowed())availability.mark(site,model,path,hold)
-        report(site.id,'rejected',status)
-        if(hold)continue
-        // A site's credentials and quota must not log Codex out of ChatGPT
-        // or masquerade as exhaustion of the user's subscription.
-        if(status===401 || status===407 || limitError(json,quota.now())) {
-          source.destroy()
-          return localError(res,403,'Check the selected provider’s key and balance.')
-        }
-        if(!bytes || bytes.includes(site.key)) {
-          source.destroy()
-          return localError(res,status,'Provider returned HTTP '+status+'.')
-        }
-      } else report(site.id,'http',status)
-      // No peeking at paid streams. The upstream's first event, disconnects
-      // and errors are Codex's to handle. Never cool down a route on a reset.
+      const source=remote.stream
+      const bytes=await smallReply(remote)
+      const json=parseJSON(bytes)
+      const hold=next && bytes && rejection(status,json,compact)
+      // A replaced site cannot pause its successor. The next candidate
+      // rechecks its own binding and the current mode before dispatch.
+      if(hold && allowed())availability.mark(site,model,path,hold)
+      report(site.id,'rejected',status)
+      if(hold)continue
+      // A site's credentials and quota must not log Codex out of ChatGPT
+      // or masquerade as exhaustion of the user's subscription.
+      if(status===401 || status===407 || limitError(json,quota.now())) {
+        source.destroy()
+        return providerError(res,remote,403,'Check the selected provider’s key and balance.')
+      }
+      if(!bytes || bytes.includes(site.key)) {
+        source.destroy()
+        return providerError(res,remote,status,'Provider returned HTTP '+status+'.')
+      }
       return forward(res,remote,false)
     }
   }
@@ -318,8 +359,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     if(!url || req.method!=='GET' || req.headers.upgrade?.toLowerCase()!=='websocket')return reject(404)
     // A persistent Responses stream retains remote history and cannot switch
     // providers mid-thread. Keep HTTP fallback for switchable desktop turns.
-    if(url.path==='/responses' && !auxiliaryRequest(req.headers) &&
-      !/^(?:codex_cli_rs|codex_vscode)$/i.test(req.headers.originator??''))return reject(426)
+    if(url.path==='/responses' && switchableTurn(req.headers,true))return reject(426)
     const allowed=()=>{
       const s=settings()
       return !s.external && !s.unavailable && !signedOut(s)

@@ -1,6 +1,5 @@
 import { gunzip, inflate, brotliDecompress, zstdDecompress } from 'node:zlib'
 import { promisify } from 'node:util'
-import { createHmac } from 'node:crypto'
 
 const decoders = {gzip:gunzip,deflate:inflate,br:brotliDecompress,zstd:zstdDecompress}
 const MAX_BODY = 128 * 1024 * 1024
@@ -35,142 +34,134 @@ export function parseProviders(entries) {
   })
 }
 
-// CLI, IDE and auxiliary requests never need a copy of the transcript.
-export function desktopRequest(headers) {
-  return !!headers['chatgpt-account-id'] && /^Bearer \S+$/i.test(headers.authorization || '') &&
-    /^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(headers.originator || '')
-}
-
 // Inspect only routing labels. Words in a user's prompt or tool definitions
 // must never decide which provider receives the conversation.
 const auxiliary=/(?:^|[._ -])(?:voice|audio|realtime|speech|transcriptions?|transcribe|tts|whisper|dictation|auto[._ -]?review|guardian|dots?|(?:thread|generate)?title(?:generation)?|titling|thread[._ -]?name)(?:[._ -]|$)/i
 // Predictions use ordinary chat models. Only an explicit task label identifies them.
 const auxiliaryLabel=value=>value==='composer_predictions' || auxiliary.test(value)
-function auxiliaryTurn(value) {
-  const t=typeof value==='string'?parseJSON(value):value
+function auxiliaryTurn(t) {
   return auxiliaryLabel(t?.thread_source) || auxiliaryLabel(t?.request_kind) || t?.turn_trigger==='composer_predictions'
 }
-export function auxiliaryRequest(headers) {
-  return auxiliaryLabel(headers['x-codex-subagent']) || auxiliaryTurn(headers['x-codex-turn-metadata'])
+
+// Handshakes can predate the desktop labels. An unknown origin must fall
+// back to HTTP for classification, never open a persistent official tunnel.
+export function switchableTurn(headers,upgrade=false) {
+  const origin=headers.originator || ''
+  if(upgrade) {
+    if(/^(?:codex_cli_rs|codex_vscode)$/i.test(origin))return
+  } else if(!/^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(origin) ||
+           !headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(headers.authorization || ''))return
+  const turn=parseJSON(headers['x-codex-turn-metadata'])
+  if(auxiliaryLabel(headers['x-codex-subagent']) || auxiliaryTurn(turn))return
+  return turn && typeof turn==='object' ? turn : {}
 }
+
 export function classify(body) {
   const meta=body?.client_metadata
+  const turn=meta?.['x-codex-turn-metadata']
   if (auxiliary.test(body?.model) || auxiliaryLabel(meta?.originator) || auxiliaryLabel(meta?.source) ||
-    auxiliaryTurn(meta) || auxiliaryTurn(meta?.['x-codex-turn-metadata']) || body?.audio ||
+    auxiliaryTurn(meta) || auxiliaryTurn(typeof turn==='string'?parseJSON(turn):turn) || body?.audio ||
     body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
   return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
     ? 'inference':'unknown'
 }
 
-export function officialHeaders(source) {
-  const headers = {...source}
-  for (const k of ['host','connection','transfer-encoding','upgrade','proxy-authorization',
-    'proxy-connection','keep-alive','te','trailer','expect','forwarded','x-forwarded-for']) delete headers[k]
+// Forward end-to-end headers by default, including new Codex extensions.
+function endToEnd(source) {
+  const headers={...source}
+  for(const name of ['connection','transfer-encoding','upgrade','proxy-authorization','proxy-authenticate',
+    'proxy-connection','keep-alive','te','trailer'])delete headers[name]
+  if(source.connection)for(const name of source.connection.toLowerCase().split(','))delete headers[name.trim()]
   return headers
 }
 
-// Codex normally uses the thread ID as its cache key. Keep the grouping but
-// never forward that ID. The random installation namespace survives sleep
-// and upgrades. Neither prompts nor credentials are part of the derivation.
-const groupingHeaders=['thread-id','thread_id','session-id','session_id']
-function groupingHints(body,headers) {
-  return [body.prompt_cache_key,...groupingHeaders.map(name=>headers[name])]
-}
-export function cacheRoute(namespace,site,body,headers) {
-  const hint=groupingHints(body,headers)
-    .find(s=>typeof s==='string' && s.length<=512 && s.trim())
-  if(!hint)return
-  const key=createHmac('sha256',namespace)
-    .update(JSON.stringify(['relay-cache-v1',site.id,site.baseUrl,headers['chatgpt-account-id'],body.model,hint]))
-    .digest('hex')
-  // Native Codex can repeat its cache key in routing headers. Preserve the
-  // equality, never the original ID or a conflicting / per-request value.
-  return {key,names:groupingHeaders.filter(name=>headers[name]===hint)}
+export function officialHeaders(source) {
+  const headers=endToEnd(source)
+  for(const k of ['host','expect','forwarded','x-forwarded-for'])delete headers[k]
+  return headers
 }
 
-// Carry inference options through, including new ones from a newer client.
-// Remove account, telemetry and provider-owned references at the trust boundary.
-export function relayBody(original,compact=false) {
-  if (original.previous_response_id || original.conversation || original.prompt ||
-      !(Array.isArray(original.input) || typeof original.input === 'string'))
+// The built-in provider adds internal ChatGPT message data that the native
+// Responses provider doesn't send. Keep client_metadata and the cache key intact.
+export function relayBody(original) {
+  const {account_id,identity,internal_chat_message_metadata_passthrough,...out}=original
+  if(original.previous_response_id || original.conversation || original.prompt ||
+      !(Array.isArray(out.input) || typeof out.input==='string'))
     throw new Error('incomplete_context')
-  const {client_metadata,metadata,internal_chat_message_metadata_passthrough,user,safety_identifier,
-    account_id,session_id,thread_id,installation_id,conversation_id,identity,
-    prompt_cache_key,previous_response_id,conversation,prompt,...out}=original
-  if(out.image && typeof out.image==='object' && !Array.isArray(out.image)){
-    const {identity,metadata,client_metadata,...image}=out.image
+  if(out.image && Object.hasOwn(out.image,'identity')){
+    const {identity,...image}=out.image
     out.image=image
   }
-  if(!compact)out.store=false
-  if (Array.isArray(out.input)) out.input = out.input.map(item => {
-    if (item?.type === 'item_reference') throw new Error('incomplete_context')
-    if (!item || typeof item !== 'object') return item
-    const {internal_chat_message_metadata_passthrough,client_metadata,metadata,...copy} = item
-    return copy
+  // Keep nested tool schemas and user metadata intact, even when a property
+  // has the same name as a built-in message field.
+  if(Array.isArray(out.input))out.input=out.input.map(item=>{
+    if(item?.type==='item_reference')throw new Error('incomplete_context')
+    if(!item || !Object.hasOwn(item,'internal_chat_message_metadata_passthrough'))return item
+    const {internal_chat_message_metadata_passthrough,...rest}=item
+    return rest
   })
-  // Fail closed on hosted tools carrying their own credentials. Preserve the
-  // order of messages, additional_tools, call IDs, results and compaction.
   return JSON.stringify(out, (k,v) => {
-    if (/^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|x-codex-turn-metadata|api[_-]?key|access_token|refresh_token|session_id|thread_id|account_id|installation_id)$/i.test(k)
-        && typeof v==='string' && v)throw new Error('nested_credentials')
+    if (typeof v==='string' && v &&
+        /^(?:authorization|proxy-authorization|cookie|chatgpt-account-id|api[_-]?key|access_token|refresh_token|account_id)$/i.test(k))
+      throw new Error('nested_credentials')
     if (v?.type === 'mcp' && (v.headers || v.authorization)) throw new Error('nested_credentials')
     return v
   })
 }
 
-// Serialize and check the transcript only once, even with several refusals.
-// The per-site key is the only field that can change between submissions.
-export function preparePayload(body,compact,headers,providers) {
-  const json=relayBody(body,compact)
-  const account=headers['chatgpt-account-id']
-  const secrets=[headers.authorization.slice(7),account,...providers.map(p=>p.key)]
-  if(secrets.some((s,i)=>s && (i===0 || s.length>=12) && json.includes(JSON.stringify(s).slice(1,-1))))
-    throw new Error('nested_credentials')
-  return cache=>Buffer.from(!cache || compact ? json :
-    json.slice(0,-1)+',"prompt_cache_key":'+JSON.stringify(cache)+'}')
+const providerOnly=new Set([
+  'authorization','cookie','api-key','x-api-key','openai-organization','openai-project','version',
+  'content-encoding','content-length'
+])
+
+function relayHeaders(source) {
+  const headers=officialHeaders(source)
+  // Codex sends uncompressed JSON to a native provider. The transport sets
+  // its length and each attempt uses the selected provider's API key.
+  for(const name of Object.keys(headers))
+    if(providerOnly.has(name) || /^(?:x-)?chatgpt-/.test(name))delete headers[name]
+  return headers
 }
 
-// Never reflect arbitrary metadata, keys or session identifiers in User-Agent.
-export function desktopAgent(headers,body,providers) {
-  const value=headers['user-agent']
-  if(typeof value!=='string' || !/^[\x20-\x7e]{1,512}$/.test(value) ||
-      /@|bearer|authorization|cookie|api[-_ ]?key|token|sk-|eyJ[\w-]{12}|[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}/i.test(value))return
-  const ids=[headers.authorization?.slice(7),headers['chatgpt-account-id'],...groupingHints(body,headers),
-    body.client_metadata?.thread_id,body.client_metadata?.session_id,...providers.map(p=>p.key)]
-  if(!ids.some(id=>typeof id==='string' && id && value.includes(id)))return value
-}
-
-export function relayHeaders(key,agent,route,source={}) {
-  const result={authorization:'Bearer '+key,'content-type':'application/json'}
-  if(agent)result['user-agent']=agent
-  if(desktopRequest(source))result.originator=source.originator
-  for(const name of ['accept','accept-encoding'])
-    if(source[name])result[name]=source[name]
-  // A native Responses provider gets these response-format switches too.
-  // Keep the switches separate from window, turn and installation metadata.
-  for(const name of ['x-codex-exclude','x-codex-exclude-stream-fields','x-codex-beta-features']) {
-    const value=source[name]
-    if(value?.length<=512 && /^[a-z][a-z0-9_.]*(?:, *[a-z][a-z0-9_.]*)*$/.test(value))result[name]=value
+// Prepare once even if more than one endpoint is tried.
+export function preparePayload(body,source,providers) {
+  const json=relayBody(body)
+  const headers=relayHeaders(source)
+  const account=source['chatgpt-account-id']
+  const secrets=[source.authorization.slice(7),account,...providers.map(p=>p.key)]
+  const agent=headers['user-agent']
+  if(!agent || /@|\bbearer\s|\b(?:authorization|cookie|api[-_ ]?key|token)\s*[:=]|\bsk-/i.test(agent) ||
+     secrets.some(s=>s && agent.includes(s)))delete headers['user-agent']
+  const fields=JSON.stringify(headers)
+  for(const [i,s] of secrets.entries()) {
+    if(!s || (i!==0 && s.length<12))continue
+    const value=JSON.stringify(s).slice(1,-1)
+    if(json.includes(value) || fields.includes(value))throw new Error('nested_credentials')
   }
-  const lite=source['x-openai-internal-codex-responses-lite']
-  if(lite==='true' || lite==='false')result['x-openai-internal-codex-responses-lite']=lite
-  if(route)for(const name of route.names)result[name]=route.key
-  return result
+  return {headers,body:Buffer.from(json)}
 }
 
-const hop=new Set(['transfer-encoding','connection','keep-alive','location','set-cookie',
-  'proxy-authenticate','proxy-authorization','upgrade','trailer','te'])
-const publicFields=new Set(['content-type','content-encoding','content-length','retry-after',
-  'retry-after-ms','x-request-id','request-id','date','cache-control','content-language'])
-export function publicHeaders(headers,official) {
-  const out={}
-  for(const [k,v] of Object.entries(headers))
-    if(official?!hop.has(k):publicFields.has(k))out[k]=v
-  return out
+// Keep third-party rate limits and extensions. Only actual ChatGPT quota
+// fields could overwrite the subscription meter in the desktop client.
+const subscriptionHeaders=new Set([
+  'x-codex-active-limit','x-codex-plan-type','x-codex-primary-over-secondary-limit-percent',
+  'x-codex-credits-balance','x-codex-credits-has-credits','x-codex-credits-unlimited'
+])
+for(const window of ['primary','secondary'])
+  for(const field of ['used-percent','reset-at','reset-after-seconds','window-minutes'])
+    subscriptionHeaders.add(`x-codex-${window}-${field}`)
+
+export function publicHeaders(source,official) {
+  const headers=endToEnd(source)
+  delete headers.location
+  delete headers['set-cookie']
+  if(!official)for(const name of subscriptionHeaders)delete headers[name]
+  return headers
 }
 
 export function parseJSON(bytes) {
-  try { return JSON.parse(bytes.toString('utf8')) } catch { return null }
+  if(!bytes)return null
+  try { return JSON.parse(bytes) } catch { return null }
 }
 
 // JSON and SSE gateways can report output or usage on either envelope.

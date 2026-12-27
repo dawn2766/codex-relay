@@ -4,7 +4,7 @@ import http from 'node:http'
 import {once} from 'node:events'
 import {Readable} from 'node:stream'
 import assert from 'node:assert/strict'
-import {runClient} from './codex-client.mjs'
+import {emulateDesktop,runClient} from './codex-client.mjs'
 import {createRelay} from '../src/relay.mjs'
 import {Quota} from '../src/quota.mjs'
 import {decode,readBody} from '../src/protocol.mjs'
@@ -12,12 +12,13 @@ import {decode,readBody} from '../src/protocol.mjs'
 const prefix='/12345678123456781234567812345678/codex'
 const cases=['normal','503','429','model_not_found','context_length_exceeded','before-headers','after-created','after-output']
 const frame=(type,fields)=>'event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n'
-async function exercise(mode,scenario) {
+async function exercise(mode,scenario,websockets=false) {
   const native=mode==='native'
   const calls=[]
   const quota=new Quota()
   const config={mode,providers:['first','second'].map(id=>({id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
-  let thread,original
+  let thread,upgrades=0
+  const originals=[]
   async function reply(path,headers,bytes,site) {
     const json=(status,data)=>({status,headers:{'content-type':'application/json'},
       stream:Readable.from([Buffer.from(JSON.stringify(data))])})
@@ -35,8 +36,11 @@ async function exercise(mode,scenario) {
     }
     if(scenario==='context_length_exceeded'||scenario==='model_not_found')
       return json(400,{error:{type:'invalid_request_error',code:scenario,message:'fixture error'}})
-    const item={type:'message',id:'msg_'+scenario,role:'assistant',content:[{type:'output_text',text:'fixture'}]}
-    const response={id:'resp_'+scenario}
+    // A tool result forces another HTTP request within the first turn.
+    const item=first && scenario==='normal'
+      ? {type:'function_call',id:'fc_fixture',call_id:'call_fixture',name:'unknown_fixture_tool',arguments:'{}'}
+      : {type:'message',id:'msg_'+scenario+calls.length,role:'assistant',content:[{type:'output_text',text:'fixture'}]}
+    const response={id:'resp_'+scenario+calls.length}
     const stream=Readable.from((async function*(){
       yield Buffer.from(frame('response.created',{response}))
       if(first && scenario.startsWith('after-')) {
@@ -50,7 +54,7 @@ async function exercise(mode,scenario) {
       yield Buffer.from(frame('response.output_item.done',{output_index:0,item})+
         frame('response.completed',{response:{...response,status:'completed',output:[item]}}))
     })())
-    return {status:200,headers:{'content-type':'text/event-stream'},stream}
+    return {status:200,headers:{'content-type':'text/event-stream','x-codex-turn-state':'state-'+calls.length},stream}
   }
   const server=native?http.createServer(async(req,res)=>{
     const r=await reply(req.url,req.headers,await readBody(req),'first').catch(err=>{
@@ -62,43 +66,67 @@ async function exercise(mode,scenario) {
     r.stream.on('error',()=>res.destroy()).pipe(res)
   }):createRelay({prefix,quota,settings:()=>config,send:async req=>reply(req.url,req.headers,
     Buffer.isBuffer(req.body)?req.body:await readBody(req.body),new URL(req.url).hostname.split('.')[0])})
-  if(!native)server.prependListener('request',req=>{
-    if(req.url.endsWith('/responses') && req.method==='POST' && !original) {
-      const chunks=[]
-      req.on('data',chunk=>chunks.push(chunk))
-      original={chunks,encoding:req.headers['content-encoding']}
-    }
-    req.headers['chatgpt-account-id']='fixture-account'
-    req.headers.originator='Codex Desktop'
+  if(!native)emulateDesktop(server)
+  server.prependListener('upgrade',(req,socket)=>{
+    assert.equal(req.headers.upgrade,'websocket')
+    upgrades++
+    if(native)socket.end('HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+  })
+  server.prependListener('request',req=>{
+    if(!req.url.endsWith('/responses'))return
+    assert.equal(req.method,'POST')
+    assert.equal(req.httpVersion,'1.1')
+    if(native)return
+    const chunks=[]
+    req.on('data',chunk=>chunks.push(chunk))
+    originals.push({chunks,encoding:req.headers['content-encoding']})
   })
   try {
     server.listen(0,'127.0.0.1')
     await once(server,'listening')
     const endpoint='http://127.0.0.1:'+server.address().port+prefix
-    const [result]=await runClient(endpoint,1,(_,id)=>{
+    const results=await runClient(endpoint,scenario==='normal'?2:1,(_,id)=>{
       thread=id
       if(!native && (scenario==='before-headers'||scenario.startsWith('after-'))) {
         config.mode='auto'
         quota.denied('fixture-account',quota.now()+120,'gpt-6.3-astra')
       }
-    },{native,priority:scenario==='normal'})
-    const outcome={test:scenario,...result,sites:calls.map(c=>c.site).join(',')}
+    },{native,priority:scenario==='normal',websockets})
+    const outcome={test:scenario,...results[0],sites:calls.map(c=>c.site).join(',')}
     const {body,headers}=calls[0]
-    if(!native){
+    if(scenario==='normal') {
+      assert.ok(results.every(r=>r.status==='completed'))
+      assert.equal(upgrades,native && !websockets?0:1)
+      assert.deepEqual(calls.map(c=>c.headers['x-codex-turn-state']),[undefined,'state-1',undefined])
+      for(const call of calls) {
+        assert.equal(call.body.prompt_cache_key,thread)
+        assert.equal(call.headers['thread-id'],thread)
+        assert.equal(call.headers['session-id'],thread)
+        assert.equal(call.headers['x-client-request-id'],thread)
+        assert.equal(call.headers['content-encoding'],undefined)
+        assert.equal(call.body.previous_response_id,undefined)
+        assert.ok(JSON.stringify(call.body.input).includes('user-test-1'))
+        assert.equal(call.body.client_metadata.thread_id,thread)
+        assert.equal(call.body.client_metadata['x-codex-window-id'],call.headers['x-codex-window-id'])
+        assert.equal(JSON.parse(call.headers['x-codex-turn-metadata']).thread_id,thread)
+      }
+    }
+    if(!native)for(const [i,{body,headers}] of calls.entries()) {
       assert.equal(headers.authorization,'Bearer fixture-first')
-      assert.ok(!headers.cookie && !headers['chatgpt-account-id'] && !body.client_metadata)
-      assert.notEqual(body.prompt_cache_key,thread)
+      assert.ok(!headers.cookie && !headers['chatgpt-account-id'])
+      const original=originals[i]
       const submitted=JSON.parse(await decode(Buffer.concat(original.chunks),original.encoding))
       // The client can build different tool descriptions for built-in and
       // custom providers. Only private message metadata may be removed here.
       const input=submitted.input.map(({internal_chat_message_metadata_passthrough,...item})=>item)
-      assert.ok(JSON.stringify(body.input)===JSON.stringify(input),'gateway changed the transcript or tools')
-      for(const name of ['session-id','thread-id'])if(headers[name])assert.equal(headers[name],body.prompt_cache_key)
+      assert.deepEqual(body,{...submitted,input})
     }
     return {outcome,body,headers}
   }finally{server.close();server.closeAllConnections()}
 }
 const rows=[]
+await exercise('native','normal',true)
+console.log('OK  WebSocket opt-in falls back to complete HTTP requests after 426')
 for(const name of cases)rows.push(await Promise.all([exercise('native',name),exercise('first',name)]))
 const [direct,relay]=[0,1].map(i=>({...rows[0][i],outcomes:rows.map(row=>row[i].outcome)}))
 console.table(direct.outcomes.map((d,i)=>({test:d.test,direct:d.kind??d.status,viaRelay:relay.outcomes[i].kind??relay.outcomes[i].status,
@@ -106,9 +134,13 @@ console.table(direct.outcomes.map((d,i)=>({test:d.test,direct:d.kind??d.status,v
 assert.deepEqual(direct.outcomes,relay.outcomes)
 for(const {test,status} of direct.outcomes)if(!test.includes('_'))assert.equal(status,'completed')
 assert.equal(direct.body.service_tier,'priority')
+assert.deepEqual(Object.keys(relay.body).sort(),Object.keys(direct.body).sort())
+assert.deepEqual(Object.keys(relay.body.client_metadata).sort(),Object.keys(direct.body.client_metadata).sort())
+const applicationHeaders=h=>Object.keys(h).filter(k=>!['host','content-length','connection'].includes(k)).sort()
+assert.deepEqual(applicationHeaders(relay.headers),applicationHeaders(direct.headers))
 for(const field of ['model','service_tier','instructions','tools','parallel_tool_calls','tool_choice','text','include','reasoning','store','stream'])
   assert.deepEqual(relay.body[field],direct.body[field],field+' changed')
 for(const name of ['user-agent','accept','accept-encoding','x-codex-exclude','x-codex-exclude-stream-fields',
   'x-codex-beta-features','x-openai-internal-codex-responses-lite'])
   assert.equal(relay.headers[name],direct.headers[name],name+' changed')
-console.log('OK  native and Relay match on retries, error categories, selected inference options and client identity')
+console.log('OK  native and Relay match on headers, metadata fields, turn-state replay, retries and inference options')

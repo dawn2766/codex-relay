@@ -114,7 +114,9 @@ test('paid payload never supplies its own instructions or replaces explicit infe
     service_tier:'priority',stream_options:{include_usage:true},future_inference_option:{enabled:true}}
   const actual=JSON.parse(relayBody({...prompt,...params}))
   assert.ok(!Object.hasOwn(actual,'instructions'))
-  assert.ok(!actual.metadata && !actual.client_metadata && !actual.store)
+  assert.deepEqual(actual.metadata,prompt.metadata)
+  assert.deepEqual(actual.client_metadata,prompt.client_metadata)
+  assert.equal(actual.store,prompt.store)
   for(const [k,v] of Object.entries(params))assert.deepEqual(actual[k],v)
   assert.equal(JSON.parse(relayBody({...prompt,instructions:''})).instructions,'')
 })
@@ -172,6 +174,24 @@ test('only explicit provider exhaustion can advance a 429 to another site',async
     r.quota.update(rate(100,20))
     assert.equal((await r.request()).status,advance?200:429)
     assert.deepEqual(r.targets(),advance?['a.test','c.test']:['a.test'])
+  }
+})
+
+test('site authentication or oversized errors keep retry hints without leaking the error body',async t=>{
+  for(const [code,payload,expected] of [[401,'invalid',403],[429,'a-key',429],[503,'x'.repeat(70000),503]]) {
+    const r=await setup(t,()=>{
+      const reply=response(code,{error:{message:payload}})
+      reply.headers['retry-after']='3'
+      reply.headers['retry-after-ms']='2500'
+      return reply
+    })
+    r.config.mode='north'
+    const res=await r.request()
+    assert.equal(res.status,expected)
+    assert.equal(res.headers.get('retry-after'),'3')
+    assert.equal(res.headers.get('retry-after-ms'),'2500')
+    assert.ok(!(await res.text()).includes(payload))
+    assert.deepEqual(r.targets(),['a.test'])
   }
 })
 
@@ -269,8 +289,8 @@ test('unexpected and sensitive user agents are never reflected to a third party'
   const r=await setup(t)
   r.config.mode='north'
   for(const value of ['','Codex Desktop/1 (Bearer value)','Codex Desktop/1 (chatgpt-private)',
-    'Codex Desktop/1 (private)','Codex Desktop/1 (alice)','Codex Desktop/1 (c-key)',
-    'Codex/1 (user@example.com)','Codex Desktop/1 (sk-personal)','Codex Desktop/1 ('+'a'.repeat(600)+')']) {
+    'Codex Desktop/1 (alice)','Codex Desktop/1 (c-key)',
+    'Codex/1 (user@example.com)','Codex Desktop/1 (sk-personal)']) {
     await r.request('/responses',prompt,{'user-agent':value})
     assert.equal(r.calls.at(-1).headers['user-agent'],undefined)
   }
@@ -365,7 +385,7 @@ test('enabled independent middle provider is tried before the last one, same mod
   assert.equal(JSON.parse(r.calls[1].body).model,'gpt-6.3-astra')
 })
 
-test('official 429 -> same request on north -> next eligible site, no auth/session leakage',async t=>{
+test('official 429 -> same Codex request on north -> next eligible site with its own authorization',async t=>{
   const r=await setup(t,(_req,n)=>n===1?noQuota():n===2?
     response(400,{error:{code:'model_not_found'}}):success())
   const answer=await r.request('/responses?account=private',zstdCompressSync(JSON.stringify(prompt)),{'content-encoding':'zstd'})
@@ -373,15 +393,19 @@ test('official 429 -> same request on north -> next eligible site, no auth/sessi
   assert.match(await answer.text(),/你好/)
   for (const [i,req] of r.calls.slice(1).entries()) {
     assert.equal(req.headers.authorization,'Bearer '+(i?'c':'a')+'-key')
-    assert.doesNotMatch(req.url+JSON.stringify(req.headers)+req.body.toString(),/alice|private|cookie|chatgpt-account-id/)
+    assert.doesNotMatch(req.url+JSON.stringify(req.headers)+req.body.toString(),/alice|chatgpt-private|cookie|chatgpt-account-id|internal_chat_message_metadata_passthrough/)
+    assert.equal(req.headers['thread-id'],chat['thread-id'])
+    assert.equal(req.headers['content-encoding'],undefined)
+    assert.equal(req.headers['content-length'],undefined)
     const payload=JSON.parse(req.body)
     assert.equal(payload.model,prompt.model)
-    assert.equal(payload.store,false)
+    assert.equal(payload.store,prompt.store)
+    assert.equal(payload.prompt_cache_key,prompt.prompt_cache_key)
     assert.deepEqual(payload.input.map(x=>x.type),input.map(x=>x.type))
     assert.equal(payload.input[3].call_id,'tool1')
     assert.equal(payload.input[1].content[0].text,'earlier')
   }
-  assert.equal(answer.headers.get('x-codex-turn-state'),null)
+  assert.equal(answer.headers.get('x-codex-turn-state'),'server-private')
   assert.equal(answer.headers.get('x-codex-primary-used-percent'),null)
   assert.equal(answer.headers.get('set-cookie'),null)
   assert.doesNotMatch(JSON.stringify(r.events),/private|key|alice|continue/)
@@ -892,11 +916,11 @@ test('a paid stream ending on keepalives reaches the client as-is',async t=>{
   assert.deepEqual(r.targets(),['a.test'])
 })
 
-test('a growing conversation keeps its prefix and opaque cache key across switches and worker restarts',async t=>{
+test('a growing conversation keeps its prefix and original cache key across switches and worker restarts',async t=>{
   const r=await setup(t)
   r.config.mode='north'
   const tools=[{type:'function',name:'sum',parameters:{type:'object'}}]
-  const start={...prompt,tools,instructions:'stable',prompt_cache_key:'do-not-forward'}
+  const start={...prompt,tools,instructions:'stable',prompt_cache_key:'client-key'}
   const more={...start,input:[...input,{type:'message',role:'user',content:'another turn'}]}
   await r.request('/responses',start)
   r.config.mode='studio'
@@ -905,67 +929,106 @@ test('a growing conversation keeps its prefix and opaque cache key across switch
   r.quota.update(rate(100,40))
   await r.request('/responses',zstdCompressSync(JSON.stringify(more)),{'content-encoding':'zstd'})
   const [a,b,c]=r.calls.map(call=>JSON.parse(call.body))
-  assert.match(a.prompt_cache_key,/^[0-9a-f]{64}$/)
-  assert.notEqual(a.prompt_cache_key,b.prompt_cache_key)
+  assert.equal(a.prompt_cache_key,start.prompt_cache_key)
+  assert.equal(a.prompt_cache_key,b.prompt_cache_key)
   assert.equal(a.prompt_cache_key,c.prompt_cache_key)
   assert.deepEqual(c.input.slice(0,a.input.length),a.input)
   assert.deepEqual(c.tools,a.tools)
   assert.equal(c.instructions,a.instructions)
-  assert.doesNotMatch(JSON.stringify(r.events)+r.calls.map(req=>JSON.stringify(req.headers)+req.body).join(''),/do-not-forward|private|alice|thread-id|session-id/)
+  assert.doesNotMatch(JSON.stringify(r.events),/client-key|private|alice|thread-id|session-id/)
   const restarted=await setup(t)
   restarted.config.mode='north'
   await restarted.request('/responses',more)
   assert.deepEqual(restarted.calls[0].body,r.calls[2].body)
 })
 
-test('cache grouping isolates account, model, thread and site and never invents retention or a global key',async t=>{
+test('missing fields stay absent even with a thread ID, including on compaction',async t=>{
   const r=await setup(t)
   r.config.mode='north'
-  const naked={...prompt,prompt_cache_key:undefined}
-  await r.request('/responses',naked)
-  await r.request('/responses',prompt)
-  await r.request('/responses',prompt,{'chatgpt-account-id':'bob'})
-  await r.request('/responses',{...prompt,model:'gpt-5.5'})
-  await r.request('/responses',{...prompt,prompt_cache_key:'another-thread'})
-  await r.request('/responses',naked,{'thread-id':'','session-id':''})
-  const payloads=r.calls.map(c=>JSON.parse(c.body))
-  const keys=payloads.map(p=>p.prompt_cache_key)
-  assert.equal(keys[0],undefined)
-  assert.equal(r.calls[0].headers['thread-id'],keys[1])
-  assert.equal(new Set(keys.slice(1,5)).size,4)
-  assert.equal(keys[5],undefined)
-  assert.ok(payloads.every(p=>!p.prompt_cache_options && !p.prompt_cache_retention && p.store===false))
+  for(const path of ['/responses','/responses/compact']){
+    const body={model:prompt.model,input:[],client_metadata:{thread_id:'child'}}
+    await r.request(path,body,{'thread-id':'child','session-id':'root'})
+    const req=r.calls.at(-1)
+    assert.deepEqual(JSON.parse(req.body),body)
+    assert.equal(req.headers['thread-id'],'child')
+    assert.equal(req.headers['session-id'],'root')
+    assert.equal(req.headers['x-codex-turn-state'],undefined)
+  }
 })
 
-test('grouping headers carry only the same pseudonym as the cache key and only when supplied together',async t=>{
+test('a subagent round-trips native routing headers, metadata and new API fields on both endpoints',async t=>{
+  const r=await setup(t,()=>{
+    const remote=success()
+    remote.headers['x-future-response']='extension'
+    remote.headers['x-codex-primary-extension']='future'
+    remote.headers['x-codex-secondary-reset-at']='42'
+    remote.headers.connection='Keep-Alive, X-Local-Only'
+    remote.headers['x-local-only']='not forwarded'
+    remote.headers['x-ratelimit-remaining-tokens']='12345'
+    return remote
+  })
+  const turn=JSON.stringify({turn_id:'step',thread_id:'child',session_id:'root',thread_source:'subagent'})
+  const fields={'x-codex-turn-metadata':turn,'x-codex-window-id':'child:1','x-client-request-id':'root',
+    'session-id':'root','thread-id':'child','x-codex-subagent':'worker','x-future-request':'new=value',
+    'x-codex-beta-features':'future=1, x-y','x-codex-turn-state':'server-private',
+    'user-agent':'Codex Desktop/1.0 (task-runner; Tokenizer)'}
+  const body={model:prompt.model,input:[{type:'message',role:'user',content:'text',metadata:{format:'user'}}],
+    client_metadata:{thread_id:'child',session_id:'root','x-codex-turn-metadata':turn,'x-codex-installation-id':'fixture'},
+    prompt_cache_key:'codex-key',image:{context_compression:'enabled',metadata:{label:'fixture'}},
+    prompt_cache_options:{mode:'explicit',retention:'12h'},prompt_cache_retention:'24h',store:false}
+  r.config.mode='north'
+  for(const path of ['/responses','/responses/compact']){
+    const answer=await r.request(path,body,fields)
+    assert.equal(answer.headers.get('x-codex-turn-state'),fields['x-codex-turn-state'])
+    assert.equal(answer.headers.get('x-future-response'),'extension')
+    assert.equal(answer.headers.get('x-codex-primary-extension'),'future')
+    assert.equal(answer.headers.get('x-codex-secondary-reset-at'),null)
+    assert.equal(answer.headers.get('x-local-only'),null)
+    assert.equal(answer.headers.get('x-ratelimit-remaining-tokens'),'12345')
+    await answer.text()
+    const req=r.calls.at(-1)
+    assert.deepEqual(JSON.parse(req.body),body)
+    for(const [k,v] of Object.entries(fields))assert.equal(req.headers[k],v,k)
+  }
+})
+
+test('forwarded extensions cannot carry login credentials or another site key',async t=>{
   const r=await setup(t)
   r.config.mode='north'
-  const original={...prompt,image:{context_compression:'enabled',identity:'private'},
-    prompt_cache_options:{mode:'explicit',retention:'12h'},prompt_cache_retention:'24h'}
-  await r.request('/responses',original,{'session-id':'private','x-client-request-id':'unique-id'})
-  const [native]=r.calls
-  const body=JSON.parse(native.body)
-  assert.deepEqual(body.image,{context_compression:'enabled'})
-  assert.deepEqual(body.prompt_cache_options,original.prompt_cache_options)
-  assert.equal(body.prompt_cache_retention,original.prompt_cache_retention)
-  assert.equal(native.headers['session-id'],body.prompt_cache_key)
-  assert.equal(native.headers['thread-id'],body.prompt_cache_key)
-  assert.equal(native.headers['x-client-request-id'],undefined)
-  assert.match(body.prompt_cache_key,/^[a-f0-9]{64}$/)
-  const naked={...prompt,prompt_cache_key:undefined}
-  await r.request('/responses',naked,{'thread-id':'',session_id:'private','user-agent':'Codex private'})
-  const alias=r.calls.at(-1)
-  assert.equal(alias.headers.session_id,body.prompt_cache_key)
-  assert.equal(alias.headers['user-agent'],undefined)
-  assert.equal(alias.headers['session-id'],undefined)
-  assert.equal(alias.headers['thread-id'],undefined)
-  await r.request('/responses',naked,{'thread-id':''})
-  const metadataOnly=r.calls.at(-1)
-  assert.equal(JSON.parse(metadataOnly.body).prompt_cache_key,undefined)
-  await r.request('/responses',{...naked,client_metadata:{thread_id:'private'}},{'thread-id':''})
-  assert.equal(JSON.parse(r.calls.at(-1).body).prompt_cache_key,undefined)
-  assert.equal(r.calls.at(-1).headers['thread-id'],undefined)
-  for(const req of r.calls)assert.doesNotMatch(JSON.stringify(req.headers)+req.body,/private|alice|unique-id/)
+  r.config.providers=[...sites,{id:'extra',baseUrl:'https://extra.test',key:'site-secret-fixture'}]
+  for(const secret of ['chatgpt-private','site-secret-fixture']) {
+    assert.equal((await r.request('/responses',prompt,{'x-opaque':secret})).status,400)
+    assert.equal((await r.request('/responses',{...prompt,client_metadata:{data:secret}})).status,400)
+  }
+  assert.deepEqual(r.calls,[])
+})
+
+test('a mid-turn switch starts each provider fresh even while Codex echoes the first state',async t=>{
+  const r=await setup(t,(req,n)=>{
+    const remote=success()
+    remote.headers['x-codex-turn-state']='reply-'+n
+    return remote
+  })
+  const call=async (mode,turn,state)=>{
+    r.config.mode=mode
+    const res=await r.request('/responses',prompt,{
+      'x-codex-turn-metadata':JSON.stringify({turn_id:turn}),
+      ...(state?{'x-codex-turn-state':state}:{})})
+    await res.text()
+    return res.headers.get('x-codex-turn-state')
+  }
+  const first=await call('official','turn1')
+  r.quota.configure()
+  r.quota.update(rate(96,40))
+  const second=await call('auto','turn1',first)
+  await call('auto','turn1',first)
+  await call('studio','turn1',first)
+  await call('north','turn1',first)
+  await call('official','turn1',first)
+  await call('north','turn2')
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test','a.test','c.test','a.test','chatgpt.com','a.test'])
+  assert.deepEqual(r.calls.map(c=>c.headers['x-codex-turn-state']),
+    [undefined,undefined,second,undefined,second,first,undefined])
 })
 
 test('explicit cache field errors are forwarded without changing or resending the request',async t=>{

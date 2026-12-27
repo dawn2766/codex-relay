@@ -15,13 +15,23 @@ export function fixtureEnv(dir) {
   return env
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource}={}) {
+// The fixture has no ChatGPT login. Emulate only the desktop envelope on
+// both the WebSocket handshake and the HTTP requests that follow it.
+export function emulateDesktop(server) {
+  for(const event of ['upgrade','request'])server.prependListener(event,req=>{
+    req.headers['chatgpt-account-id']='fixture-account'
+    req.headers.originator='Codex Desktop'
+  })
+}
+
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
   const modelProvider=native?'native':'openai'
   const config=native?'model_provider="native"\n[model_providers.native]\nname="Native"\nbase_url="'+url+
-    '"\nwire_api="responses"\nenv_key="RELAY_FIXTURE_API_KEY"':'openai_base_url="'+url+'"'
+    '"\nwire_api="responses"\nenv_key="RELAY_FIXTURE_API_KEY"'+(websockets?'\nsupports_websockets=true':'')
+    :'openai_base_url="'+url+'"'
   const env=fixtureEnv(dir)
   const results=[]
   let proc,threadId
