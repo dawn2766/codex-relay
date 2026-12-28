@@ -73,6 +73,7 @@ namespace CodexRelay {
       Render(direct,"direct");
       Render(new ImportDialog(catalog,new List<Site>()),"import");
       Render(new Editor(null,cfg.providers),"editor");
+      Render(new Editor(stored,cfg.providers),"edit-site");
       Render(new ReserveDialog(cfg),"reserve");
       var version=new Version(Local.Version);
       Render(new UpdateDialog(cfg,new Release{

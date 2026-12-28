@@ -37,7 +37,7 @@ namespace CodexRelay {
       action.Height=40;action.MinWidth=140;action.IsEnabled=false;
       restore=Btn("移除本机入口",Restore);
       restore.Visibility=Visibility.Collapsed;
-      Body.Children.Add(Gap(Pair(status,Row(restore,Gap(action,9))),0,15));
+      Footer(Row(restore,Gap(action,10)),status);
       Closing+=(s,e)=>{if(busy)e.Cancel=true;};
       if(demo==null) Loaded+=(s,e)=>Prepare();
       else {previous="";config=TransferFiles.NewSettings("demo","");Populate(demo);}
@@ -88,8 +88,8 @@ namespace CodexRelay {
         var panel=new StackPanel();
         string source=entry.Source();
         panel.Children.Add(Pair(check,source=="缺少密钥"?Pill(source,Red,"#FFF1E6"):Pill(source)));
-        panel.Children.Add(Gap(Txt(entry.baseUrl,13,Gray),20,5));
-        if(!entry.inline)panel.Children.Add(Gap(Txt(entry.envKey,12,Gray),20,2));
+        panel.Children.Add(Gap(Txt(entry.baseUrl,13,Gray),24,5));
+        if(!entry.inline)panel.Children.Add(Gap(Txt(entry.envKey,12,Gray),24,2));
         var card=Box(panel,White,12);
         sites.Children.Add(Gap(card,0,8));
         choices.Add(Tuple.Create(entry,check));
@@ -131,7 +131,7 @@ namespace CodexRelay {
       ImportDialog.Apply(plan.providers,SelectedSites().ToList());
       plan.alwaysOn=follow.IsChecked!=true;
       if(previous=="" && !direct)plan.mode=automatic.IsChecked==true?"auto":"official";
-      busy=true;Body.IsEnabled=false;status.Text="正在检查本机入口…";
+      busy=true;Surface.IsEnabled=false;status.Text="正在检查本机入口…";
       try {
         await Task.Run(()=>TransferFiles.Install(payload,plan,previous,direct:direct));
         TransferFiles.OpenPanel();
@@ -139,7 +139,7 @@ namespace CodexRelay {
       }catch(Exception ex) {
         status.Text="安装未完成";
         Warn(ex is IOException?ex.Message:"请检查安装目录权限，并关闭旧版面板后重试。");
-      }finally{busy=false;Body.IsEnabled=true;}
+      }finally{busy=false;Surface.IsEnabled=true;}
     }
     // Noninteractive updates never add a previously unapproved site.
     static int Upgrade() {

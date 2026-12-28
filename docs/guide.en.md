@@ -43,13 +43,14 @@ Click **Import from Codex** and confirm the link. After changing the variable's 
 </details>
 
 <details>
-<summary>Installer and settings screenshots</summary>
+<summary>Installer, endpoint editor, and reserve settings</summary>
 
 <p align="center"><img src="../assets/setup.png" width="550" alt="Reviewing individual fallback endpoints during installation"></p>
 <p align="center"><img src="../assets/direct.png" width="565" alt="Direct mode showing the default Codex provider, gateway status, and the key source for each fallback endpoint"></p>
 <p align="center"><img src="../assets/reserve.png" width="460" alt="Separate reserve thresholds for the two quota windows"></p>
 <p align="center"><img src="../assets/import.png" width="490" alt="Choosing which Codex providers to link"></p>
 <p align="center"><img src="../assets/editor.png" width="490" alt="Adding a Responses API-compatible endpoint"></p>
+<p align="center"><img src="../assets/edit-site.png" width="490" alt="Editing a saved endpoint with Remove on the left and Cancel and Save on the right"></p>
 
 </details>
 
@@ -114,6 +115,7 @@ The upper-right corner of the panel shows the active mode. **Latest inference** 
 - **Refresh manually.** Click **Refresh** (刷新) on the quota card or **Refresh quota and keys** (刷新额度与密钥) in the tray menu to check immediately and reload keys. Relay shares a query already in progress. On success, the panel shows **Updated** (已更新) and the reading time. If the refresh fails, check your ChatGPT sign-in and network, then click **Retry** (重试).
 - **Fixed endpoint.** Click the button to expand the list. Check the name and domain before choosing an endpoint. To collapse the list, click the button again, press `Esc`, or click elsewhere in the panel. Opening or closing the list, or selecting the same endpoint again, does not change routing.
 - **Fallback order.** Drag the six-dot handle to the left of an endpoint, or focus the handle with the keyboard and press `Alt + ↑ / ↓`. Dropping it in its original position does not save a change.
+- **Disable or remove an endpoint.** Click the pencil next to the endpoint. To disable it temporarily, clear **Enable this endpoint** (启用此站点) and save. To remove it, choose **Remove endpoint** (移除站点) at the bottom left and check the name before confirming. Relay deletes the endpoint and its locally saved key. Your Codex configuration and environment variables stay intact. Disabling or removing the fixed endpoint switches Relay to **Official only**.
 - **Notification frequency.** During a single run, each window triggers one alert while its quota stays below the reserve. Relay alerts again if quota recovers and then drops back to the threshold. Confirmed exhaustion triggers a separate alert. Windows notification permissions and Do Not Disturb can suppress pop-ups.
 
 </details>

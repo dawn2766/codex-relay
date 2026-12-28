@@ -48,10 +48,56 @@ namespace CodexRelay {
           "title buttons and editor stay interactive");
       } finally {panel.Close();}
     }
+    static IEnumerable<T> Find<T>(DependencyObject root) where T:DependencyObject {
+      foreach(var child in LogicalTreeHelper.GetChildren(root).OfType<DependencyObject>()) {
+        if(child is T)yield return (T)child;
+        else foreach(var item in Find<T>(child))yield return item;
+      }
+    }
+    static void CheckForms() {
+      var site=new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true};
+      var sites=new List<Site>{site};
+      foreach(var old in new[]{site,null}) {
+        var editor=new Editor(old,sites,old!=null);
+        try {
+          var root=(FrameworkElement)editor.Content;
+          var size=new Size(editor.Width,330);
+          root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
+          var buttons=Find<Button>(root).ToList();
+          Func<string,Button> button=name=>buttons.SingleOrDefault(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
+          var save=button("保存站点");
+          var remove=button("移除站点");
+          var scroll=Find<ScrollViewer>(root).Single();
+          var pos=save.TranslatePoint(new Point(),root);
+          scroll.ScrollToEnd();root.UpdateLayout();
+          Check(scroll.VerticalOffset>0 && pos==save.TranslatePoint(new Point(),root) &&
+            pos.Y+save.ActualHeight<=size.Height && pos.X>size.Width*.7,"save stays visible as the editor scrolls");
+          if(old==null)Check(remove==null,"adding a site has no removal target");
+          else {
+            var start=remove.TranslatePoint(new Point(),root);
+            Check(start.X<35 && start.Y==pos.Y && remove.ActualWidth>0 && remove.ActualWidth<=120,
+              "remove site is a compact left action");
+            var hit=VisualTreeHelper.HitTest(root,new Point(size.Width/2,pos.Y+save.ActualHeight/2));
+            Check(hit!=null && !buttons.Any(b=>b==hit.VisualHit || b.IsAncestorOf(hit.VisualHit)),
+              "space between removal and save actions does not trigger a button");
+          }
+        } finally {editor.Close();}
+      }
+      var dialog=new ImportDialog(new Discovery{sites=sites},new List<Site>());
+      try {
+        var option=Find<CheckBox>(dialog).Single();
+        var apply=Find<Button>(dialog).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="关联所选站点");
+        foreach(bool on in new[]{false,true,false}) {
+          option.IsChecked=on;
+          Check(apply.IsEnabled==on,"import action follows selection: "+on);
+        }
+      } finally {dialog.Close();}
+    }
     [STAThread] static int Main() {
       try {
         CheckCaption(false);
         CheckCaption(true);
+        CheckForms();
         const string endpoint="https://north.example.org/v1";
         var original=new Site{baseUrl=endpoint};
         original.Protect("fixture");

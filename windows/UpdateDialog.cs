@@ -37,9 +37,7 @@ namespace CodexRelay {
       },"Transparent",Teal,"external");
       page.Padding=new Thickness(4,0,0,0);
       Body.Children.Add(Gap(Pair(automatic,page),1,10));
-      Body.Children.Add(Gap(Separator(),0,9,0,14));
-      actions.HorizontalAlignment=HorizontalAlignment.Right;
-      Body.Children.Add(actions);
+      Footer(actions);
       Closing+=(s,e)=>{
         cancel.Cancel();
         if(installing)e.Cancel=true;
@@ -62,8 +60,8 @@ namespace CodexRelay {
     void State(string heading,string description,string secondary,string primary=null,Action click=null) {
       title.Text=heading;subtitle.Text=description;
       details.Children.Clear();actions.Children.Clear();
-      actions.Children.Add(Btn(secondary,Close));
-      if(primary!=null)actions.Children.Add(Gap(Btn(primary,click,Teal,White),9));
+      actions.Children.Add(BackButton(secondary));
+      if(primary!=null)actions.Children.Add(Gap(Btn(primary,click,Teal,White),10));
     }
     void Failure(string message) {
       State("暂时无法更新","当前版本  v"+Local.Version,"关闭","重新检查",CheckNow);

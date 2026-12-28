@@ -1,41 +1,124 @@
 <div align="center">
-  <img src="assets/relay.png" width="76" alt="Codex Relay">
-  <h1>Codex Relay</h1>
-  <p><strong>简体中文</strong> · <a href="README.en.md">English</a></p>
-  <p>Codex 还在跑任务，订阅额度只剩 5%。要守着电脑切 API 吗？</p>
-  <p><strong>不用退出 ChatGPT 订阅账号。第三方 API 自动接手，额度恢复后自动切回订阅。</strong></p>
+  <h1><img src="assets/relay.png" width="48" align="absmiddle" alt=""> Codex Relay</h1>
+  <p>
+    <strong>让 Windows 版 Codex 优先使用 ChatGPT 订阅，额度不足时自动切到备用 API。</strong><br>
+    保留 ChatGPT 登录，在原对话里继续工作。额度恢复后，Relay 自动切回订阅。
+  </p>
   <p>
     <a href="https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe"><strong>下载 Windows x64 安装包</strong></a> ·
-    <a href="https://github.com/dawn2766/codex-relay/releases/latest">版本与校验文件</a> ·
-    <a href="docs/guide.md">使用指南</a>
+    <a href="docs/guide.md">使用指南</a> ·
+    <a href="https://github.com/dawn2766/codex-relay/releases">更新日志</a> ·
+    <a href="https://github.com/dawn2766/codex-relay/issues">反馈问题</a> ·
+    <a href="README.en.md">English</a>
+  </p>
+  <p>
+    <a href="https://github.com/dawn2766/codex-relay/releases/latest"><img src="https://img.shields.io/github/v/release/dawn2766/codex-relay?label=Release&amp;logo=github&amp;labelColor=15273B&amp;color=007B70" alt="最新正式版"></a>
+    <a href="#快速开始"><img src="https://img.shields.io/badge/Windows-x64-1675B9?labelColor=15273B" alt="Windows x64"></a>
+    <a href="docs/guide.md#下载与安装"><img src="https://img.shields.io/badge/API-Responses-B65A20?labelColor=15273B" alt="Responses API"></a>
+  </p>
+  <img src="assets/overview.png" alt="自动选择示例。5 小时额度剩 12% 时使用订阅，降至 5% 时切到备用站点 North，重置后切回订阅。面板底部显示最近一次推理由 North 处理。">
+  <p><sub>North 为示例。请自备 API 和密钥，第三方单独计费。</sub></p>
+  <p>
+    <a href="#快速开始">快速开始</a> ·
+    <a href="#自动切换">自动切换</a> ·
+    <a href="#三种推理模式">推理模式</a> ·
+    <a href="#常见问题">FAQ</a> ·
+    <a href="#反馈与贡献">贡献</a>
   </p>
 </div>
 
-Relay 只把本地对话的模型请求交给第三方 API。你可以在原对话里继续工作，照常使用**云端同步、跨设备协同、Dot 和 Codex 订阅专属插件**。第三方 API 和模型支持时，**GPT 联网搜索**也能继续用。
-
-## 有了 CC Switch，为什么还选 Codex Relay？
-
-两者都能[保留 ChatGPT 登录](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/guides/codex-official-auth-preservation-guide-zh.md)。如果你想**优先用订阅，只在额度不足时按量付费**，Relay 能帮你省掉两次手动切换。
-
-| 工具与模式 | 5 小时额度降到 5% | 额度恢复后 |
-| --- | --- | --- |
-| **Codex Relay** · 自动选择 | **自动切到第三方 API** | **自动切回订阅** |
-| [CC Switch v4.0.62](https://github.com/farion1231/cc-switch/blob/v4.0.62/README_ZH.md) · 官方账号路由 | 默认[暂停官方请求](https://github.com/farion1231/cc-switch/blob/v4.0.62/src-tauri/src/proxy/codex_quota_protection.rs#L50)，需手动切到 API | 若已切到 API，需手动切回订阅 |
-
-CC Switch 更适合统一管理 Claude Code、Codex、Gemini CLI 等工具。它支持[供应商故障转移](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/user-manual/zh/4-proxy/4.3-failover.md#L14-L22)，但官方账号不参与轮换。
-
 ## 快速开始
 
-1. 在 Windows 版 Codex 中用 ChatGPT 登录，默认模型服务商选 **OpenAI**。
-2. 运行安装包，保留「自动选择」，点击「安装并接入」。在 Relay 中添加支持 Responses API 和当前模型的站点，填入独立 API Key。
-3. 新建本地对话，发一条消息。点击托盘图标，在「最近推理」里查看用的是订阅还是 API。
+[Windows x64 安装包](https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe)自带运行时，无需另装 Node.js。当前版本未签名，可在[发布页](https://github.com/dawn2766/codex-relay/releases/latest)下载 SHA-256 校验文件。
 
-Relay 默认在 **5 小时额度剩 5%** 或 **每周额度剩 2%** 时[提前切换](docs/guide.md#自动切换规则)。官方确认额度耗尽时也会尝试切换。如果 Codex 已禁用发送，Relay 无法解锁输入框。
+> [!IMPORTANT]
+> **只启用你信任的站点。** 第三方 API 可能收到完整对话、代码、附件和工具结果，Relay 不会对这些内容脱敏。自动换站时，多家服务商可能收到相同内容。处理敏感项目时，请让整段对话保持「仅官方」。[了解数据与隐私](docs/guide.md#数据与隐私)
 
-> **第三方 API 单独计费。** 站点可能收到完整对话、代码、附件和工具结果。Relay 不对这些内容脱敏。请只添加可信站点，处理敏感项目时选「仅官方」。[了解数据与隐私](docs/guide.md#数据与隐私)
+1. **登录 Codex。** 在 Windows 版 Codex 中用 ChatGPT 登录，在「设置 → 模型服务商」中选择 **OpenAI**。
+2. **接入 Relay。** 运行安装包，保留「自动选择」和「跟随 Codex」，点击「安装并接入」。
+3. **添加备用 API。** 从系统托盘打开 Relay，点击「添加」，填写站点 ID、HTTPS 根地址和独立 API Key。站点须支持 **Responses API** 和当前模型。已有配置可点「从 Codex 导入」。
+4. **确认接入。** 在 Codex 新建本地对话并发一条消息。打开 Relay 核对「最近推理」的时间和站点。额度充足时应显示「官方」。
+
+建议在订阅额度耗尽前接入。如果 Codex 已禁用发送，Relay 收不到请求，也无法解锁输入框。
+
+<details>
+<summary>查看安装和站点配置示例</summary>
+
+假设站点 ID 是 `North`，根地址可填 `https://north.example.com/v1`，无需加 `/responses`。请换成服务商提供的实际地址。环境变量名和独立 API Key 只填一项。[查看导入步骤与配置示例](docs/guide.md#下载与安装)
 
 <p align="center">
-  <img src="assets/dashboard.png" width="480" alt="Relay 面板显示两档订阅额度、推理方式、备用站点和最近一次推理的去向">
+  <img src="assets/setup.png" width="46%" alt="安装时核对备用站点的域名、初始模式和跟随设置">
+  <img src="assets/editor.png" width="50%" alt="填写站点 ID 和 HTTPS 根地址，选择环境变量或独立 API Key">
 </p>
 
-<sub>当前安装包未签名。Codex Relay 是独立社区项目，与 OpenAI 无隶属关系。</sub>
+</details>
+
+## 自动切换
+
+假设 Codex 刚跑完测试，5 小时额度降到 **5%**。接下来分析失败日志时，Relay 会把请求交给你配置的备用 API。两项额度都恢复后，下一次请求自动回到订阅，无需重启 Codex 或更换服务商。
+
+| 订阅状态（默认预留值） | 「自动选择」下的下一次请求 |
+| --- | --- |
+| 5 小时和每周额度都高于预留值，订阅可用 | 优先使用 ChatGPT 订阅 |
+| 5 小时剩余 **≤ 5%** 或每周剩余 **≤ 2%** | 按优先级尝试可用的备用站点 |
+| 5 小时额度已重置，每周仍只剩 **2%** | 继续使用备用 API，直到两项都恢复 |
+
+在「预留与提醒」中可以分别调整两项预留值。设为 **0** 会关闭该项的提前切换。如果 OpenAI 明确返回额度耗尽，Relay 仍会尝试备用 API。
+
+**普通限流或网络故障不会触发付费切换。** 已开始输出的回复不会中途换站。[完整切换规则](docs/guide.md#自动切换规则)
+
+## 三种推理模式
+
+从托盘切换模式，下一次请求生效。拖动站点左侧的六点手柄可调整优先级。换站时模型名保持不变。
+
+| 你想做什么 | 选择模式 | 请求去向 |
+| --- | --- | --- |
+| 平时用订阅，额度紧张时再付费 | **自动选择** | 在订阅和备用 API 之间自动切换 |
+| 处理不能发给第三方的代码 | **仅官方** | 只发给 OpenAI，即使订阅额度耗尽也不会换站 |
+| 给其他任务留出订阅额度 | **固定站点** | 只发给指定 API，失败时也不会尝试其他站点 |
+
+<p align="center">
+  <img src="assets/dashboard.png" width="47%" alt="在面板上切换推理模式、拖动备用站点排序、查看最近推理">
+  <img src="assets/reserve.png" width="49%" alt="分别调整 5 小时和每周预留值，设置通知和无可用密钥时的行为">
+</p>
+
+## 常见问题
+
+<details>
+<summary><strong>使用 API 时，云端同步、Dot 和插件还能用吗？</strong></summary>
+
+Relay 只切换能识别的 Windows 版 Codex 本地对话推理和上下文压缩请求。云端同步、跨设备协同、Dot 和订阅专属插件仍使用原账号权限，受工作区设置和官方服务限制。GPT 联网搜索还需要第三方 API 和模型支持。CLI、IDE 和 Codex Cloud 托管任务无法借用这些备用密钥。
+
+</details>
+
+<details>
+<summary><strong>为什么原对话没有切到备用 API？</strong></summary>
+
+先看「最近推理」的时间。接入前已打开的对话可能仍在直连。等 Relay 就绪后，新建本地对话试一下。如果请求只带原站的文件或会话 ID，Relay 无法自动换站，请选择保存原数据的站点。
+
+没有可用密钥时，默认继续使用订阅。也可以在「预留与提醒」里选择暂停推理。[排查连接和额度问题](docs/guide.md#使用边界与排查)
+
+</details>
+
+<details>
+<summary><strong>已经在用 CC Switch，该怎么选？</strong></summary>
+
+[CC Switch v4.0.62](https://github.com/farion1231/cc-switch/blob/v4.0.62/README_ZH.md) 可以统一管理多个编程工具，也能[保留 ChatGPT 登录](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/guides/codex-official-auth-preservation-guide-zh.md)。它的[官方额度保护](https://github.com/farion1231/cc-switch/blob/v4.0.62/src-tauri/src/proxy/codex_quota_protection.rs#L50)会暂停新的官方请求，官方账号不参与[供应商故障转移](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/user-manual/zh/4-proxy/4.3-failover.md#L14-L22)。
+
+如果希望按订阅余量自动切到 API、恢复后再切回，选择 Relay 的「自动选择」。接入前请先关闭其他工具的 Codex 路由，避免同时修改模型入口。
+
+</details>
+
+<details>
+<summary><strong>怎么更新或恢复 Codex 直连？</strong></summary>
+
+在面板点击「检查更新」，确认下载后，Relay 会等连接空闲再安装。要长期恢复直连，重新运行安装包并选择「移除本机入口」，站点和密钥会保留。[更新与卸载](docs/guide.md#更新与卸载)
+
+</details>
+
+## 反馈与贡献
+
+- [提交问题或建议](https://github.com/dawn2766/codex-relay/issues)时，请附上 Relay 和 Codex 版本、推理模式及复现步骤。请隐去密钥、账号标识和私有代码。
+- [从源码构建与验证](docs/guide.md#从源码构建与验证)涵盖 Windows 安装包、界面和客户端测试。可以从[额度判断](src/quota.mjs)、[请求路由](src/relay.mjs)或[托盘面板](windows/Dashboard.cs)开始阅读代码。
+
+<sub>Codex Relay 是独立社区项目，与 OpenAI 无隶属关系。</sub>

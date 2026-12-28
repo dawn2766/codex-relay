@@ -59,6 +59,8 @@ namespace CodexRelay {
       {"update","M3,11 A9,9 0 0 1 19.8,7.5 L21,10 M21,4 L21,10 15,10 M21,13 A9,9 0 0 1 4.2,16.5 L3,14 M3,20 L3,14 9,14"},
       {"external","M14,4 L20,4 20,10 M20,4 L10,14 M10,5 L5,5 Q4,5 4,6 L4,19 Q4,20 5,20 L18,20 Q19,20 19,19 L19,14"},
       {"edit","M4,20 L9,19 21,7 17,3 5,15 Z M14,6 L18,10"},
+      {"trash","M3,6 H21 M9,6 V3 H15 V6 M5,6 L6,21 H18 L19,6 M10,10 V17 M14,10 V17"},
+      {"key","M14,14 A6,6 0 1 0 10,10 L3,17 V21 H7 V18 H10 Z M16,8 H16.1"},
       {"auto","M4,8 L19,8 15,4 M20,16 L5,16 9,20"},
       {"shield","M12,3 L20,6 20,11 Q19,18 12,21 Q5,18 4,11 L4,6 Z M9,12 L11,14 15,10"},
       {"pin","M8,4 L16,4 15,11 19,15 5,15 9,11 Z M12,15 L12,21"},
@@ -69,6 +71,7 @@ namespace CodexRelay {
       {"gear","M4,7 L8,7 M12,7 L20,7 M4,17 L13,17 M17,17 L20,17 M12,7 A2,2 0 1 1 8,7 A2,2 0 1 1 12,7 M17,17 A2,2 0 1 1 13,17 A2,2 0 1 1 17,17"}
     };
     public readonly StackPanel Body=new StackPanel();
+    protected readonly DockPanel Surface=new DockPanel{Background=B(Pale)};
     protected readonly ScrollViewer Scroller;
     protected virtual bool CancelGesture(){return false;}
     public readonly Grid Header;
@@ -108,14 +111,13 @@ namespace CodexRelay {
       // Keep header buttons as ordinary WPF controls.
       WindowChrome.SetIsHitTestVisibleInChrome(Tools,true);
       Header.SizeChanged+=(s,e)=>chrome.CaptionHeight=Header.Margin.Top+e.NewSize.Height+Header.Margin.Bottom;
-      var dock=new DockPanel{Background=B(Pale)};
       DockPanel.SetDock(Header,Dock.Top);
-      dock.Children.Add(Header);
+      Surface.Children.Add(Header);
       Gap(Body,22,0,22,17);
       Scroller=new ScrollViewer{Content=Body,VerticalScrollBarVisibility=ScrollBarVisibility.Auto,
             HorizontalScrollBarVisibility=ScrollBarVisibility.Disabled,Focusable=false};
-      dock.Children.Add(Scroller);
-      Content=dock;
+      Surface.Children.Add(Scroller);
+      Content=Surface;
       PreviewKeyDown+=(s,e)=>{if(e.Key==Key.Escape){e.Handled=true;if(!CancelGesture())Close();}};
       SourceInitialized+=(s,e)=>{
         var hwnd=new WindowInteropHelper(this).Handle;
@@ -183,11 +185,58 @@ namespace CodexRelay {
       return b;
     }
     public static Border Separator() {return new Border{Height=1,Background=B(Soft)};}
+    // Dock below the scroll area. Only the button itself should be clickable
+    // in the flexible column between the two groups of actions.
+    protected void Footer(FrameworkElement actions,FrameworkElement left=null) {
+      actions.HorizontalAlignment=HorizontalAlignment.Right;
+      if(left!=null)left.HorizontalAlignment=HorizontalAlignment.Left;
+      var bar=new Border{Background=B(White),BorderBrush=B(Soft),BorderThickness=new Thickness(0,1,0,0),
+        Padding=new Thickness(22,13,22,14),Child=left==null?actions:Pair(left,actions)};
+      DockPanel.SetDock(bar,Dock.Bottom);
+      Surface.Children.Insert(Surface.Children.IndexOf(Scroller),bar);
+      // DockPanel lays out its fill child last. Tab through the form first.
+      KeyboardNavigation.SetTabNavigation(Scroller,KeyboardNavigationMode.Local);
+      KeyboardNavigation.SetTabIndex(Scroller,0);
+    }
+    protected Button BackButton(string label) {
+      var back=Btn(label,Close);
+      back.MinWidth=72;
+      return back;
+    }
+    protected void FormActions(Button submit,Button left=null,string cancel="取消") {
+      submit.MinWidth=88;
+      Footer(Row(BackButton(cancel),Gap(submit,10)),left);
+    }
     public static CheckBox Check(string label,bool value) {
-      return new CheckBox{Content=Txt(label,13,Ink,true),IsChecked=value,VerticalContentAlignment=VerticalAlignment.Center,
+      var text=Txt(label,13,Ink,true);
+      text.TextWrapping=TextWrapping.Wrap;
+      var check=new CheckBox{Template=Inputs.Check,Content=text,IsChecked=value,HorizontalAlignment=HorizontalAlignment.Left,
         VerticalAlignment=VerticalAlignment.Center,Cursor=Cursors.Hand};
+      System.Windows.Automation.AutomationProperties.SetName(check,label);
+      return check;
     }
     static class Inputs {
+      public static readonly ControlTemplate Check=(ControlTemplate)XamlReader.Parse(@"
+        <ControlTemplate TargetType='CheckBox' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
+                         xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
+          <DockPanel Background='Transparent'>
+            <Border x:Name='box' Width='16' Height='16' Margin='0,0,8,0' CornerRadius='4'
+                    Background='White' BorderBrush='#91A3B5' BorderThickness='1'>
+              <Path x:Name='tick' Data='M2.6,7 L5.8,10.1 11.5,4' Stroke='White' Visibility='Hidden'
+                    StrokeThickness='1.9' StrokeStartLineCap='Round' StrokeEndLineCap='Round' StrokeLineJoin='Round'/>
+            </Border>
+            <ContentPresenter VerticalAlignment='Center'/>
+          </DockPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property='IsChecked' Value='True'>
+              <Setter TargetName='box' Property='Background' Value='#007B70'/>
+              <Setter TargetName='box' Property='BorderBrush' Value='#007B70'/>
+              <Setter TargetName='tick' Property='Visibility' Value='Visible'/>
+            </Trigger>
+            <Trigger Property='IsMouseOver' Value='True'><Setter TargetName='box' Property='BorderBrush' Value='#00534B'/></Trigger>
+            <Trigger Property='IsEnabled' Value='False'><Setter Property='Opacity' Value='0.55'/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>");
       public static readonly ControlTemplate Template=(ControlTemplate)XamlReader.Parse(@"
         <ControlTemplate TargetType='Control' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
                          xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>
@@ -210,10 +259,6 @@ namespace CodexRelay {
       return field;
     }
     public void Warn(string message) {MessageBox.Show(this,message,"Codex Relay",MessageBoxButton.OK,MessageBoxImage.Warning);}
-    protected void Section(string label,Control field) {
-      System.Windows.Automation.AutomationProperties.SetName(field,label);
-      Body.Children.Add(Gap(Txt(label,13,Ink,true),0,13,0,6));Body.Children.Add(field);
-    }
     public static void Modal(Ui owner,Ui child) {
       child.Owner=owner;child.WindowStartupLocation=WindowStartupLocation.CenterOwner;
       child.ShowInTaskbar=false;child.ShowDialog();

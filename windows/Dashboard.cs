@@ -448,8 +448,9 @@ namespace CodexRelay {
         if(pending)live="等待切换确认";
         bool ready=state.ready && !pending && routes.IsEnabled;
         status.Text="●  "+live;status.ToolTip=live;
-        status.Foreground=B(issue?Red:ready?Teal:Gray);
-        indicator.Background=B(issue?"#FFF1E6":ready?"#E9F8F4":Pale);
+        bool fallback=ready && cfg.mode=="auto" && switched;
+        status.Foreground=B(issue?Red:fallback?"#935109":ready?Teal:Gray);
+        indicator.Background=B(issue?"#FFF1E6":fallback?"#FFF1DF":ready?"#E9F8F4":Pale);
       }
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:

@@ -1,41 +1,124 @@
 <div align="center">
-  <img src="assets/relay.png" width="76" alt="Codex Relay">
-  <h1>Codex Relay</h1>
-  <p><a href="README.md">简体中文</a> · <strong>English</strong></p>
-  <p>Codex is still working, but you only have 5% of your subscription quota left. Do you have to stay at your desk to switch to an API?</p>
-  <p><strong>Stay signed in to ChatGPT. A third-party API takes over automatically, and Relay switches back when your subscription quota recovers.</strong></p>
+  <h1><img src="assets/relay.png" width="48" align="absmiddle" alt=""> Codex Relay</h1>
   <p>
-    <a href="https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe"><strong>Download the Windows x64 installer</strong></a> ·
-    <a href="https://github.com/dawn2766/codex-relay/releases/latest">Releases and checksums</a> ·
-    <a href="docs/guide.en.md">User guide</a>
+    <strong>Relay switches Codex for Windows to your API when ChatGPT quota runs low.</strong><br>
+    Stay signed in and keep the same chat. Relay switches back automatically when quota recovers.
+  </p>
+  <p>
+    <a href="https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe"><strong>Download for Windows x64</strong></a> ·
+    <a href="docs/guide.en.md">User&nbsp;guide</a> ·
+    <a href="https://github.com/dawn2766/codex-relay/releases">Releases</a> ·
+    <a href="https://github.com/dawn2766/codex-relay/issues">Issues</a> ·
+    <a href="README.md">简体中文</a>
+  </p>
+  <p>
+    <a href="https://github.com/dawn2766/codex-relay/releases/latest"><img src="https://img.shields.io/github/v/release/dawn2766/codex-relay?label=Release&amp;logo=github&amp;labelColor=15273B&amp;color=007B70" alt="Latest stable release"></a>
+    <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-x64-1675B9?labelColor=15273B" alt="Windows x64"></a>
+    <a href="docs/guide.en.md#download-and-install"><img src="https://img.shields.io/badge/API-Responses-B65A20?labelColor=15273B" alt="Responses API"></a>
+  </p>
+  <img src="assets/overview.en.png" alt="Relay uses the subscription at 12% remaining, switches to North at 5%, then returns to the subscription after the five-hour reset. The dashboard shows North handled the latest request.">
+  <p><sub>North is an example. Bring your own endpoint and API key. The provider bills API usage separately.</sub></p>
+  <p>
+    <a href="#quick-start">Quick&nbsp;start</a> ·
+    <a href="#automatic-switching">Switching</a> ·
+    <a href="#inference-modes">Modes</a> ·
+    <a href="#faq">FAQ</a> ·
+    <a href="#feedback-and-contributions">Contribute</a>
   </p>
 </div>
 
-Relay forwards only model requests from local conversations to the third-party API. You can keep working in the same conversation and continue using **cloud sync, cross-device collaboration, Dot, and plugins exclusive to Codex subscribers**. **GPT web search** also remains available if the third-party API and model support it.
-
-## Why use Codex Relay instead of CC Switch?
-
-Both tools can [keep you signed in to ChatGPT](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/guides/codex-official-auth-preservation-guide-zh.md). If you want to **use your subscription first and pay per request only when quota runs low**, Relay saves you two manual switches.
-
-| Tool and mode | When five-hour quota drops to 5% | After quota recovers |
-| --- | --- | --- |
-| **Codex Relay** · Automatic | **Switches to a third-party API automatically** | **Switches back to the subscription automatically** |
-| [CC Switch v4.0.62](https://github.com/farion1231/cc-switch/blob/v4.0.62/README_ZH.md) · Official account routing | [Pauses official requests](https://github.com/farion1231/cc-switch/blob/v4.0.62/src-tauri/src/proxy/codex_quota_protection.rs#L50) by default; you switch to an API manually | If you switched to an API, you must switch back manually |
-
-CC Switch is a better fit for managing several tools together, such as Claude Code, Codex, and Gemini CLI. It supports [provider failover](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/user-manual/zh/4-proxy/4.3-failover.md#L14-L22), but official accounts do not take part in that rotation.
-
 ## Quick start
 
-1. Sign in to Codex for Windows with ChatGPT and choose **OpenAI** as the default model provider.
-2. Run the installer, leave **Automatic** (自动选择) selected, and click **Install and connect** (安装并接入). In Relay, add a provider endpoint that supports the Responses API and your current model. Enter a separate API key for that endpoint.
-3. Start a new local conversation and send a message. Click the tray icon and check **Latest inference** (最近推理) to see whether the request used your subscription or the API.
+Download the [Windows x64 installer](https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe). It includes Node.js and is currently unsigned. You can find the SHA-256 checksum on the [release page](https://github.com/dawn2766/codex-relay/releases/latest).
 
-By default, Relay [switches early](docs/guide.en.md#automatic-switching) when **5% of five-hour quota** or **2% of weekly quota** remains. It also tries to switch when OpenAI confirms that quota is exhausted. If Codex has already disabled the Send button, Relay cannot re-enable it.
+> [!IMPORTANT]
+> **Enable only providers you trust.** A third-party API may receive your full conversation, code, attachments, and tool results without redaction. Automatic switching can send the same content to multiple providers. For sensitive work, keep **Official only** (仅官方) selected throughout the conversation. [Data and privacy](docs/guide.en.md#data-and-privacy)
 
-> **Third-party API usage is billed separately.** The provider may receive the full conversation, code, attachments, and tool results. Relay does not redact this content. Add only providers you trust. Select **Official only** (仅官方) when working on sensitive projects. [Read about data and privacy](docs/guide.en.md#data-and-privacy).
+1. **Sign in to Codex.** Choose **Sign in with ChatGPT** in Codex for Windows. Set **Settings → Model provider** to **OpenAI**.
+2. **Connect Relay.** Run the installer, leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, and click **Install and connect** (安装并接入).
+3. **Add a fallback API.** Open Relay from the system tray and click **Add** (添加). Enter an endpoint ID, HTTPS base URL, and separate API key. The provider must support the **Responses API** and your current model. To link an existing configuration, choose **Import from Codex** (从 Codex 导入).
+4. **Verify your first message.** Start a new local chat in Codex and send a message. Check the time and destination under **Latest inference** (最近推理). With plenty of quota left, you should see **Official** (官方).
+
+Connect before you run out of quota. If Codex has disabled the Send button, Relay receives no request and cannot re-enable it.
+
+<details>
+<summary>See the installer and an example endpoint</summary>
+
+For an endpoint named `North`, the base URL might look like `https://north.example.com/v1`. Replace it with your provider's URL and leave off `/responses`. Enter either the name of an environment variable or the API key itself. [Import and configuration examples](docs/guide.en.md#download-and-install)
 
 <p align="center">
-  <img src="assets/dashboard.png" width="480" alt="Relay dashboard showing both subscription quota windows, the inference mode, fallback endpoints, and the destination of the latest request">
+  <img src="assets/setup.png" width="46%" alt="Installer showing endpoint domains, initial mode, and Follow Codex">
+  <img src="assets/editor.png" width="50%" alt="Endpoint editor with fields for ID, HTTPS base URL, and a choice of environment variable or API key">
 </p>
 
-<sub>The current installer is unsigned. Codex Relay is an independent community project and is not affiliated with OpenAI.</sub>
+</details>
+
+## Automatic switching
+
+Suppose Codex finishes a test run with **5%** of your five-hour quota left. When Codex analyzes the failure logs, Relay sends that request to your fallback API. Once both quotas recover, the next request goes back to your subscription without a restart or a manual provider change.
+
+| Subscription status (default settings) | Next request in Automatic mode |
+| --- | --- |
+| Both quotas exceed their reserves and the subscription is available | Uses your ChatGPT subscription |
+| Five-hour quota falls to **5%** or below, or weekly quota to **2%** or below | Tries available fallback endpoints in priority order |
+| The five-hour quota has reset, but weekly quota is still at **2%** | Stays on the API until both quotas recover |
+
+Set each threshold under **Reserves and alerts** (预留与提醒). A value of **0** disables early switching for that window. Relay can still try a fallback if OpenAI explicitly reports that quota is exhausted.
+
+**An ordinary rate limit or network failure won't trigger a switch to a paid API.** Once a reply starts streaming, Relay keeps it with the same provider. [Full switching rules](docs/guide.en.md#automatic-switching)
+
+## Inference modes
+
+Choose a mode from the system tray. It takes effect on the next request. Drag the handle to the left of an endpoint to change its priority. Relay keeps the original model name when switching endpoints.
+
+| Goal | Mode | Destination |
+| --- | --- | --- |
+| Use the API only when quota runs low | **Automatic**<br>自动选择 | Switches between the subscription and your fallback APIs |
+| Keep sensitive code away from third parties | **Official only**<br>仅官方 | Sends requests only to OpenAI, even if quota runs out |
+| Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses only the chosen API, even if it fails |
+
+<p align="center">
+  <img src="assets/dashboard.png" width="47%" alt="Dashboard with mode selection, endpoint priority, and latest inference">
+  <img src="assets/reserve.png" width="49%" alt="Independent five-hour and weekly reserves, notifications, and behavior when a key is missing">
+</p>
+
+## FAQ
+
+<details>
+<summary><strong>Can I still use cloud sync, Dot, and plugins?</strong></summary>
+
+Relay switches only the local inference and context compaction requests it can identify in Codex for Windows. Cloud sync, cross-device collaboration, Dot, and subscription-only plugins still use your account permissions, subject to workspace settings and service limits. GPT web search also depends on support from your API provider and model. The CLI, IDE, and hosted Codex Cloud tasks cannot use Relay's fallback keys.
+
+</details>
+
+<details>
+<summary><strong>Why didn't an existing chat switch to the API?</strong></summary>
+
+Check the timestamp under **Latest inference**. A chat opened before Relay connected may still be using a direct connection. Try a new local chat once Relay is ready. If a request relies on a file or conversation ID held by the original provider, Relay cannot switch automatically. Select the provider that holds the data.
+
+Without a usable key, Relay stays on the subscription by default. You can choose to pause inference instead under **Reserves and alerts**. [Troubleshoot connections and quota](docs/guide.en.md#limitations-and-troubleshooting)
+
+</details>
+
+<details>
+<summary><strong>How does Relay fit with CC Switch?</strong></summary>
+
+[CC Switch v4.0.62](https://github.com/farion1231/cc-switch/blob/v4.0.62/README.md) manages multiple coding tools and can [preserve ChatGPT sign-in](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/guides/codex-official-auth-preservation-guide-zh.md). Its [quota protection](https://github.com/farion1231/cc-switch/blob/v4.0.62/src-tauri/src/proxy/codex_quota_protection.rs#L50) pauses new official requests. Official accounts stay outside its [provider failover queue](https://github.com/farion1231/cc-switch/blob/v4.0.62/docs/user-manual/en/4-proxy/4.3-failover.md#L14-L22).
+
+Use Relay's **Automatic** mode to switch to an API and back based on subscription quota. Turn off Codex routing in other tools first so only one tool manages the model endpoint.
+
+</details>
+
+<details>
+<summary><strong>How do I update Relay or restore a direct connection?</strong></summary>
+
+Click **Check for updates** (检查更新). After you confirm the download, Relay waits for connections to go idle before installing. To restore a direct connection long-term, run the installer and choose **Remove local endpoint** (移除本机入口). Relay keeps your endpoints and keys. [Updates and uninstall](docs/guide.en.md#updates-and-uninstall)
+
+</details>
+
+## Feedback and contributions
+
+- [Report an issue or suggest a feature](https://github.com/dawn2766/codex-relay/issues). Include the Relay and Codex versions, inference mode, and steps to reproduce. Remove keys, account identifiers, and private code.
+- [Build and test from source](docs/guide.en.md#build-and-test-from-source) covers the Windows installer, UI, and client tests. Start with [quota decisions](src/quota.mjs), [request routing](src/relay.mjs), or the [tray dashboard](windows/Dashboard.cs).
+
+<sub>Codex Relay is an independent community project and is not affiliated with OpenAI.</sub>

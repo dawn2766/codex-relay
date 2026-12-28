@@ -43,13 +43,14 @@ env_key = "NORTH_API_KEY"
 </details>
 
 <details>
-<summary>查看安装向导和设置界面</summary>
+<summary>查看安装向导、站点编辑和预留设置</summary>
 
 <p align="center"><img src="../assets/setup.png" width="550" alt="安装时逐一确认备用站点"></p>
 <p align="center"><img src="../assets/direct.png" width="565" alt="Codex 直连状态显示当前默认服务商、网关状态和备用站点的密钥来源"></p>
 <p align="center"><img src="../assets/reserve.png" width="460" alt="独立调整两档预留值"></p>
 <p align="center"><img src="../assets/import.png" width="490" alt="从 Codex 选择要关联的服务商"></p>
 <p align="center"><img src="../assets/editor.png" width="490" alt="添加兼容 Responses API 的站点"></p>
+<p align="center"><img src="../assets/edit-site.png" width="490" alt="编辑已保存的站点，左下角移除站点，右下角取消或保存"></p>
 
 </details>
 
@@ -114,6 +115,7 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 - **手动刷新**　点击额度卡片上的「刷新」或托盘菜单的「刷新额度与密钥」，可立即查询额度并重读密钥。已有查询时会共用结果。成功后显示「已更新」和读取时间。若显示「刷新失败」，请检查 ChatGPT 登录和网络，再点「重试」。
 - **固定站点**　点击按钮展开，核对站名和域名后选择。再次点击按钮、按 `Esc` 或点面板其他位置可收起。展开、收起或重选同一站点都不改变推理方式。
 - **备用顺序**　拖动站点左侧的六点手柄，或将键盘焦点移到手柄后按 `Alt + ↑ / ↓`。原位松开不会保存。
+- **停用或移除站点**　点击站点右侧的铅笔。临时停用时，取消勾选「启用此站点」并保存。要移除站点，点击左下角「移除站点」并核对名称。确认后，Relay 会删除该站点及本机保存的密钥，保留 Codex 配置和环境变量。停用或移除当前固定站点会切换到「仅官方」。
 - **通知频率**　同一次运行中，单个额度窗口持续低于预留值只提醒一次。恢复后再次降到预留值会重新提醒，确认耗尽会单独提醒。Windows 的通知权限和「请勿打扰」可能影响弹窗。
 
 </details>

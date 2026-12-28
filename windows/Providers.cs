@@ -36,7 +36,7 @@ namespace CodexRelay {
       options.Children.Add(alerts);
       options.Children.Add(Gap(Separator(),0,12,0,12));
       options.Children.Add(strict);
-      options.Children.Add(Gap(Paragraph("不勾选时，缺少密钥会继续使用官方额度。"),20,4));
+      options.Children.Add(Gap(Paragraph("不勾选时，缺少密钥会继续使用官方额度。"),24,4));
       Body.Children.Add(Gap(Box(options,White,14,12),0,13));
       Body.Children.Add(Gap(Paragraph("单次任务或其他设备仍可能用完额度。Codex 已拦截的消息无法转发。若不希望使用备用站点，请选「仅官方」。"),0,12));
       var save=Btn("保存",()=>{
@@ -46,8 +46,10 @@ namespace CodexRelay {
         Alerts=alerts.IsChecked==true;
         DialogResult=true;
       },Teal,White);
-      Body.Children.Add(Gap(Pair(Row(Btn("恢复默认",()=>{five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();strict.IsChecked=false;alerts.IsChecked=true;})),
-        Row(Btn("取消",Close),Gap(save,9))),0,19));
+      FormActions(save,Btn("恢复默认",()=>{
+        five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();
+        strict.IsChecked=false;alerts.IsChecked=true;
+      },"Transparent",Gray,"refresh"));
     }
   }
   class ImportDialog : Ui {
@@ -65,10 +67,10 @@ namespace CodexRelay {
         string action=linked?"已关联":before!=null?"替换原配置":p.Source();
         bool missing=action=="缺少密钥";
         box.Children.Add(Pair(check,Pill(action,linked?Gray:missing?Red:Teal,linked?Pale:missing?"#FFF1E6":Mint)));
-        box.Children.Add(Gap(Paragraph(p.baseUrl),20,5));
+        box.Children.Add(Gap(Paragraph(p.baseUrl),24,5));
         string auth=p.inline?"引用 Codex 配置中的独立令牌":"环境变量  "+p.envKey;
-        box.Children.Add(Gap(Txt(auth,12,Gray),20,3));
-        if(before!=null && before.baseUrl!=p.baseUrl)box.Children.Add(Gap(Paragraph("原地址  "+before.baseUrl,Red),20,3));
+        box.Children.Add(Gap(Txt(auth,12,Gray),24,3));
+        if(before!=null && before.baseUrl!=p.baseUrl)box.Children.Add(Gap(Paragraph("原地址  "+before.baseUrl,Red),24,3));
         entries.Children.Add(Gap(Box(box),0,10));
         choices.Add(Tuple.Create(p,check));
       }
@@ -77,14 +79,16 @@ namespace CodexRelay {
       if(data.omitted!=0) Body.Children.Add(Gap(Paragraph("已跳过 "+data.omitted+" 个使用官方登录、外部认证或不兼容接口的配置。"),0,10));
       var apply=Btn("关联所选站点",()=>{
         Selected.AddRange(choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1));
-        if(Selected.Count==0){Warn("请先选择要关联的站点。");return;}
         if(Selected.Any(p=>existing.Any(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase))) &&
           MessageBox.Show(this,"同名站点原有的地址、凭据和停用状态将被替换，优先级保持不变。确认继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)
           {Selected.Clear();return;}
         DialogResult=true;
       },Teal,White);
-      apply.IsEnabled=choices.Any(x=>x.Item2.IsEnabled);
-      Body.Children.Add(Gap(Pair(new Border(),Row(Btn("返回",Close),Gap(apply,10))),0,17));
+      apply.IsEnabled=false;
+      RoutedEventHandler changed=(s,e)=>apply.IsEnabled=choices.Any(x=>x.Item2.IsChecked==true);
+      entries.AddHandler(CheckBox.CheckedEvent,changed);
+      entries.AddHandler(CheckBox.UncheckedEvent,changed);
+      FormActions(apply,cancel:"返回");
     }
     public static void Apply(List<Site> sites,List<Site> selection) {
       foreach(var p in selection) {
@@ -95,6 +99,17 @@ namespace CodexRelay {
   }
   class Editor : Ui {
     public Site Result;
+    static void Section(Panel group,string label,Control field,string hint,int gap=12) {
+      System.Windows.Automation.AutomationProperties.SetName(field,label);
+      System.Windows.Automation.AutomationProperties.SetHelpText(field,hint);
+      var note=Txt(hint,12,Gray);
+      note.HorizontalAlignment=HorizontalAlignment.Right;
+      var title=new DockPanel();
+      title.Children.Add(Gap(Txt(label,13,Ink,true),0,0,12));
+      title.Children.Add(note);
+      group.Children.Add(Gap(title,0,gap,0,6));
+      group.Children.Add(field);
+    }
     // A saved site has a single credential source. An empty password field
     // retains an existing secret only when its address and source are unchanged.
     public static string Credentials(Site site,Site original,string token) {
@@ -124,19 +139,21 @@ namespace CodexRelay {
       bool saved=!String.IsNullOrEmpty(original.secret);
       var env=Field(new TextBox{Text=saved?"":original.envKey??"",MaxLength=106});
       var key=Field(new PasswordBox{MaxLength=4096});
-      Section("站点 ID",id);
-      Section("HTTPS 根地址   ·   例如 https://api.example.com/v1",url);
-      Body.Children.Add(Gap(Separator(),0,17));
-      Body.Children.Add(Gap(Txt("密钥来源",15,Ink,true),0,14));
-      Body.Children.Add(Gap(Paragraph("以下两项只需填写一项。建议使用站点专用的环境变量。"),0,4));
-      Section("环境变量名   ·   例如 SERVICE_API_KEY",env);
-      Section("独立 API Key   ·   仅在本机加密保存",key);
-      if(saved)Body.Children.Add(Gap(Paragraph("留空保留已加密的密钥。填写环境变量后，保存时将清除旧密钥。"),0,9));
+      if(!add) {id.Background=B("#E9EFF5");id.Foreground=B(Gray);}
+      Section(Body,"站点 ID",id,add?"1–32 位，支持英文字母、数字、下划线和短横线":"创建后不可更改",2);
+      Section(Body,"HTTPS 根地址",url,"例如 https://api.example.com/v1");
+      var credentials=new StackPanel();
+      credentials.Children.Add(Pair(Row(Symbol("key",Teal,19),Gap(Txt("密钥来源",15,Ink,true),7)),
+        Txt(original.inline?"使用 Codex 中的独立令牌":saved?"已在本机加密保存":"二选一，推荐使用环境变量",12,Gray)));
+      Section(credentials,"环境变量名",env,"例如 SERVICE_API_KEY");
+      Section(credentials,"独立 API Key",key,saved?"如需更换，请输入新密钥":"仅在本机加密保存");
+      if(saved)credentials.Children.Add(Gap(Paragraph("地址不变时，留空保留原密钥。改用环境变量会清除原密钥。"),0,9));
+      if(original.imported)credentials.Children.Add(Gap(Paragraph("已关联 Codex。修改地址或凭据将解除关联。"),0,9));
+      Body.Children.Add(Gap(Box(credentials,White,16,12),0,17));
       var enabled=Check("启用此站点",!original.disabled);
       Body.Children.Add(Gap(enabled,0,15));
-      if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后，推理方式会变为「仅官方」。"),0,9));
-      if(original.imported) Body.Children.Add(Gap(Paragraph("已关联 Codex。修改地址或凭据将解除关联。"),0,10));
-      Body.Children.Add(Gap(Paragraph("请核对地址。该站可能收到未经脱敏的对话、代码和工具结果，并按量计费。"),0,9));
+      Body.Children.Add(Gap(Paragraph("该站单独计费，可能收到未经脱敏的对话、代码和工具结果。请核对地址。"),24,5));
+      if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true};
@@ -147,11 +164,10 @@ namespace CodexRelay {
         if(error!=null){Warn(error);return;}
         Result=site;DialogResult=true;
       },Teal,White);
-      var remove=Btn("移除",()=>{
-        if(MessageBox.Show(this,"从 Relay 移除此站点及本机保存的密钥？Codex 配置和环境变量将保留。",Title,MessageBoxButton.OKCancel)==MessageBoxResult.OK)DialogResult=true;
-      },White,Red);
-      remove.Visibility=add?Visibility.Hidden:Visibility.Visible;
-      Body.Children.Add(Gap(Pair(remove,Row(Btn("取消",Close),Gap(save,9))),0,21));
+      FormActions(save,add?null:Btn("移除站点",()=>{
+        if(MessageBox.Show(this,"从 Relay 移除「"+original.id+"」及本机保存的密钥？Codex 配置和环境变量将保留。",
+          Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)==MessageBoxResult.OK)DialogResult=true;
+      },"#FFF1EE",Red,"trash"));
     }
   }
 }
