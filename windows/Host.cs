@@ -185,7 +185,7 @@ namespace CodexRelay {
       // A locked or half-written file cannot authorize a permanent detach.
       var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,p.disabled,key=waitingForInstall?"":p.ReadKey()}).ToArray();
       Write(new {command="configure",revision=++revision,mode=cfg.mode,waitingForInstall,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
-        cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,providers=sites});
+        cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,cfg.codexIm,providers=sites});
     }
     public void Reload() {
       if(closing || Retiring)return;

@@ -165,7 +165,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     return {path,suffix}
   }
 
-  // All desktop modes share the same passive quota readings. Only an
+  // All routing modes share the same passive quota readings. Only an
   // automatic turn with an eligible backup may wait for an opening refusal.
   async function checkOfficial(remote,account,model,canSwitch=false) {
     const {headers,status}=remote
@@ -210,17 +210,17 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       report('local','login',0)
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
-    const desktop=modelRequest && switchableTurn(headers)
-    const turn=desktop?.turn_id && JSON.stringify([account,desktop.thread_id ?? headers['thread-id'],desktop.turn_id])
+    const meta=modelRequest && switchableTurn(headers,false,cfg.codexIm)
+    const turn=meta?.turn_id && JSON.stringify([account,meta.thread_id ?? headers['thread-id'],meta.turn_id])
     const auto=mode==='auto'
     // A transient TOML edit disables paid routing. Never silently redirect
-    // a pinned desktop turn to the subscription while settings are unreadable.
+    // a pinned turn to the subscription while settings are unreadable.
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
-      (!s.unavailable || (!desktop && s.login==='chatgpt' && !!account))
+      (!s.unavailable || (!meta && s.login==='chatgpt' && !!account))
     if(!canUseOfficial(cfg))return localError(res,400,'Cannot read the Codex configuration. Check config.toml and retry.')
     const official=(body,allowed=()=>canUseOfficial(settings()))=>sendTurn(turn,OFFICIAL,{url:OFFICIAL+suffix,
       method:req.method,headers:officialHeaders(headers),body,signal,allowed})
-    if(!desktop)return forward(res,await official(req),true)
+    if(!meta)return forward(res,await official(req),true)
     const eligible=p=>p.key && p.key!==headers.authorization.slice(7) && (auto || p.id===mode)
     const selected=mode==='official'?[]:providers.filter(eligible)
     if(mode==='official' || (auto && !strictReserve && !selected.length)) {
@@ -242,7 +242,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     if(kind!=='inference') {
       if(kind==='unknown') {
         report('local','unsupported',0)
-        return localError(res,400,'Cannot identify this desktop request. No provider was contacted.')
+        return localError(res,400,'Cannot identify this model request. No provider was contacted.')
       }
       return forward(res,await official(raw),true)
     }
@@ -284,15 +284,15 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     if(signal.aborted)return
     if(!await authorize(account)) {
       report('local','account',0)
-      return localError(res,400,'Cannot verify that the desktop account is active.')
+      return localError(res,400,'Cannot verify that the ChatGPT account is active.')
     }
     if(signal.aborted)return
-    return paid(res,{account,mode,selected,turn,model,path,signal,
+    return paid(res,{account,mode,selected,turn,model,path,signal,im:headers.originator==='codex-im',
       headers:relayHeaders(headers,providers),body:relayBody(body,decoded)})
   }
 
   // Every attempt uses the same native payload with its own site authorization.
-  async function paid(res,{account,mode,selected,turn,model,path,signal,headers,body}) {
+  async function paid(res,{account,mode,selected,turn,model,path,signal,im,headers,body}) {
     const auto=mode==='auto',compact=path==='/responses/compact'
     if(auto) {
       const paused=availability.paused(model,path)
@@ -303,7 +303,8 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       if(signal.aborted)return
       const allowed=()=>{
         const s=settings()
-        return !s.external && !s.unavailable && (!s.login || (s.login==='chatgpt' && quota.verified(account))) &&
+        return (!im || s.codexIm===true) && !s.external && !s.unavailable &&
+          (!s.login || (s.login==='chatgpt' && quota.verified(account))) &&
           s.mode===mode && (!auto || !!quota.decision(account,model)) &&
           s.providers.some(p=>p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key)
       }
@@ -373,7 +374,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const url=endpoint(req)
     if(!url || req.method!=='GET' || req.headers.upgrade?.toLowerCase()!=='websocket')return reject(404)
     // A persistent Responses stream retains remote history and cannot switch
-    // providers mid-thread. Keep HTTP fallback for switchable desktop turns.
+    // providers mid-thread. Keep HTTP fallback even before IM opts in.
     if(url.path==='/responses' && switchableTurn(req.headers,true))return reject(426)
     const allowed=()=>{
       const s=settings()

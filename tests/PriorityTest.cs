@@ -55,6 +55,16 @@ namespace CodexRelay {
       }
     }
     static void CheckForms() {
+      foreach(bool enabled in new[]{false,true}) {
+        var reserve=new ReserveDialog(enabled?new Settings{codexIm=true}:Local.Parse<Settings>("{}"));
+        try {
+          var im=Find<CheckBox>(reserve).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c).Contains("Codex IM"));
+          Check(im.IsChecked==enabled,"IM routing preference in reserve dialog: "+enabled);
+          var reset=Find<Button>(reserve).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="恢复默认");
+          reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+          Check(im.IsChecked==false,"restore defaults disables IM fallback");
+        } finally {reserve.Close();}
+      }
       var site=new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true};
       var sites=new List<Site>{site};
       foreach(var old in new[]{site,null}) {

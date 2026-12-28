@@ -17,13 +17,13 @@ const usageText=JSON.stringify({accountId:'fixture-account',usedPercent:95})
 const usageTool={name:'fixture_usage',contentItems:[{type:'inputText',text:usageText}]}
 const cases=['normal','503','429','model_not_found','context_length_exceeded','before-headers','after-created','after-output']
 const frame=(type,fields)=>'event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n'
-async function exercise(mode,scenario,websockets=false) {
+async function exercise(mode,scenario,websockets=false,im=false) {
   const native=mode==='native'
   const audio=scenario==='audio'
   const tool=audio?audioTool:scenario==='normal'?usageTool:undefined
   const calls=[]
   const quota=new Quota()
-  const config={mode,providers:['first','second'].map(id=>({id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
+  const config={mode,codexIm:im,providers:['first','second'].map(id=>({id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
   let thread,upgrades=0
   const originals=[]
   async function reply(path,headers,bytes,site) {
@@ -75,7 +75,13 @@ async function exercise(mode,scenario,websockets=false) {
     r.stream.on('error',()=>res.destroy()).pipe(res)
   }):createRelay({prefix,quota,settings:()=>config,send:async req=>reply(req.url,req.headers,
     Buffer.isBuffer(req.body)?req.body:await readBody(req.body),new URL(req.url).hostname.split('.')[0])})
-  if(!native)emulateDesktop(server)
+  if(im) {
+    // Preserve the actual app-server originator. Supply only a synthetic account.
+    for(const event of ['upgrade','request'])server.prependListener(event,req=>{
+      if(req.url.endsWith('/responses'))assert.equal(req.headers.originator,'codex-im')
+      req.headers['chatgpt-account-id']='fixture-account'
+    })
+  } else if(!native)emulateDesktop(server)
   server.prependListener('upgrade',(req,socket)=>{
     assert.equal(req.headers.upgrade,'websocket')
     upgrades++
@@ -98,7 +104,7 @@ async function exercise(mode,scenario,websockets=false) {
       thread=id
       if(!native && (scenario==='before-headers'||scenario.startsWith('after-')))config.mode='auto'
       if(config.mode==='auto')quota.denied('fixture-account',quota.now()+120,'gpt-6.3-astra')
-    },{native,priority:scenario==='normal',websockets,tool,attachments:audio?audioInputs:undefined})
+    },{native,priority:scenario==='normal',websockets,tool,im,attachments:audio?audioInputs:undefined})
     const outcome={test:scenario,...results[0],sites:calls.map(c=>c.site).join(',')}
     const {body,headers}=calls[0]
     if(scenario==='normal') {
@@ -195,6 +201,10 @@ async function checkAudio(mode,results,calls,originals) {
 
 for(const mode of ['native','first','auto'])await exercise(mode,'audio')
 console.log('OK  native WAV, audio URL and tool audio preserved, file IDs stay with their provider on automatic failover')
+
+const imResult=await exercise('auto','normal',false,true)
+assert.equal(imResult.outcome.sites,'first,first,first')
+console.log('OK  Codex IM originator, automatic fallback, tool round trip and next turn')
 
 const rows=[]
 await exercise('native','normal',true)

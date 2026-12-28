@@ -47,7 +47,7 @@ function configure(msg,confirm=false) {
   if(!unavailable)availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
   config = {mode,providers,usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
-    get login(){return quota.login},strictReserve:msg.strictReserve===true}
+    get login(){return quota.login},strictReserve:msg.strictReserve===true,codexIm:msg.codexIm===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
     proxy = msg.proxy

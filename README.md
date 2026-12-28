@@ -50,6 +50,8 @@ Codex 始终保持 ChatGPT 登录，切换前后可以继续同一段对话。�
 
 建议在订阅额度耗尽前接入。如果 Codex 已禁用发送，Relay 收不到请求，也无法解锁输入框。
 
+**使用 [Codex IM](https://github.com/dawn2766/codex-im)？** 在「预留与提醒」中勾选「让 Codex IM 使用面板所选的推理方式」，保存后选择「自动选择」。如需在桌面端退出后继续切站，请关闭「跟随 Codex」，让网关常驻。[查看 IM 设置和数据范围](docs/guide.md#codex-im)
+
 <details>
 <summary>备用站点配置示例</summary>
 

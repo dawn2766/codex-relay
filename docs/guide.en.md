@@ -95,6 +95,17 @@ To use more of your subscription quota before switching, open **Reserves and ale
 
 ## Everyday use
 
+### Codex IM
+
+[Codex IM](https://github.com/dawn2766/codex-im) runs a separate local Codex process for QQ and WeChat. **IM routing is off by default on new installations and upgrades from older versions.** While off, IM requests that reach Relay stay on the official service.
+
+1. Open **Reserves and alerts** (预留与提醒), check **让 Codex IM 使用面板所选的推理方式**, and save. The panel will show **含 Codex IM**.
+2. Select **Automatic**. IM shares the desktop app’s reserves, endpoint order, and mode. **Official only** and pinned endpoints also apply to both. Providers can receive full IM history, attachment contents, and tool results and charge their own rates.
+3. To keep switching after quitting the desktop app, turn off **Follow Codex**. Leave Relay and the Codex IM listener running and keep the PC awake and online.
+4. In a private QQ or WeChat chat, select the local engine with `/engine codex`, send a normal message, and check the time and destination under **Latest inference**. A session loaded before setup can retain its previous URL. In that case, restart the account’s listener after its current work finishes.
+
+This option covers local inference and context compaction requests identified by `codex-im`. IM handles messaging and tool execution separately. Dot, standalone CLI and IDE clients do not use Relay’s fallback keys. Disabling the option stops future IM dispatches to fallback providers. It cannot recall data already sent.
+
 ### Choose an inference mode
 
 **To switch within the same conversation, use the Relay panel or tray menu.** Leave **OpenAI** as the default provider in Codex. All three modes share a single local endpoint, so the change takes effect on the next request without a restart.
@@ -200,7 +211,7 @@ Relay honors the client's cache options. It does not add a retention period, ins
 
 **What still works after subscription quota runs out?**
 
-Relay switches only the **local conversation inference and context compaction requests it can identify from Codex for Windows**. Cloud sync, cross-device collaboration, Dot, and subscription-only plugins still use the original account's permissions, subject to the Codex version, workspace settings, and official service limits. Tools that need a model call, including GPT web search, also depend on support from the third-party API and model.
+Relay switches only the **local conversation inference and context compaction requests it can identify from Codex for Windows**, including [Codex IM](#codex-im) when enabled. Cloud sync, cross-device collaboration, Dot, and subscription-only plugins still use the original account's permissions, subject to the Codex version, workspace settings, and official service limits. Tools that need a model call, including GPT web search, also depend on support from the third-party API and model.
 
 Voice, remote connections, Dot, and requests such as title generation with an explicit purpose marker continue to use the official service. Without a marker, some auxiliary requests may be indistinguishable from ordinary inference. Relay does not inspect the conversation to guess its purpose. The CLI and IDE do not use fallback keys even if they share the configuration. [Hosted Codex Cloud tasks](https://help.openai.com/en/articles/20001545-using-codex-cloud) cannot use the local Relay to continue running.
 

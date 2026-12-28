@@ -24,7 +24,7 @@ export function emulateDesktop(server) {
   })
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments,im=false}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -38,7 +38,8 @@ export async function runClient(url, turns, before, {native=false,priority=false
   try {
     writeFileSync(join(dir,'config.toml'),'cli_auth_credentials_store="file"\nanalytics.enabled=false\n'+config+'\n')
     writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
-    proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],
+    const args=im?['app-server','-c','plugins.codex-im@codex-im-labs.enabled=false']:['app-server','--stdio']
+    proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',args,
       {cwd:dir,windowsHide:true,timeout:60000,stdio:['pipe','pipe','ignore'],env})
     await once(proc,'spawn')
     const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
@@ -50,7 +51,8 @@ export async function runClient(url, turns, before, {native=false,priority=false
       rpc('turn/start',10+turn,{threadId,input,
         ...(priority?{serviceTier:'priority'}:{})})
     }
-    rpc('initialize',1,{clientInfo:{name:'codex_relay_test',title:'Codex Relay test',version:'1.0.0'},
+    const clientInfo=im?{name:'codex-im',title:'Codex IM'}:{name:'codex_relay_test',title:'Codex Relay test'}
+    rpc('initialize',1,{clientInfo:{...clientInfo,version:'1.0.0'},
       capabilities:{experimentalApi:!!tool}})
     for await(const line of createInterface({input:proc.stdout})) {
       const {id,method,params,result,error}=JSON.parse(line)

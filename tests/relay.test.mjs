@@ -614,6 +614,64 @@ test('after first text or tool event, never replay any part of a failed stream',
   assert.deepEqual(r.targets(),['chatgpt.com'])
 })
 
+const im={originator:'codex-im'}
+test('Codex IM opt-in shares reserves, recovery, compaction and explicit mode selection',async t=>{
+  const r=await setup(t)
+  r.quota.configure()
+  r.quota.update(rate(96,20,true))
+  const ask=(path='/responses')=>r.request(path,prompt,im)
+  await ask()
+  r.config.codexIm=true
+  await ask()
+  await ask('/responses/compact')
+  r.quota.update(rate(15,20,true))
+  await ask()
+  r.config.mode='studio'
+  await ask()
+  r.config.mode='official'
+  await ask()
+  r.config.codexIm=false
+  r.config.mode='studio'
+  await ask()
+  assert.deepEqual(r.targets(),[hosts[0],hosts[1],hosts[1],hosts[0],hosts[2],hosts[0],hosts[0]])
+  assert.equal(r.calls[2].url,'https://a.test/v1/responses/compact')
+  assert.equal(r.calls[1].headers.originator,im.originator)
+  assert.equal(r.calls[1].headers.authorization,'Bearer a-key')
+  assert.equal(r.calls[1].headers['chatgpt-account-id'],undefined)
+  assert.equal(r.calls[1].headers.cookie,undefined)
+  assert.deepEqual(JSON.parse(r.calls[1].body).input[3],input[3])
+})
+
+test('Codex IM switches on official exhaustion and can continue to the next eligible backup',async t=>{
+  const r=await setup(t,(_,n)=>n===1?noQuota():n===2?response(401,{}):success())
+  r.config.codexIm=true
+  const answer=await r.request('/responses',prompt,im)
+  assert.match(await answer.text(),/你好/)
+  assert.deepEqual(r.targets(),hosts)
+})
+
+test('Codex IM opt-in requires the exact client, account, auth and a model turn',async t=>{
+  const r=await setup(t)
+  r.config.mode='north'
+  r.config.codexIm=true
+  for(const originator of ['codex-im-test','codex_im','Codex IM','codex_cli_rs','codex_vscode','codex-dot'])
+    await r.request('/responses',prompt,{originator})
+  for(const headers of [{'chatgpt-account-id':''},{authorization:''},{'x-codex-subagent':'auto_review'},
+    {'x-codex-turn-metadata':JSON.stringify({thread_source:'title_generation'})}])
+    await r.request('/responses',prompt,{...im,...headers})
+  await r.request('/responses',{...prompt,client_metadata:{source:'dot'}},im)
+  await r.request('/audio/speech',prompt,im)
+  assert.ok(r.targets().every(h=>h===hosts[0]))
+})
+
+test('disabling Codex IM during account verification cancels paid dispatch',async t=>{
+  const r=await setup(t,success,async()=>{r.config.codexIm=false;return true})
+  r.config.codexIm=true
+  r.config.mode='north'
+  assert.equal((await r.request('/responses',prompt,im)).status,503)
+  assert.deepEqual(r.calls,[])
+})
+
 test('other services, voice, Dots, and automated reviews stay official',async t=>{
   const r=await setup(t)
   r.config.mode='studio'

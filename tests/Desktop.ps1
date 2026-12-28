@@ -174,6 +174,24 @@ function Test-Waiting([string]$Expected=$original) {
     !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $Expected -and
     !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
 }
+function Assert-ImRoute([string]$Expected) {
+  $request=[Net.WebRequest]::Create("http://127.0.0.1:$port$($cfg.prefix)/responses")
+  $request.Proxy=$null
+  $request.KeepAlive=$false
+  $request.Method='POST'
+  $request.ContentType='application/json'
+  $request.Headers['Authorization']='Bearer test-chat'
+  $request.Headers['ChatGPT-Account-Id']='test-account'
+  $request.Headers['Originator']='codex-im'
+  $bytes=[Text.Encoding]::UTF8.GetBytes('{"model":"gpt-6.3-astra","input":"IM fixture"}')
+  $stream=$request.GetRequestStream()
+  try {$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
+  $reply=$request.GetResponse()
+  try {
+    $data=([IO.StreamReader]::new($reply.GetResponseStream())).ReadToEnd() | ConvertFrom-Json
+    if($data.output[0] -cne $Expected){throw "Incorrect IM route, expected $Expected"}
+  } finally {$reply.Dispose()}
+}
 function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
   $checks=[IO.File]::ReadAllText($log)
   [IO.File]::WriteAllText($file,$Expected)
@@ -326,10 +344,28 @@ try {
   # Simulate a confirmed Windows session end in resident mode. Until the
   # startup link actually runs, no endpoint can point to a sleeping gateway.
   $cfg.alwaysOn=$true
-  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json))
+  $cfg.providers=@(@{id='north';baseUrl='https://north.example.com/v1';inline=$true;imported=$true;envKey=''})
+  $original+="[model_providers.north]`nname='North'`nbase_url='https://north.example.com/v1'`nexperimental_bearer_token='test-only'`n"
+  [IO.File]::WriteAllText($file,$original)
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json -Depth 4))
   [IO.File]::WriteAllText($marker,'-1')
   $controller=Start-Process -FilePath $app -ArgumentList '--startup' -WorkingDirectory $base -WindowStyle Hidden -PassThru
   Wait-TestState {(Test-Connected) -and !(Test-Path -LiteralPath $marker)} 'Windows login resumes resident gateway with no desktop open'
+  $revision=([IO.File]::ReadAllText($status) | ConvertFrom-Json).revision
+  Assert-ImRoute 'chatgpt.com'
+  $cfg.codexIm=$true
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json -Depth 4))
+  Invoke-TestRelay '--refresh'
+  Wait-TestState {([IO.File]::ReadAllText($status) | ConvertFrom-Json).revision -gt $revision} 'resident gateway reloads IM opt-in'
+  Assert-ImRoute 'north.example.com'
+  $desktop=Start-TestDesktop
+  Wait-TestState {([IO.File]::ReadAllText($status) | ConvertFrom-Json).desktop} 'desktop detected during resident IM routing'
+  Assert-ImRoute 'north.example.com'
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  Wait-TestState {!([IO.File]::ReadAllText($status) | ConvertFrom-Json).desktop} 'desktop exit detected'
+  Start-Sleep -Milliseconds 2500
+  Assert-ImRoute 'north.example.com'
+  Wait-TestState {!$controller.HasExited -and (Test-Connected)} 'Codex IM stays on automatic fallback before, during and after desktop use'
   $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
   try {[void]$event.Set()}finally{$event.Dispose()}
   Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $marker) -and

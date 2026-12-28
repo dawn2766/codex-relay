@@ -7,7 +7,7 @@ using System.Windows.Controls;
 namespace CodexRelay {
   class ReserveDialog : Ui {
     public int FiveHour,Week;
-    public bool Strict,Alerts;
+    public bool Strict,Alerts,CodexIm;
     static Border Amount(TextBox input,string label,string color) {
       var stack=new StackPanel();
       stack.Children.Add(Row(new Border{Width=7,Height=7,CornerRadius=new CornerRadius(4),Background=B(color)},
@@ -37,6 +37,11 @@ namespace CodexRelay {
       options.Children.Add(Gap(Separator(),0,12,0,12));
       options.Children.Add(strict);
       options.Children.Add(Gap(Paragraph("不勾选时，缺少密钥会继续使用官方额度。"),24,4));
+      var im=Check("让 Codex IM 使用面板所选的推理方式",config.codexIm);
+      options.Children.Add(Gap(Separator(),0,12,0,12));
+      options.Children.Add(im);
+      options.Children.Add(Gap(Paragraph("自动切换或固定站点时，备用 API 会收到 IM 对话、附件内容和工具结果，按站点费率计费。仅适用于本机 Codex 引擎。"),24,4));
+      options.Children.Add(Gap(Paragraph("要在退出桌面端后继续切站，请关闭主面板的「跟随 Codex」。"),24,4));
       Body.Children.Add(Gap(Box(options,White,14,12),0,13));
       Body.Children.Add(Gap(Paragraph("单次任务或其他设备仍可能用完额度。Codex 已拦截的消息无法转发。若不希望使用备用站点，请选「仅官方」。"),0,12));
       var save=Btn("保存",()=>{
@@ -44,11 +49,12 @@ namespace CodexRelay {
           FiveHour<0||FiveHour>99||Week<0||Week>99){Warn("请填写 0 到 99 之间的整数。");return;}
         Strict=strict.IsChecked==true;
         Alerts=alerts.IsChecked==true;
+        CodexIm=im.IsChecked==true;
         DialogResult=true;
       },Teal,White);
       FormActions(save,Btn("恢复默认",()=>{
         five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();
-        strict.IsChecked=false;alerts.IsChecked=true;
+        strict.IsChecked=false;alerts.IsChecked=true;im.IsChecked=false;
       },"Transparent",Gray,"refresh"));
     }
   }

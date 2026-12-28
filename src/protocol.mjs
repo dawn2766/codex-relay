@@ -50,14 +50,17 @@ function auxiliaryTurn(t) {
   return auxiliaryLabel(t?.thread_source) || auxiliaryLabel(t?.request_kind) || t?.turn_trigger==='composer_predictions'
 }
 
-// Handshakes can predate the desktop labels. An unknown origin must fall
+// Handshakes can predate client labels. An unknown origin must fall
 // back to HTTP for classification, never open a persistent official tunnel.
-export function switchableTurn(headers,upgrade=false) {
+export function switchableTurn(headers,upgrade=false,codexIm=false) {
   const origin=headers.originator || ''
   if(upgrade) {
     if(/^(?:codex_cli_rs|codex_vscode)$/i.test(origin))return
-  } else if(!/^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(origin) ||
-           !headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(headers.authorization || ''))return
+  } else {
+    if(!/^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(origin) &&
+       !(codexIm===true && origin==='codex-im'))return
+    if(!headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(headers.authorization || ''))return
+  }
   const turn=parseJSON(headers['x-codex-turn-metadata'])
   if(auxiliaryLabel(headers['x-codex-subagent']) || auxiliaryTurn(turn))return
   return turn && typeof turn==='object' ? turn : {}

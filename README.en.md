@@ -50,6 +50,8 @@ Download the [Windows x64 installer](https://github.com/dawn2766/codex-relay/rel
 
 Connect before you run out of quota. If Codex has disabled the Send button, Relay receives no request and cannot re-enable it.
 
+**Using [Codex IM](https://github.com/dawn2766/codex-im)?** In **Reserves and alerts** (预留与提醒), enable **让 Codex IM 使用面板所选的推理方式**, save, and select **Automatic**. Turn off **Follow Codex** to keep Relay running after you quit the desktop app. [IM setup and data sharing](docs/guide.en.md#codex-im)
+
 <details>
 <summary>Example fallback endpoint</summary>
 

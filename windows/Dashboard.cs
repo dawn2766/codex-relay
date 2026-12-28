@@ -427,14 +427,15 @@ namespace CodexRelay {
         issue=true;
         next="固定站点不可用 · 请检查密钥";
       }
-      reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve);
+      reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve)+
+        (cfg.codexIm?"    ·    含 Codex IM":"");
       warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
       if(cfg.mode=="auto" && q!=null && q.pending && (cfg.strictReserve || available!=null))
         next="等待确认额度";
       if(state.ready && state.login!="chatgpt")next="等待确认登录";
       if(state.unavailable) {
         next="等待配置恢复";
-        warning.Text="暂时无法确认 Codex 入口，已暂停桌面推理。请检查 config.toml，保存后会自动复查。";
+        warning.Text="暂时无法确认 Codex 入口，已暂停推理。请检查 config.toml，保存后会自动复查。";
       }
       warning.Visibility=warning.Text!=""?Visibility.Visible:Visibility.Collapsed;
       routes.IsEnabled=state.CanSelect();
@@ -602,7 +603,10 @@ namespace CodexRelay {
       var dialog=new ReserveDialog(cfg);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
-      Save(c=>{c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;c.strictReserve=dialog.Strict;c.quotaAlerts=dialog.Alerts;});
+      Save(c=>{
+        c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;
+        c.strictReserve=dialog.Strict;c.quotaAlerts=dialog.Alerts;c.codexIm=dialog.CodexIm;
+      });
       Local.Signal(".refresh");
     }
     // This single writer serializes clicks. While a save is pending, replace
