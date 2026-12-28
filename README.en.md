@@ -1,8 +1,8 @@
 <div align="center">
   <h1><img src="assets/relay.png" width="48" align="absmiddle" alt=""> Codex Relay</h1>
   <p>
-    <strong>Relay switches Codex for Windows to your API when ChatGPT quota runs low.</strong><br>
-    Stay signed in and keep the same chat. Relay switches back automatically when quota recovers.
+    <strong>Use a third-party API in Codex and keep your ChatGPT subscription features.</strong><br>
+    Relay switches to your API when quota runs low and back to your subscription when it recovers.
   </p>
   <p>
     <a href="https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe"><strong>Download for Windows x64</strong></a> ·
@@ -16,16 +16,25 @@
     <a href="#quick-start"><img src="https://img.shields.io/badge/Windows-x64-1675B9?labelColor=15273B" alt="Windows x64"></a>
     <a href="docs/guide.en.md#download-and-install"><img src="https://img.shields.io/badge/API-Responses-B65A20?labelColor=15273B" alt="Responses API"></a>
   </p>
-  <img src="assets/overview.en.png" alt="Relay uses the subscription at 12% remaining, switches to North at 5%, then returns to the subscription after the five-hour reset. The dashboard shows North handled the latest request.">
-  <p><sub>North is an example. Bring your own endpoint and API key. The provider bills API usage separately.</sub></p>
+  <img src="assets/overview.en.png" alt="Codex stays signed in to ChatGPT for cross-device access, Dot, plugins, and Sites. Your API provider bills inference separately from your Codex quota.">
   <p>
+    <a href="#why-codex-relay">Overview</a> ·
     <a href="#quick-start">Quick&nbsp;start</a> ·
     <a href="#automatic-switching">Switching</a> ·
     <a href="#inference-modes">Modes</a> ·
-    <a href="#faq">FAQ</a> ·
-    <a href="#feedback-and-contributions">Contribute</a>
+    <a href="#faq">FAQ</a>
   </p>
 </div>
+
+## Why Codex Relay?
+
+When you run out of subscription quota, you can sign in to Codex with an API key and keep coding. But [mobile remote control, ChatGPT Sites, and some plugins](https://learn.chatgpt.com/docs/pricing#feature-availability) are unavailable with API key sign-in alone.
+
+Codex Relay runs in the Windows system tray. It keeps Codex signed in to ChatGPT and sends model requests from your local chat to a fallback API when needed. You can continue in the same conversation. **Your API provider bills the inference it handles. Those requests don't count against your Codex subscription quota.**
+
+For example, Codex can use your API to diagnose a failing test while you check progress and approve actions from a [paired phone](https://learn.chatgpt.com/docs/remote-connections). Your computer needs to stay awake and online.
+
+Cross-device access, cloud sync, Dot, subscription-only plugins, and ChatGPT Sites retain your account permissions. Web search also requires support from your provider and model. [What still counts toward my quota?](#faq)
 
 ## Quick start
 
@@ -36,32 +45,33 @@ Download the [Windows x64 installer](https://github.com/dawn2766/codex-relay/rel
 
 1. **Sign in to Codex.** Choose **Sign in with ChatGPT** in Codex for Windows. Set **Settings → Model provider** to **OpenAI**.
 2. **Connect Relay.** Run the installer, leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, and click **Install and connect** (安装并接入).
-3. **Add a fallback API.** Open Relay from the system tray and click **Add** (添加). Enter an endpoint ID, HTTPS base URL, and separate API key. The provider must support the **Responses API** and your current model. To link an existing configuration, choose **Import from Codex** (从 Codex 导入).
+3. **Add a fallback API.** Open Relay from the system tray and click **Add** (添加). Enter an endpoint ID, an HTTPS base URL, and either a separate API key or the name of the environment variable that holds it. The provider must support the **Responses API** and your current model. To link an existing configuration, choose **Import from Codex** (从 Codex 导入).
 4. **Verify your first message.** Start a new local chat in Codex and send a message. Check the time and destination under **Latest inference** (最近推理). With plenty of quota left, you should see **Official** (官方).
 
 Connect before you run out of quota. If Codex has disabled the Send button, Relay receives no request and cannot re-enable it.
 
 <details>
-<summary>See the installer and an example endpoint</summary>
+<summary>Example fallback endpoint</summary>
 
-For an endpoint named `North`, the base URL might look like `https://north.example.com/v1`. Replace it with your provider's URL and leave off `/responses`. Enter either the name of an environment variable or the API key itself. [Import and configuration examples](docs/guide.en.md#download-and-install)
+This example stores the key in a Windows user environment variable named `NORTH_API_KEY`. Replace `https://north.example.com/v1` with your provider's base URL. Leave off `/responses`. Enter either the environment variable name or the key itself. [Import and configuration examples](docs/guide.en.md#download-and-install)
 
 <p align="center">
-  <img src="assets/setup.png" width="46%" alt="Installer showing endpoint domains, initial mode, and Follow Codex">
-  <img src="assets/editor.png" width="50%" alt="Endpoint editor with fields for ID, HTTPS base URL, and a choice of environment variable or API key">
+  <img src="assets/endpoint.png" width="500" alt="Example endpoint North with an HTTPS base URL. The key comes from NORTH_API_KEY, so the API key field is empty.">
 </p>
 
 </details>
 
 ## Automatic switching
 
-Suppose Codex finishes a test run with **5%** of your five-hour quota left. When Codex analyzes the failure logs, Relay sends that request to your fallback API. Once both quotas recover, the next request goes back to your subscription without a restart or a manual provider change.
+In this example, the five-hour quota drops from **8%** to **5%**. Relay sends the next request to the fallback endpoint North. Check **Latest inference** at the bottom of the dashboard to see which provider handled the request.
+
+![Two Relay dashboards in Automatic mode. The first request went to the subscription and the second to the fallback endpoint North. Both returned HTTP 200.](assets/switching.en.png)
 
 | Subscription status (default settings) | Next request in Automatic mode |
 | --- | --- |
 | Both quotas exceed their reserves and the subscription is available | Uses your ChatGPT subscription |
 | Five-hour quota falls to **5%** or below, or weekly quota to **2%** or below | Tries available fallback endpoints in priority order |
-| The five-hour quota has reset, but weekly quota is still at **2%** | Stays on the API until both quotas recover |
+| The five-hour quota has reset, but weekly quota is still at **2%** | Stays on the API until both quotas exceed their reserves |
 
 Set each threshold under **Reserves and alerts** (预留与提醒). A value of **0** disables early switching for that window. Relay can still try a fallback if OpenAI explicitly reports that quota is exhausted.
 
@@ -77,17 +87,14 @@ Choose a mode from the system tray. It takes effect on the next request. Drag th
 | Keep sensitive code away from third parties | **Official only**<br>仅官方 | Sends requests only to OpenAI, even if quota runs out |
 | Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses only the chosen API, even if it fails |
 
-<p align="center">
-  <img src="assets/dashboard.png" width="47%" alt="Dashboard with mode selection, endpoint priority, and latest inference">
-  <img src="assets/reserve.png" width="49%" alt="Independent five-hour and weekly reserves, notifications, and behavior when a key is missing">
-</p>
-
 ## FAQ
 
 <details>
-<summary><strong>Can I still use cloud sync, Dot, and plugins?</strong></summary>
+<summary><strong>What still counts toward my subscription quota?</strong></summary>
 
-Relay switches only the local inference and context compaction requests it can identify in Codex for Windows. Cloud sync, cross-device collaboration, Dot, and subscription-only plugins still use your account permissions, subject to workspace settings and service limits. GPT web search also depends on support from your API provider and model. The CLI, IDE, and hosted Codex Cloud tasks cannot use Relay's fallback keys.
+Your API provider bills local inference and context compaction requests that Relay sends to it. Requests already sent to OpenAI, tasks on other devices, and some ChatGPT features can still use subscription quota. For example, [creating or editing a ChatGPT Site](https://help.openai.com/en/articles/20001339-creating-and-using-chatgpt-sites) counts as Codex usage.
+
+Dot, voice, and remote connections still use OpenAI services and remain subject to your plan and workspace settings. The CLI, IDE, and hosted Codex Cloud tasks do not use Relay's fallback keys.
 
 </details>
 
