@@ -179,8 +179,9 @@ namespace CodexRelay {
         return app.ExitCode;
       }
     }
-    static void Main() {
+    [STAThread] static void Main(string[] args) {
       try {
+        if(args.Length==1 && args[0]=="--models"){Program.RunModelService();return;}
         bool first;
         using(var single=new Mutex(true,Scope+".watch",out first))
         using(var stop=new EventWaitHandle(false,EventResetMode.ManualReset,Scope+".watchStop")) {

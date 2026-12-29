@@ -3,6 +3,7 @@ import {createRelay} from './relay.mjs'
 import {Quota,monitor} from './quota.mjs'
 import {bind,discover,loadUser,matches,revision} from './discover.mjs'
 import {transport} from './transport.mjs'
+import {connectWebSocket} from './responses-ws.mjs'
 import {Availability} from './availability.mjs'
 import {modelIds} from './protocol.mjs'
 
@@ -42,12 +43,14 @@ function configure(msg,confirm=false) {
   const providers=external || unavailable?[]:bind(msg.providers,user,catalog.sites)
   const imports=catalog.sites.filter(p=>!msg.providers.some(s=>s.imported && matches(p,s))).length
   const unlinked=msg.providers.filter(s=>s.imported && !catalog.sites.some(p=>matches(p,s))).map(s=>s.id)
-  const mode = external?null:msg.mode
+  // A model-only listener never inherits a paid default or auto-failover.
+  const mode = external?null:msg.modelsOnly?'official':msg.mode
+  const switching=!!config && config.modelsOnly!==!!msg.modelsOnly
   if (!external && !unavailable && !['auto','official'].includes(mode) && !providers.some(p=>p.id===mode))
     throw new Error('invalid_mode')
   if(!unavailable)availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
-  config = {mode,providers,officialModels:modelIds(msg.officialModels),usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
+  config = {mode,providers,modelsOnly:!!msg.modelsOnly,officialModels:modelIds(msg.officialModels),usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
     get login(){return quota.login},strictReserve:msg.strictReserve===true,codexIm:msg.codexIm===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {
@@ -58,30 +61,30 @@ function configure(msg,confirm=false) {
     watcher?.close()
     watcher=null
     if(external)server?.closeTunnels()
-  } else if (!watcher || executable!==msg.executable) {
+  } else if (!watcher || switching || executable!==msg.executable) {
     watcher?.close()
     executable=msg.executable
     watcher = monitor(quota,executable,publish)
-    if(server)watcher.refresh()
+    if(server && !msg.modelsOnly)watcher.refresh()
   }
   if (server) return publish()
   const prefix = msg.prefix
   server = createRelay({prefix,bridgePort:msg.pipe?msg.port:undefined,quota,settings:()=>{
     if(!draining && revision()!==stamp)configure(current)
     return config
-  },send:req=>send(req),report,
+  },send:req=>send(req),connect:req=>connectWebSocket(req,send.agent),report,
     changed:publish,availability,
     active:(account,prepare,model,path)=>{
       recentModel=model
       recentPath=path
-      return prepare ? watcher?.prepare(account,model) : watcher?.active()
+      if(!current?.modelsOnly)return prepare ? watcher?.prepare(account,model) : watcher?.active()
     },
     authorize:account=>watcher?.verify(account)})
   server.on('error', () => process.exit(2))
   if (msg.pipe && !/^codex-relay-[0-9a-f]{32}$/.test(msg.pipe)) throw new Error('invalid_pipe')
   server.listen(msg.pipe?{path:'\\\\.\\pipe\\'+msg.pipe}:{port:msg.port,host:'127.0.0.1',exclusive:true},()=>{
     publish()
-    watcher?.refresh()
+    if(!current?.modelsOnly)watcher?.refresh()
   })
 }
 input.on('line',line=>{
@@ -97,10 +100,11 @@ input.on('line',line=>{
         watcher=null
         config={external:true,providers:[],usable:[]}
         availability.sync([])
-        server.closeTunnels()
+        server.closeTunnels(true)
         server.close()
         break
       case 'refresh': watcher?.request(msg.manual); break
+      case 'closeIdle': server?.closeIdleModels(); break
       case 'ping': publish(); break
       default: throw new Error('invalid_command')
     }

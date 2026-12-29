@@ -40,7 +40,7 @@ namespace CodexRelay {
       foreach(string rel in Package.Files.Keys) {
         try { File.Delete(Path.Combine(Folder,rel)); } catch {}
       }
-      foreach(string rel in new[]{"bin","src",""}) {
+      foreach(string rel in new[]{"bin",@"src\ws\lib",@"src\ws","src",""}) {
         try {Directory.Delete(Path.Combine(Folder,rel),false);} catch {}
       }
     }
@@ -140,12 +140,17 @@ namespace CodexRelay {
     public static void Restore() {
       Follow.Disable(Root);
       Entry.Detach(Local.Read<Settings>(SettingsFile));
+      File.Delete(Path.Combine(Root,Local.ModelMarker));
       Local.Signal(".retire");
     }
     static void CheckIdle(Settings cfg,string previous) {
       if(Entry.Read(SettingsFile)!=previous)throw new IOException("站点设置已变化，请重新打开安装程序。");
-      if(previous!="" && Local.HasConnections(cfg.port))
-        throw new IOException("有正在使用的连接。请等任务结束后稍候几秒再安装。");
+      if(previous=="" || !Local.HasConnections(cfg.port))return;
+      if(Local.Signal(".closeIdle"))for(int i=0;i<10;i++) {
+        Thread.Sleep(60);
+        if(!Local.HasConnections(cfg.port))return;
+      }
+      throw new IOException("有正在使用的连接。请等任务结束后稍候几秒再安装。");
     }
     public static void Install(Payload payload,Settings cfg,string previous,bool updateOnly=false,bool direct=false) {
       cfg.Validate();
@@ -153,7 +158,7 @@ namespace CodexRelay {
       bool attached=Entry.SetRoute(original,cfg,true)!=original;
       bool offline=updateOnly && !attached;
       bool enable=!offline && !direct;
-      bool waitForDesktop=enable && !cfg.alwaysOn && Follow.Desktop()==0;
+      bool waitForDesktop=enable && !cfg.alwaysOn && !File.Exists(Path.Combine(Root,Local.ModelMarker)) && Follow.Desktop()==0;
       if(direct && attached)throw new IOException("本机入口已接入，请先退出 Relay 后再选择直连安装。");
       if(!offline) {
         if(!String.Equals(path,Local.CodexConfig,StringComparison.OrdinalIgnoreCase))

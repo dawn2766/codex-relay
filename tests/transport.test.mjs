@@ -14,6 +14,9 @@ import {join} from 'node:path'
 import {transport} from '../src/transport.mjs'
 import {createRelay} from '../src/relay.mjs'
 import {Quota} from '../src/quota.mjs'
+import {WebSocket,WebSocketServer} from 'ws'
+import {connectWebSocket} from '../src/responses-ws.mjs'
+import {ModelCatalog} from '../src/catalog.mjs'
 
 async function start(t,server,options={}) {
   const sockets=new Set()
@@ -61,7 +64,7 @@ function localCertificate(t) {
     rmdirSync(dir)
   }
 }
-test('only switchable desktop WebSockets fall back to HTTP, official tunnels relay both ways and close',
+test('unidentified desktop WebSockets fall back to HTTP, official tunnels relay both ways and close',
   {timeout:7000},async t=>{
   const tls=localCertificate(t)
   if(!tls)return
@@ -111,6 +114,128 @@ test('only switchable desktop WebSockets fall back to HTTP, official tunnels rel
   assert.deepEqual(targets,official.map(([path])=>'https://chatgpt.com/backend-api/codex'+path))
   server.closeTunnels()
   await Promise.all(closed)
+})
+
+test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale sockets before dispatch',
+  {timeout:10000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const upstream=https.createServer(tls)
+  const ws=new WebSocketServer({server:upstream})
+  const calls=[],handshakes=[]
+  let refuse=false,held
+  ws.on('headers',fields=>fields.push('X-Codex-Turn-State: remote','Set-Cookie: private=1'))
+  ws.on('connection',(peer,req)=>{
+    peer.on('error',()=>{})
+    handshakes.push(req.headers)
+    peer.on('message',bytes=>{
+      calls.push(JSON.parse(bytes))
+      if(held){held.resolve(peer);return}
+      peer.send(JSON.stringify({type:'codex.rate_limits',rate_limits:{primary:{used_percent:97,window_minutes:300}}}))
+      peer.send(JSON.stringify({type:'response.completed',response:{id:'resp_'+calls.length}}))
+    })
+  })
+  upstream.listen(0,'127.0.0.1')
+  await once(upstream,'listening')
+  const prefix='/0123456789abcdef0123456789abcdef/codex'
+  const transportClient=transport('',{ca:tls.cert})
+  const model='gpt-6',site={id:'north',baseUrl:'https://north.test/v1',key:'north-private',models:[model]}
+  const cfg={mode:'auto',officialModels:[model],providers:[site]}
+  const catalog=new ModelCatalog()
+  catalog.sync(cfg)
+  const [official,north]=catalog.routes.keys()
+  const quota=new Quota()
+  quota.identify('acct')
+  const server=createRelay({prefix,quota,settings:()=>cfg,connect:req=>{
+    assert.ok(['https://north.test/v1/responses','https://chatgpt.com/backend-api/codex/responses'].includes(req.url))
+    const url='https://127.0.0.1:'+upstream.address().port+'/responses'
+    return connectWebSocket({...req,url,allowed:()=>!refuse && req.allowed()},transportClient.agent)
+  }})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeTunnels();server.close();ws.close();upstream.close();transportClient.close()})
+  const open=slug=>new Promise((resolve,reject)=>{
+    const client=new WebSocket('ws://127.0.0.1:'+server.address().port+prefix+'/responses',{headers:{
+      originator:'Codex Desktop',authorization:'Bearer test-private','chatgpt-account-id':'acct',cookie:'private',
+      'x-codex-turn-metadata':JSON.stringify({model:slug}),'x-codex-turn-state':'prior'}})
+    client.on('error',reject)
+    client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
+    client.once('upgrade',res=>{
+      assert.equal(res.headers['set-cookie'],undefined)
+      assert.equal(res.headers['x-codex-turn-state'],'remote')
+    })
+    client.once('open',()=>resolve(client))
+  })
+  const send=(client,slug,fields={})=>client.send(JSON.stringify({type:'response.create',model:slug,
+    account_id:'acct',input:slug,...fields}))
+  const turn=async (client,slug,fields)=>{
+    const next=once(client,'message')
+    send(client,slug,fields)
+    return JSON.parse((await next)[0])
+  }
+  assert.equal(await open(model),426)
+  const first=await open(north)
+  assert.equal(handshakes[0].authorization,'Bearer north-private')
+  assert.equal(handshakes[0].cookie,undefined)
+  assert.equal(handshakes[0]['chatgpt-account-id'],undefined)
+  assert.equal(handshakes[0]['x-codex-turn-state'],undefined)
+  assert.equal(JSON.parse(handshakes[0]['x-codex-turn-metadata']).model,model)
+  assert.equal((await turn(first,north)).response.id,'resp_1')
+  assert.deepEqual(calls[0],{type:'response.create',model,input:north})
+  assert.equal((await turn(first,north,{previous_response_id:'resp_1'})).response.id,'resp_2')
+  assert.equal(calls[1].previous_response_id,'resp_1')
+  const changed=once(first,'close')
+  send(first,official)
+  await changed
+  assert.equal(calls.length,2)
+  assert.equal(quota.windows.length,0)
+  const second=await open(official)
+  assert.equal(handshakes[1].authorization,'Bearer test-private')
+  assert.equal(handshakes[1].cookie,'private')
+  assert.equal((await turn(second,official)).type,'codex.rate_limits')
+  assert.equal(calls[2].account_id,'acct')
+  assert.equal(calls[2].model,model)
+  assert.equal(quota.windows[0].used,97)
+  const revoked=once(second,'close')
+  cfg.officialModels=[]
+  send(second,official)
+  await revoked
+  const third=await open(north)
+  const rotated=once(third,'close')
+  cfg.providers=[{...site,key:'updated'}]
+  send(third,north)
+  await rotated
+  assert.equal(calls.length,3)
+  refuse=true
+  assert.equal(await open(north),426)
+  assert.equal(handshakes.length,3)
+  cfg.providers=[{...site,httpOnly:true}]
+  refuse=false
+  assert.equal(await open(north),426)
+  cfg.mode='official'
+  const plain=await open(model)
+  const idle=once(plain,'close')
+  server.closeIdleModels()
+  await idle
+  assert.equal(handshakes.length,4)
+  // A previous connection's delta cannot be sent to a fresh upstream.
+  cfg.providers=[site]
+  const fresh=await open(north)
+  const stale=once(fresh,'close')
+  send(fresh,north,{previous_response_id:'resp_2'})
+  await stale
+  assert.equal(calls.length,3)
+  const live=await open(north)
+  held=Promise.withResolvers()
+  const completed=turn(live,north,{input:'x'.repeat(65536)})
+  const peer=await held.promise
+  const ended=once(live,'close')
+  server.closeIdleModels()
+  server.closeTunnels(true)
+  peer.send(JSON.stringify({type:'response.completed',response:{id:'last'}}))
+  assert.equal((await completed).response.id,'last')
+  await ended
+  assert.equal(calls.length,4)
 })
 
 test('TLS passthrough preserves compressed bytes, original length and upload backpressure',{timeout:7000},async t=>{

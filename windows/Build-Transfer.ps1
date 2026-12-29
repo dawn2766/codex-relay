@@ -31,8 +31,11 @@ $files=[ordered]@{
   'Bridge.ps1'=(Join-Path $PSScriptRoot 'Bridge.ps1')
   'Restore.ps1'=(Join-Path $PSScriptRoot 'Restore.ps1')
 }
-foreach ($module in @('protocol','quota','relay','transport','worker','discover','availability','catalog')) {
+foreach ($module in @('protocol','quota','relay','transport','worker','discover','availability','catalog','responses-ws')) {
   $files["src\$module.mjs"]=Join-Path $root "src\$module.mjs"
+}
+foreach ($name in @('LICENSE','index.js') + (Get-ChildItem "$root\node_modules\ws\lib\*.js" | ForEach-Object {"lib\$($_.Name)"})) {
+  $files["src\ws\$name"]=Join-Path $root "node_modules\ws\$name"
 }
 $manifest=Join-Path $build 'Manifest.cs'
 $code=@('using System.Collections.Generic; namespace CodexRelay { static class Package {',

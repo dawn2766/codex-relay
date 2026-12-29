@@ -54,7 +54,7 @@ namespace CodexRelay {
       }};
       var now=DateTime.Today.AddHours(10).AddMinutes(24);
       var snapshot=new State{ready=true,mode="auto",login="chatgpt",phase="running",usable=new[]{"North","Orbit"},
-        last=new Activity{at=new DateTimeOffset(now).ToUnixTimeSeconds(),kind="http",site="official",code=200},
+        last=new Activity{at=new DateTimeOffset(now).ToUnixTimeSeconds(),kind="ws",site="North",code=101},
         quota=new Quota {updated=new DateTimeOffset(now).ToUnixTimeSeconds(),windows=new[]{
           new Period{mins=300,used=28,reset=new DateTimeOffset(now.AddDays(1).AddHours(3)).ToUnixTimeSeconds()},
           new Period{mins=10080,used=43,reset=new DateTimeOffset(now.AddDays(4)).ToUnixTimeSeconds()}
@@ -63,6 +63,7 @@ namespace CodexRelay {
       var dash=new Dashboard(false);
       dash.Render(cfg,snapshot);
       Render(dash,"dashboard");
+      Render(new ModelExitDialog(),"model-exit");
       var official=new SiteModels(null,cfg);
       official.ShowModels(new[]{"gpt-6.3-astra","gpt-6.2-astra","gpt-6.2-sol","gpt-6.1-terra","gpt-6.1-sol","gpt-6-astra"});
       Render(official,"official-models");

@@ -101,7 +101,7 @@ namespace CodexRelay {
         int i=sites.FindIndex(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase));
         if(i<0)sites.Add(p);
         else {
-          if(sites[i].baseUrl==p.baseUrl)p.models=sites[i].models;
+          if(sites[i].baseUrl==p.baseUrl){p.models=sites[i].models;p.httpOnly=sites[i].httpOnly;}
           sites[i]=p;
         }
       }
@@ -173,7 +173,7 @@ namespace CodexRelay {
         }
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);return;}
-        if(site.baseUrl==original.baseUrl)site.models=original.models;
+        if(site.baseUrl==original.baseUrl){site.models=original.models;site.httpOnly=original.httpOnly;}
         else if(original.models.Length>0 && MessageBox.Show(this,"更换地址会清空该站点的模型列表，旧对话需重新选择模型。继续保存？",
           Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         Result=site;DialogResult=true;

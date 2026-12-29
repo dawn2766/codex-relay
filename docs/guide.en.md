@@ -97,6 +97,34 @@ The same model can appear under multiple endpoints. Reordering endpoints or rota
 
 This list does not restrict automatic fallback for regular models. Check that the endpoint supports the Responses API and your chosen model. A model ID alone cannot confirm tool support, context size, reasoning levels, or image support.
 
+### Keep models after exiting
+
+Once you have added a subscription model or a model on an enabled endpoint, click **Exit Relay** (退出 Relay) in the panel or choose an exit option in the tray menu.
+
+<p align="center"><img src="../assets/model-exit.png" width="470" alt="Exit options for keeping models available or restoring direct access"></p>
+
+| Choice | Next time you open Codex |
+| --- | --- |
+| **Keep models and exit** (保留模型并退出) | Labeled models keep their selected destination. Regular models use OpenAI only. Automatic switching, fixed routing, the tray, and alerts stop. Open Relay manually to restore your previous mode. |
+| **Exit completely** (完全退出) | Removes the local endpoint, stops automatic reconnection, and restores direct access. Saved choices return when you reconnect. If an old chat still shows a cached endpoint model, choose a regular model first. |
+
+The Codex build tested here sends a model ID when you change models within a thread. A [model catalog](https://developers.openai.com/codex/config-reference/) alone cannot assign a separate server and key to each choice. When you keep models, `RelayWatch.exe` takes over the loopback listener. It still handles requests and authentication headers. The worker starts on demand and exits 30 seconds after all connections close. The existing startup shortcut restores the listener at Windows sign-in. Reconnect manually if you disable that shortcut, remove the local endpoint, or change the default provider.
+
+### WebSocket and HTTP
+
+When Codex initiates a WebSocket connection and identifies the model during the handshake, Relay uses the following rules. **Latest inference** shows **WebSocket** or **HTTP**.
+
+| Selection | Transport |
+| --- | --- |
+| Explicit subscription model, or regular model in Official only or Keep models mode | Prefers an OpenAI WebSocket |
+| Endpoint model | Prefers the endpoint's WebSocket. Clear the checkbox in its **Models** dialog to use HTTP. A linked Codex provider with `supports_websockets = false` also uses HTTP. |
+| Regular model in Automatic or Fixed endpoint mode | Streams over HTTP with full context so the next request can change destinations |
+| Context compaction | Uses HTTP with the selected model's routing rules |
+
+[WebSocket continuation](https://developers.openai.com/api/docs/guides/websocket-mode/) can send only new input and the previous response ID. This reduces repeated uploads across turns and tool calls. Network and provider behavior still affect time to first token and reliability. Codex connects to the local listener, which connects to the upstream with the appropriate credentials. Each new request must match the connection's model and endpoint. Changing models closes the mismatched connection so Codex can reconnect with the full history.
+
+On a failed handshake, Relay returns 426 so Codex can submit the request over HTTP to the same destination. A conversation may stay on HTTP after fallback. To try WebSocket again, start a new chat with the intended model. Relay never resubmits an inference after a stream breaks. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+
 ## Automatic switching
 
 By default, **Automatic** switches to a third-party API when **5% of five-hour quota** or **2% of weekly quota** remains. Once both windows are above their respective reserve thresholds and the subscription is available again, the next inference request goes back to OpenAI.
@@ -219,9 +247,9 @@ Changing the default provider does not migrate conversations that are already lo
 
 For official streams using gzip, zstd, br or deflate, Relay reads quota events as it forwards the original compressed bytes to Codex. Third-party streams pass through directly and do not affect Relay's subscription readings. Servers should honor the client's `Accept-Encoding` header. The Codex build tested here advertises zstd and gzip. Forcing another compression format can trigger client retries.
 
-**Why might I see 426?** The built-in provider can try WebSocket first. For desktop inference that can switch endpoints, Relay returns 426 so Codex falls back to HTTP and supplies the full context. You can still change the next request's destination while pinned to an endpoint or using Official only. A reused [WebSocket connection](https://developers.openai.com/api/docs/guides/websocket-mode/) may carry only new input and a previous response ID. Another endpoint cannot retrieve that history. HTTP may upload more data, but the server can still reuse cached prefixes. Official connections such as voice that stay on one endpoint can still use WebSocket.
+**Why might I see 426?** This handshake response asks Codex to fall back to HTTP. See [WebSocket and HTTP](#websocket-and-http).
 
-**How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. Quota readings inform the panel and Automatic mode. They never redirect pinned requests. Relay does not import provider-specific headers, query parameters, retry policies or WebSocket settings. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
+**How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. Quota readings never redirect pinned requests. Relay does not import provider-specific headers, query parameters, or retry policies. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
 
 </details>
 
@@ -330,9 +358,10 @@ When Windows confirms shutdown, restart, or sign-out, Relay tries to remove its 
 | Action | Result |
 | --- | --- |
 | Close the panel with × | Keeps the current connection and Follow settings. When Relay is connected, reopen the panel from the tray. |
-| With Follow enabled, choose **Exit Relay** (退出 Relay) | Returns to a direct connection for this session and exits after in-flight requests finish. Switching providers while Follow is paused will not reopen Relay. Follow resumes the next time Codex starts. If Codex is connecting directly to a third party, reopening Relay manually can also resume Follow. |
+| Exit with configured models | Choose [Keep models and exit](#keep-models-after-exiting) or exit completely to restore direct access. |
+| Exit with Follow enabled and no configured models | Restores direct access for this session and exits after in-flight requests finish. Follow resumes the next time Codex starts. |
 | Turn off **Follow Codex** | If Relay is connected, it becomes always-on: the gateway stays up after Codex fully exits and is restored at the next Windows sign-in. If Relay is waiting for the next Codex launch, turning off Follow cancels the wait. |
-| Disable Relay long-term | Turn off Follow and choose **Exit Relay**, or remove the local endpoint with the installer. Endpoint settings and keys are retained. |
+| Disable Relay long-term | Choose **Exit completely** or remove the local endpoint with the installer. Endpoint settings and keys are retained. |
 | Run the installer → **Remove local endpoint** (移除本机入口) | Restores a direct connection. Keeps provider settings and shortcuts. Useful after an abnormal exit. Relay will not reconnect automatically at the next Windows sign-in. |
 | **Check for updates** → **Download and install** | The [in-app updater](#check-for-updates) waits for connections to become idle before installing. Updating in direct mode preserves the direct connection. |
 | Run a newer installer → **Update and connect** (更新并接入) | Wait for the current task to finish and save any endpoint edits first. Existing endpoints, their order, the port, mode, and reserve thresholds are retained. |

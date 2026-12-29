@@ -32,6 +32,7 @@ namespace CodexRelay {
         throw new IOException("无法设置本机连接的进程隔离。");
     }
     readonly TcpListener listener;
+    readonly Action wake;
     volatile bool closing;
     int active;
     // Requests arriving during startup or worker recovery wait on one
@@ -50,7 +51,8 @@ namespace CodexRelay {
       }
     }
     public int Connections {get{return Volatile.Read(ref active);}}
-    public Gateway(int port) {
+    public Gateway(int port,Action wake=null) {
+      this.wake=wake;
       listener=new TcpListener(IPAddress.Loopback,port);
       listener.ExclusiveAddressUse=true;
       KeepLocal(listener.Server);
@@ -64,7 +66,10 @@ namespace CodexRelay {
           if(Interlocked.Increment(ref active)>96) {
             Interlocked.Decrement(ref active);
             socket.Close();
-          } else Forward(socket);
+          } else {
+            Forward(socket);
+            if(Target==null && wake!=null)wake();
+          }
           continue;
         } catch {if(closing)return;}
         await Task.Delay(250).ConfigureAwait(false);

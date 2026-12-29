@@ -319,6 +319,14 @@ namespace CodexRelay {
             Wait(()=>host.Current.CanSelect() && host.Current.quota.reason=="reserve");
             ModeTest.Run();
             Check(lookups==1 && host.Config.executable==currentExe,"resolve the updated desktop path once across all selections");
+            Local.Change(c=>{c.officialModels=new[]{"gpt-6"};c.mode="north";});
+            Wait(()=>host.Current.mode=="north");
+            host.KeepModels(true);
+            Wait(()=>host.Current.mode=="official" && host.Current.modelsOnly);
+            Check(Local.Load().mode=="north" && File.Exists(Local.ModelFile),"exit policy does not change the pinned preference");
+            host.KeepModels(false);
+            Wait(()=>host.Current.mode=="north" && host.Current.CanSelect());
+            Check(!File.Exists(Local.ModelFile),"reopening the panel restores the original mode");
           }
         }
         return 0;

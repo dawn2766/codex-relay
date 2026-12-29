@@ -1,6 +1,6 @@
 {
   "name": "codex-relay",
-  "version": "1.16.0",
+  "version": "1.17.0",
   "private": true,
   "type": "module",
   "description": "Windows tray routing for Codex Responses requests",
@@ -9,11 +9,12 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "test:client": "node tests/native-parity.mjs && node tests/codex-session.mjs && node tests/codex-models.mjs && node tests/config-lifecycle.mjs",
+    "test:client": "node tests/native-parity.mjs && node tests/codex-session.mjs && node tests/codex-models.mjs && node tests/codex-models.mjs --ws && node tests/config-lifecycle.mjs",
     "test:windows": "node tools/check-windows.mjs"
   },
   "dependencies": {
-    "smol-toml": "1.9.1"
+    "smol-toml": "1.9.1",
+    "ws": "8.23.4"
   },
   "devDependencies": {
     "@resvg/resvg-js": "2.6.2"

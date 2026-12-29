@@ -4,6 +4,7 @@ import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
+import {bridgeResponses} from './responses-ws.mjs'
 import {readBody,decode,parseJSON,isAlias,officialHeaders,relayHeaders,relayBody,
   publicHeaders,hasOutput,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
 
@@ -129,7 +130,7 @@ function rejection(status,json,compact,bytes) {
   return typeof message==='string' && /^(?:404 page not found|not found|method not allowed|not implemented)$/i.test(message)?300:0
 }
 
-export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=>{},authorize=async()=>true,
+export function createRelay({prefix,quota,settings,send,connect,report=()=>{},active=()=>{},authorize=async()=>true,
   bridgePort,changed=()=>{},availability=new Availability(()=>quota.now())}) {
   if(!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix))throw new Error('bad_prefix')
   let host=''
@@ -209,7 +210,7 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
     const {mode,providers,strictReserve}=cfg
     if(cfg.external)return disconnected(res)
     const modelRequest=req.method==='POST' && (path==='/responses' || path==='/responses/compact')
-    if(signedOut(cfg) || (modelRequest && cfg.login && headers.authorization && !account)) {
+    if(signedOut(cfg) || (modelRequest && (cfg.login || cfg.modelsOnly) && headers.authorization && !account)) {
       report('local','login',0)
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
@@ -411,23 +412,66 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
   })
   server.on('listening',()=>{host='127.0.0.1:'+(bridgePort || server.address().port)})
   server.on('clientError',(_err,socket)=>socket.destroy())
-  const tunnels=new Set()
+  const tunnels=new Set(),connections=new Map()
+  server.closeIdleModels=()=>{for(const close of connections.values())close(false)}
+
+  async function upgradeModel(req,socket,head,reject) {
+    const source=req.headers,account=source['chatgpt-account-id'],cfg=settings()
+    const slug=switchableTurn(source,false,cfg.codexIm)?.model
+    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg))
+      return reject(426)
+    catalog.sync(cfg)
+    const alias=isAlias(slug)?slug:undefined
+    const route=alias?catalog.routes.get(slug):null
+    // Automatic switching needs full HTTP input for reserve decisions and
+    // failover. A plain model is eligible only when locked to OpenAI.
+    if(alias && !route)return reject(426)
+    if(!alias && (cfg.mode!=='official' || classify({model:slug})!=='inference'))return reject(426)
+    const site=route?.site,model=route?.model??slug
+    const allowed=()=>{
+      const s=settings()
+      if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
+         (source.originator==='codex-im' && !s.codexIm))return false
+      if(!site)return alias?s.officialModels?.includes(model):s.mode==='official'
+      return site.key && site.key!==source.authorization.slice(7) && s.providers.some(p=>
+        !p.disabled && !p.httpOnly && p.id===site.id && p.key===site.key &&
+        p.baseUrl===site.baseUrl && p.models?.includes(model))
+    }
+    if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
+    const headers=site?relayHeaders(source,cfg.providers,alias,model):officialHeaders(source,alias,model)
+    if(site)headers.authorization='Bearer '+site.key
+    // The previous HTTP connection can belong to a different provider.
+    delete headers[TURN_STATE]
+    const abort=new AbortController()
+    socket.once('close',()=>abort.abort())
+    const upstream=await connect({url:(site?.baseUrl??OFFICIAL)+'/responses',headers,allowed,signal:abort.signal})
+    if(!allowed()){upstream.peer.terminate();return reject(426)}
+    catalog.hint(upstream.headers,!site)
+    if(!site && quota.observeHeaders(account,model,upstream.headers))changed()
+    bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
+      authorize:()=>authorize(account),active:()=>active(account,false,model,'/responses'),
+      observe:event=>{if(quota.observeEvent(account,model,event))changed()},
+      report:(kind,code)=>report(site?.id??'official',kind,code)})
+  }
   server.on('upgrade',(req,socket,head)=>{
     socket.on('error',()=>socket.destroy())
     const reject=status=>socket.end('HTTP/1.1 '+status+' '+(http.STATUS_CODES[status]||'Error')+'\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
     const url=endpoint(req)
     if(!url || req.method!=='GET' || req.headers.upgrade?.toLowerCase()!=='websocket')return reject(404)
-    // A persistent Responses stream retains remote history and cannot switch
-    // providers mid-thread. Keep HTTP fallback even before IM opts in.
-    if(url.path==='/responses' && switchableTurn(req.headers,true))return reject(426)
+    tunnels.add(socket)
+    socket.once('close',()=>tunnels.delete(socket))
+    if(url.path==='/responses' && switchableTurn(req.headers,true)) {
+      // Only handshake failures can request HTTP fallback, before inference.
+      upgradeModel(req,socket,head,reject).catch(()=>reject(426))
+      return
+    }
     const allowed=()=>{
       const s=settings()
       return !s.external && !s.unavailable && !signedOut(s)
     }
     if(!allowed() || !req.headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(req.headers.authorization||''))return reject(403)
     const abort=new AbortController()
-    tunnels.add(socket)
-    socket.once('close',()=>{tunnels.delete(socket);abort.abort()})
+    socket.once('close',()=>abort.abort())
     const headers={...officialHeaders(req.headers),connection:'Upgrade',upgrade:'websocket'}
     send({url:OFFICIAL+url.suffix,method:'GET',upgrade:true,headers,allowed,signal:abort.signal}).then(r=>{
       if(!r.socket){r.stream.destroy();return reject(r.status)}
@@ -443,6 +487,11 @@ export function createRelay({prefix,quota,settings,send,report=()=>{},active=()=
       peer.pipe(socket).pipe(peer)
     }).catch(()=>reject(502))
   })
-  server.closeTunnels=()=>{for(const s of tunnels)s.destroy()}
+  server.closeTunnels=(drain=false)=>{
+    for(const socket of tunnels) {
+      if(drain && connections.has(socket))connections.get(socket)(true)
+      else socket.destroy()
+    }
+  }
   return server
 }

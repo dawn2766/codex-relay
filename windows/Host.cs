@@ -16,16 +16,17 @@ namespace CodexRelay {
     readonly Func<string> findCodex;
     readonly int self=Process.GetCurrentProcess().Id;
     readonly Gateway gate;
-    readonly Notification changes,refresh,viewQuota;
+    readonly Notification changes,refresh,viewQuota,closeIdle;
     Settings cfg;
     Func<bool> connectEntry;
     Process child;
     State state=new State();
     int failures,revision;
     string pipe,proxy,published,resolvedCodex;
-    DateTime retry,heard,nextConfigCheck,nextLookup,stamp;
+    DateTime retry,heard,nextConfigCheck,nextLookup,stamp,lastUse;
     bool closing,desktop,detached,waitingForInstall,locating;
     public bool Retiring {get;private set;}
+    public bool ModelsOnly {get;private set;}
     public bool Drained {get{return Retiring && !InUse;}}
     public bool Detached {get{return detached;}}
     public bool InUse {get{return gate.Connections!=0;}}
@@ -44,20 +45,23 @@ namespace CodexRelay {
         }
       }catch { /* An unverified or concurrently edited entry is left alone. */ }
     }
-    static bool CanResume(Settings requested) {
+    bool CanResume(Settings requested) {
       var latest=Local.Load();
       return latest.alwaysOn==requested.alwaysOn && Entry.Endpoint(latest)==Entry.Endpoint(requested) &&
-        String.Equals(Entry.PathFor(latest),Local.CodexConfig,StringComparison.OrdinalIgnoreCase) && Follow.Due(requested.alwaysOn);
+        String.Equals(Entry.PathFor(latest),Local.CodexConfig,StringComparison.OrdinalIgnoreCase) && Follow.Due(ModelsOnly || requested.alwaysOn);
     }
-    public Host(Control control,Func<bool> detector,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false) {
+    public Host(Control control,Func<bool> detector,bool installing=false,Func<string> lookup=null,bool connect=false,bool resuming=false,bool modelsOnly=false) {
       dispatcher=control;
       detect=detector;
       findCodex=lookup??Local.FindCodex;
       cfg=Local.Load();
+      ModelsOnly=modelsOnly;
+      if(modelsOnly && !cfg.HasModels())throw new IOException("没有配置可保留的模型。");
+      if(installing)lastUse=DateTime.UtcNow;
       if(!String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，未启动网关。");
       if(connect) {
-        if(resuming && !Follow.Due(cfg.alwaysOn))throw new IOException("自动启动已取消。");
+        if(resuming && !Follow.Due(ModelsOnly || cfg.alwaysOn))throw new IOException("自动启动已取消。");
         var requested=cfg;
         var commit=Entry.PrepareConnection(requested,findCodex,resuming);
         resolvedCodex=requested.executable;
@@ -75,17 +79,31 @@ namespace CodexRelay {
         if(!installing)throw new IOException("本机入口已移除。");
         detached=waitingForInstall=true;
       }
-      gate=new Gateway(cfg.port);
+      gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>{if(child==null)Tick();})));
       changes=Listen(".configure",()=>{
         Reload();
         if(child==null)Tick();
       });
       refresh=Listen(".refresh",()=>Refresh());
       viewQuota=Listen(".viewQuota",()=>Refresh(false));
+      closeIdle=Listen(".closeIdle",()=>Write(new {command="closeIdle"}));
       try {Tick();}catch{Dispose();throw;}
     }
     Notification Listen(string name,Action action) {
       return new Notification(name,()=>dispatcher.BeginInvoke(action));
+    }
+    // Switch the worker in place first. A live stream can finish on its
+    // original connection without delaying new official-only requests.
+    public void KeepModels(bool keep) {
+      if(Retiring || detached || !Entry.Owned(cfg))throw new IOException("模型入口已断开。");
+      if(keep) {
+        if(!Local.Load().HasModels())throw new IOException("请先配置要保留的模型。");
+        Follow.Disable(Local.Root);
+        Local.Atomic(Local.ModelFile,"1");
+      } else File.Delete(Local.ModelFile);
+      ModelsOnly=keep;
+      if(keep){Reload();Write(new {command="closeIdle"});}
+      else Refresh();
     }
     public bool Suspend(StopReason reason=StopReason.Disconnect) {
       if(Retiring)return true;
@@ -94,9 +112,10 @@ namespace CodexRelay {
       bool owned=Entry.Detach(cfg);
       bool ok=true;
       try {
+        if(ModelsOnly)File.Delete(Local.ModelFile);
         // A native provider switch can remove our URL in the same save.
         // Removing only the URL is an explicit disconnect.
-        if(reason!=StopReason.Disconnect && (owned || reason==StopReason.NativeProvider) &&
+        if(!ModelsOnly && reason!=StopReason.Disconnect && (owned || reason==StopReason.NativeProvider) &&
            !cfg.alwaysOn && !Local.Load().alwaysOn)Follow.Arm(reason==StopReason.UserExit);
         else Follow.Disable(Local.Root);
       } catch {ok=false;}
@@ -109,7 +128,7 @@ namespace CodexRelay {
       if(closing || Retiring)return;
       closing=Retiring=true;
       try {
-        if(Entry.Detach(cfg))Follow.OnNextLogin(cfg.alwaysOn);
+        if(Entry.Detach(cfg))Follow.OnNextLogin(ModelsOnly || cfg.alwaysOn);
       } catch { /* On a locked config the normal owned-entry startup still works. */ }
       gate.Dispose();
     }
@@ -125,11 +144,12 @@ namespace CodexRelay {
     }
     void Publish(bool force=true) {
       if(closing)return;
-      string phase=Retiring?"draining":state.ready?"running":child!=null?"starting":"retry";
+      string phase=Retiring?"draining":state.ready?"running":child!=null?"starting":ModelsOnly?"idle":"retry";
       if(!force && published!=null && state.phase==phase && state.desktop==desktop && state.detached==detached)return;
       // state.mode is the worker's acknowledgement, not the requested setting.
       state.controller=self;state.listening=!Retiring;state.desktop=desktop;
       state.detached=detached;
+      state.modelsOnly=ModelsOnly;
       state.phase=phase;
       var json=Local.Serialize(state);
       if(json==published)return;
@@ -166,8 +186,8 @@ namespace CodexRelay {
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
       // The worker validates the parsed TOML, including the active profile.
       // A locked or half-written file cannot authorize a permanent detach.
-      var sites=cfg.providers.Select(p=>p.Worker(waitingForInstall)).ToArray();
-      Write(new {command="configure",revision=++revision,mode=cfg.mode,waitingForInstall,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
+      var sites=cfg.providers.Where(p=>!ModelsOnly || p.models.Length!=0).Select(p=>p.Worker(waitingForInstall)).ToArray();
+      Write(new {command="configure",revision=++revision,mode=cfg.mode,modelsOnly=ModelsOnly,waitingForInstall,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
         cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,cfg.codexIm,cfg.officialModels,providers=sites});
     }
     public void Reload() {
@@ -220,7 +240,7 @@ namespace CodexRelay {
                 try {connected=connectEntry();}catch {connected=false;}
                 // A provider change during startup must not consume the
                 // user's follow request. The watcher will read the new file.
-                if(connected || cfg.alwaysOn)
+                if(connected || cfg.alwaysOn || ModelsOnly)
                   try {Follow.Disable(Local.Root);} catch { /* Keep serving a published entry. */ }
                 if(!connected){BeginDrain();return;}
                 connectEntry=null;
@@ -250,7 +270,15 @@ namespace CodexRelay {
       if(closing)return;
       if(Retiring){Publish(false);return;}
       var now=DateTime.UtcNow;
-      try {desktop=detect();}catch{}
+      if(!ModelsOnly)try {desktop=detect();}catch{}
+      if(ModelsOnly && !waitingForInstall && !InUse && (now-lastUse).TotalSeconds>=30) {
+        // Keep only the loopback listener. A new connection wakes the
+        // worker through the existing bounded queue, without polling Codex.
+        if(child!=null)StopWorker();
+        Publish(false);
+        return;
+      }
+      if(InUse || waitingForInstall)lastUse=now;
       if(waitingForInstall && connectEntry==null)try {
         if(Entry.Owned(cfg)) {
           waitingForInstall=false;
@@ -281,12 +309,12 @@ namespace CodexRelay {
       Publish(false);
     }
     public void Dispose() {
-      closing=true;changes.Dispose();refresh.Dispose();viewQuota.Dispose();gate.Dispose();StopWorker();
+      closing=true;changes.Dispose();refresh.Dispose();viewQuota.Dispose();closeIdle.Dispose();gate.Dispose();StopWorker();
       try {File.Delete(Local.Status);Local.Signal(".published");} catch {}
     }
   }
 
-  static class Program {
+  public static class Program {
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     static extern bool SetProcessDPIAware();
     [System.Runtime.InteropServices.DllImport("user32.dll")]
@@ -302,7 +330,7 @@ namespace CodexRelay {
           if(Local.Signal(updates?".updates":".activate"))return;
         }
         if(panel!=null)panel.Dispose();
-        panel=Process.Start(new ProcessStartInfo(Application.ExecutablePath,warm?"--warm-panel":updates?"--updates":"--panel"){
+      panel=Process.Start(new ProcessStartInfo(Path.Combine(Local.Root,"CodexRelay.exe"),warm?"--warm-panel":updates?"--updates":"--panel"){
           UseShellExecute=false,WorkingDirectory=Local.Root});
         if(!warm && panel!=null)AllowSetForegroundWindow(panel.Id);
       }catch {if(!warm)MessageBox.Show("无法打开面板，请检查安装文件。","Codex Relay");}
@@ -316,9 +344,11 @@ namespace CodexRelay {
       }
     }
     static void Retire(Host host,bool manual,bool resume=true) {
-      if(manual && MessageBox.Show(Local.ExitHelp(!host.Config.alwaysOn),
+      bool keep=resume && host.Config.HasModels();
+      if(manual && MessageBox.Show(keep?Local.ModelHelp:resume?Local.ExitHelp(!host.Config.alwaysOn):Local.DetachHelp,
         "Codex Relay",MessageBoxButtons.OKCancel,MessageBoxIcon.Information)!=DialogResult.OK)return;
       try {
+        if(keep){host.KeepModels(true);Local.Signal(".closePanel");return;}
         bool ok=host.Suspend(resume?StopReason.UserExit:StopReason.Disconnect);
         Local.Signal(".closePanel");
         if(!ok)MessageBox.Show("已恢复直连，无法更新自动启动设置。请用安装包修复 Relay。","Codex Relay");
@@ -371,11 +401,24 @@ namespace CodexRelay {
       string available=Updates.Hint().Available();
       menu.Items.Add(available==null?"检查更新…":"更新至 "+available+"…",null,(s,e)=>ShowPanel(updates:true));
       menu.Items.Add(new ToolStripSeparator());
-      menu.Items.Add("退出 Relay 并恢复直连",null,(s,e)=>Retire(host,true));
+      if(host.Config.HasModels()) {
+        menu.Items.Add("保留模型并退出",null,(s,e)=>Retire(host,true));
+        menu.Items.Add("完全退出并恢复直连",null,(s,e)=>Retire(host,true,false));
+      } else menu.Items.Add("退出 Relay 并恢复直连",null,(s,e)=>Retire(host,true));
+    }
+    // The wait helper takes over the port when the controller is idle.
+    // There is no second copy of routing logic or site credentials.
+    static void StartModels() {
+      using(Process.Start(new ProcessStartInfo(Path.Combine(Local.Root,Follow.Watcher),"--models"){
+        UseShellExecute=false,WorkingDirectory=Local.Root,CreateNoWindow=true})){}
+    }
+    public static void RunModelService() {
+      if(!SpinWait.SpinUntil(()=>!Local.Running(),5000) || !File.Exists(Local.ModelFile))return;
+      Main(new[]{"--startup","--models"});
     }
     [STAThread] static void Main(string[] args) {
       if(args.Contains("--detach") || args.Contains("--stop")) {
-        try {Follow.Disable(Local.Root);Entry.Detach(Local.Read<Settings>(Local.Config));Local.Signal(".closePanel");Local.Signal(".retire");}
+        try {Follow.Disable(Local.Root);Entry.Detach(Local.Read<Settings>(Local.Config));File.Delete(Local.ModelFile);Local.Signal(".closePanel");Local.Signal(".retire");}
         catch {Environment.ExitCode=2;}
         return;
       }
@@ -398,8 +441,10 @@ namespace CodexRelay {
       }
       bool resuming=args.Contains("--follow"),installing=args.Contains("--installing");
       bool startup=resuming || args.Contains("--startup"),connect=resuming || args.Contains("--connect");
+      bool helper=args.Contains("--models"),modelsOnly=helper || (installing && File.Exists(Local.ModelFile));
       if(!connect && !installing) {
         if(Local.Running()) {
+          if(!startup && File.Exists(Local.ModelFile) && Local.Signal(".resume"))return;
           if(args.Contains("--panel") || args.Contains("--updates"))Dashboard.Open(updates:args.Contains("--updates"));
           else if(!startup)ShowPanel();
           return;
@@ -407,7 +452,16 @@ namespace CodexRelay {
         try {
           var cfg=Local.Load();
           bool owned=Entry.Owned(cfg);
-          if(owned && String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase)) {
+          if(File.Exists(Local.ModelFile)) {
+            if(startup && cfg.HasModels() && (owned || Follow.Due(true))) {
+              if(!helper){StartModels();return;}
+              if(!owned)connect=resuming=true;
+            } else {
+              File.Delete(Local.ModelFile);
+              if(helper)return;
+            }
+          } else if(helper)return;
+          if(!helper && owned && String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase)) {
             // Recover an orphaned endpoint at login without loading the
             // provider catalogue or starting a worker before the desktop.
             bool detach=!cfg.alwaysOn && Follow.Desktop()==0;
@@ -418,7 +472,7 @@ namespace CodexRelay {
               owned=false;
             }
           }
-          if(!owned) {
+          if(!owned && !helper) {
             if(!cfg.alwaysOn && Follow.Pending(Local.Root)) {
               // Explicitly reopening Relay while using a native provider
               // resumes a previously paused follow, never a removed entry.
@@ -450,14 +504,15 @@ namespace CodexRelay {
           using(var official=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".official"))
           using(var retire=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".retire"))
           using(var pause=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".pause"))
+          using(var resume=new EventWaitHandle(false,EventResetMode.AutoReset,Local.Scope+".resume"))
           using(var control=new Control())
           using(var icon=ShellIcons.Tray())
           using(var tray=new NotifyIcon{Icon=icon,Text="Codex Relay"})
           using(var timer=new System.Windows.Forms.Timer{Interval=500}) {
             var handle=control.Handle;
-            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming))
+            using(var host=new Host(control,()=>Follow.Desktop()!=0,installing:installing,connect:connect,resuming:resuming,modelsOnly:modelsOnly))
             using(var menu=CreateTrayMenu(tray,host)) {
-              tray.Visible=true;
+              tray.Visible=!modelsOnly;
               var alerts=new QuotaAlerts();
               var updates=new UpdateSchedule();
               bool updateTip=false;
@@ -479,8 +534,24 @@ namespace CodexRelay {
                 if(stop.WaitOne(0) && !host.InUse){Application.ExitThread();return;}
                 if(retire.WaitOne(0))Retire(host,false,false);
                 else if(pause.WaitOne(0))Retire(host,false);
+                else if(resume.WaitOne(0) && host.ModelsOnly && !host.Detached) {
+                  try {
+                    host.KeepModels(false);
+                    tray.Visible=true;
+                    ShowPanel();
+                  }catch {MessageBox.Show("无法恢复 Relay，请检查本机入口和配置。","Codex Relay");}
+                }
                 if(official.WaitOne(0))ChangeMode(host,"official");
                 host.Tick();
+                if(host.Drained){Application.ExitThread();return;}
+                if(host.ModelsOnly) {
+                  tray.Visible=false;
+                  if(!helper && !host.Detached && !host.InUse && !Follow.Busy(".Setup")) {
+                    try {StartModels();Application.ExitThread();}
+                    catch {helper=true;} // Keep serving if the helper is unavailable.
+                  }
+                  return;
+                }
                 if(host.Config.alwaysOn || host.Detached || host.Current.desktop || Follow.Busy(".Setup"))absent.Reset();
                 else if(!absent.IsRunning)absent.Start();
                 else if(absent.ElapsedMilliseconds>=1500 && Follow.Desktop()==0) {
@@ -489,7 +560,6 @@ namespace CodexRelay {
                   try {host.Suspend(StopReason.DesktopExit);Local.Signal(".closePanel");}
                   catch {absent.Restart();}
                 }
-                if(host.Drained){Application.ExitThread();return;}
                 string warning=alerts.Update(host.Current,host.Config,Local.Now);
                 if(warning!=null)try {
                   updateTip=false;

@@ -77,6 +77,15 @@ test('a removed, redirected or re-keyed site is suspended without transferring i
   assert.equal(bind([{...s,disabled:true}],raw)[0].key,'')
 })
 
+test('HTTP-only preferences from either the model picker or its linked provider prevent WebSocket upgrades',()=>{
+  const site={...discover(raw).sites[0],key:'first-key'}
+  const linked=supports_websockets=>doc({...entry,supports_websockets})
+  assert.equal(bind([site],raw)[0].httpOnly,false)
+  assert.equal(bind([site],linked(false))[0].httpOnly,true)
+  assert.equal(bind([site],linked(true))[0].httpOnly,false)
+  assert.equal(bind([{...site,httpOnly:true}],linked(true))[0].httpOnly,true)
+})
+
 test('inline keys are resolved by the worker, never printed in discovery or parser errors',t=>{
   const dir=mkdtempSync(join(tmpdir(),'relay-fixture-'))
   const file=join(dir,'config.toml')

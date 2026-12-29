@@ -161,7 +161,7 @@ namespace CodexRelay {
             asset.digest,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException();
         if(Local.HasConnections(port)) {
           waiting();
-          do {await Task.Delay(2000,token);} while(Local.HasConnections(port));
+          do {Local.Signal(".closeIdle");await Task.Delay(2000,token);} while(Local.HasConnections(port));
         }
         token.ThrowIfCancellationRequested();
 #if RELAY_TEST

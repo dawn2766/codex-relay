@@ -69,7 +69,7 @@ export function bind(entries,config={},available=discover(config).sites) {
     if(!s.imported)return s
     const match=available.find(p=>matches(p,s))
     const key=!match?'':match.inline?config.model_providers[s.id].experimental_bearer_token:s.key
-    return {...s,key}
+    return {...s,key,httpOnly:s.httpOnly || (match && config.model_providers[s.id].supports_websockets===false)}
   }))
 }
 

@@ -14,6 +14,21 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace CodexRelay {
+  sealed class ModelExitDialog : Ui {
+    public bool Keep;
+    public ModelExitDialog():base("退出 Codex Relay",510,true) {
+      var options=new StackPanel();
+      options.Children.Add(Row(Symbol("models",Teal,18),Gap(Txt("保留模型",15,Ink,true),8)));
+      options.Children.Add(Gap(Paragraph("关闭托盘、自动切站和提醒。普通模型只走官方，带站点名的模型仍按该站计费。"),26,5));
+      options.Children.Add(Gap(Paragraph("轻量助手保留本机入口，按需转发。重启 Codex 后仍可用，重新打开 Relay 可恢复原模式。",Teal),26,6));
+      options.Children.Add(Gap(Separator(),0,14,0,14));
+      options.Children.Add(Row(Symbol("exit",Gray,18),Gap(Txt("完全退出",15,Ink,true),8)));
+      options.Children.Add(Gap(Paragraph("移除本机入口，停止自动接入并恢复 Codex 直连。模型配置会保存，下次接入后可用。"),26,5));
+      Body.Children.Add(Box(options,White,16,12));
+      FormActions(Btn("保留模型并退出",()=>{Keep=true;DialogResult=true;},Teal,White),
+        Btn("完全退出",()=>DialogResult=true,White,Ink));
+    }
+  }
   class Dashboard : Ui {
     Settings cfg;
     State state;
@@ -261,8 +276,14 @@ namespace CodexRelay {
         }catch {Warn("无法更新跟随设置，请检查安装目录。");}
         return;
       }
-      if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
-      if(!Local.Signal(".pause"))Refresh(true);
+      string action=".pause";
+      if(cfg.HasModels()) {
+        var dialog=new ModelExitDialog();
+        Modal(this,dialog);
+        if(dialog.DialogResult!=true)return;
+        if(!dialog.Keep)action=".retire";
+      } else if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
+      if(!Local.Signal(action))Refresh(true);
     }
     async void Enable() {
       if(connecting || !Direct || scanning || catalog==null || catalog.custom || Local.Running())return;
@@ -333,7 +354,8 @@ namespace CodexRelay {
       follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
       follow.ToolTip=direct?"关闭后取消自动接入并停止启动助手。":"开启后，Codex 退出时释放端口，只保留启动助手。\n关闭后网关常驻，直到手动退出。";
       close.ToolTip=pending?"关闭面板，保留自动接入":direct?"关闭面板":"关闭面板，保留托盘服务";
-      quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
+      quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":
+        cfg.HasModels()?"退出时可保留模型或恢复直连":"关闭网关并恢复 Codex 直连";
       if(direct) {
         requestDeadline=0;
         bool draining=state.phase=="draining";
@@ -468,6 +490,7 @@ namespace CodexRelay {
       }
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
+        a.kind=="ws"?"WebSocket":a.kind=="wsError"?"WebSocket 请求失败":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="model"?"指定模型不可用，请检查配置或切换模型":
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
@@ -723,7 +746,11 @@ namespace CodexRelay {
       if(dialog.DialogResult!=true)return;
       Save(c=>{
         if(site==null)c.officialModels=dialog.Result;
-        else c.providers.Single(site.Matches).models=dialog.Result;
+        else {
+          var saved=c.providers.Single(site.Matches);
+          saved.models=dialog.Result;
+          saved.httpOnly=dialog.HttpOnly;
+        }
       });
     }
     void Edit(Site site) {

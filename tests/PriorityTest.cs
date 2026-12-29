@@ -61,6 +61,10 @@ namespace CodexRelay {
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-5000,Top=-5000};
       try {
         panel.Show();
+        var ws=Find<CheckBox>(panel).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c).Contains("WebSocket"));
+        Check(ws.IsChecked==true && !panel.HttpOnly,"explicit site models prefer WebSocket by default");
+        ws.IsChecked=false;
+        Check(panel.HttpOnly && !site.httpOnly,"HTTP-only changes remain local until saved");
         var list=Find<ListBox>(panel).Single();
         var field=Find<TextBox>(panel).Single();
         Func<string,Button> action=name=>Find<Button>(panel).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);

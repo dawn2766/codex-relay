@@ -76,6 +76,10 @@ Click **Official models** (官方模型) on the ChatGPT quota card or **Models**
 
 Switching models leaves the panel settings and other conversations unchanged. [Setup and refresh instructions](docs/guide.en.md#choose-a-model-per-conversation)
 
+**Keep your models after exiting.** Once you have configured models, click **Exit Relay** → **Keep models and exit** (保留模型并退出). The tray and automatic switching stop. A lightweight helper keeps the local endpoint available across Codex restarts. Regular models use OpenAI only. Labeled models keep their selected destination. [Exit options](docs/guide.en.md#keep-models-after-exiting)
+
+**WebSocket.** Explicit subscription and endpoint models can reuse context over a supported connection. **Latest inference** shows the transport. For incompatible providers, turn off the WebSocket preference in that endpoint's **Models** dialog. [When WebSocket is used](docs/guide.en.md#websocket-and-http)
+
 ## Automatic switching
 
 In this example, the five-hour quota drops from **8%** to **5%**. Relay sends the next request to the fallback endpoint North. Check **Latest inference** at the bottom of the dashboard to see which provider handled the request.

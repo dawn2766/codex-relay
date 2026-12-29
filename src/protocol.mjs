@@ -8,7 +8,7 @@ const codecs = new Map([
   ['br',{decode:promisify(brotliDecompress),stream:createBrotliDecompress}],
   ['zstd',{decode:promisify(zstdDecompress),stream:createZstdDecompress}]
 ])
-const MAX_BODY = 128 * 1024 * 1024
+export const MAX_BODY = 128 * 1024 * 1024
 
 export async function readBody(stream, max = MAX_BODY) {
   const chunks = []
@@ -38,7 +38,7 @@ export function modelIds(models=[]) {
 
 export function parseProviders(entries) {
   const seen = new Set(['auto','official','openai','local','chatgpt'])
-  return entries.map(({id,baseUrl,key,models}) => {
+  return entries.map(({id,baseUrl,key,models,httpOnly}) => {
     const u = new URL(baseUrl)
     if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
@@ -46,7 +46,7 @@ export function parseProviders(entries) {
         !/^[a-z0-9/_.~-]*$/i.test(u.pathname) || /\/responses\/*$/i.test(u.pathname) || baseUrl.includes('..') ||
         (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
     seen.add(id.toLowerCase())
-    return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||'',models:modelIds(models)}
+    return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||'',models:modelIds(models),httpOnly:httpOnly===true}
   })
 }
 

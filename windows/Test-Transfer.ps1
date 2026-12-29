@@ -17,6 +17,9 @@ $bundle=$assembly.CreateInstance('CodexRelay.Payload')
 if(!$bundle){throw 'Cannot validate payload'}
 try {
   $trial=$bundle.Folder
+  & (Join-Path $trial 'bin\node.exe') -e "const ws=require(process.argv[1]);if(!ws.WebSocketServer||!ws.WebSocket)process.exit(1)" (Join-Path $trial 'src\ws\index.js')
+  if($LASTEXITCODE){throw 'Missing WebSocket module in installed payload'}
+  'Verified bundled WebSocket implementation'
   $cfg=$files::NewSettings($trial,(Join-Path $base 'mock-codex.exe'))
   if($cfg.providers.Count){throw 'Found a preconfigured site'}
   $env:CODEX_HOME=$base

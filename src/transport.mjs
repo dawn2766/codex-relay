@@ -44,5 +44,7 @@ export function transport(proxy,{connectMs=15000,idleMs=300000,ca}={}) {
     })
   }
   open.close=()=>agent.destroy()
+  // WebSocket handshakes share the proxy, trust store and destination limits.
+  open.agent=agent
   return open
 }

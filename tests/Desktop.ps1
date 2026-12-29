@@ -64,6 +64,19 @@ $app=Join-Path $base 'CodexRelay.exe'
 if($LASTEXITCODE){throw 'Controller compilation failed'}
 $file=Join-Path $base 'config.toml'
 $status=Join-Path $base 'runtime.json'
+# Status is replaced atomically, including immediately after a response.
+# Let the publisher rename the open file and retry transient sharing failures.
+function Read-TestStatus {
+  for($attempt=0;;$attempt++){
+    try {
+      $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
+      try {return ([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
+    } catch [IO.IOException] {
+      if($attempt -ge 10){throw}
+      Start-Sleep -Milliseconds 20
+    }
+  }
+}
 $settings=Join-Path $base 'settings.json'
 $cfg.configPath=$file
 $cfg.quotaAlerts=$false
@@ -124,8 +137,7 @@ try {
   $ready=$false
   for ($i=0;$i -lt 100 -and !$controller.HasExited;$i++){
     try {
-      $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
-      try {$state=([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
+      $state=Read-TestStatus
       if($state.ready -and $state.login -eq 'chatgpt'){$ready=$true;break}
     } catch [IO.IOException] { } # First publish or a transient sharing violation during replacement.
     Start-Sleep -Milliseconds 75
@@ -153,7 +165,7 @@ if($LASTEXITCODE){throw 'Fixture compilation failed'}
 function Build-TestWatcher([switch]$Legacy) {
   $flags='WATCHER,RELAY_TEST'
   if($Legacy){$flags+=',LEGACY_WINDOWS'}
-  & $compiler /nologo /platform:x64 /optimize+ /target:winexe "/define:$flags" "/out:$watch" (Join-Path $root 'windows\Follow.cs')
+  & $compiler /nologo /platform:x64 /optimize+ /target:winexe "/define:$flags" "/r:$app" "/out:$watch" (Join-Path $root 'windows\Follow.cs')
   if($LASTEXITCODE){throw 'Watcher compilation failed'}
 }
 Build-TestWatcher
@@ -171,8 +183,7 @@ function Wait-TestState([scriptblock]$Predicate,[string]$Label) {
 }
 function Test-Connected {
   if(!(Test-Path -LiteralPath $status)){return $false}
-  $stream=[IO.File]::Open($status,'Open','Read',([IO.FileShare]::Read -bor [IO.FileShare]::Delete))
-  try {$info=([IO.StreamReader]::new($stream)).ReadToEnd() | ConvertFrom-Json} finally {$stream.Dispose()}
+  $info=Read-TestStatus
   return $info.ready -and $info.login -eq 'chatgpt' -and !$info.detached -and
     [IO.File]::ReadAllText($file).StartsWith('openai_base_url') -and !(Get-TestRelayProcess $watch)
 }
@@ -181,7 +192,7 @@ function Test-Waiting([string]$Expected=$original) {
     !(Test-Path -LiteralPath $status) -and [IO.File]::ReadAllText($file) -ceq $Expected -and
     !([Net.NetworkInformation.IPGlobalProperties]::GetIPGlobalProperties().GetActiveTcpListeners().Port -contains $port)
 }
-function Assert-ImRoute([string]$Expected) {
+function Assert-TestRoute([string]$Expected,[string]$Model='gpt-6.3-astra',[string]$Origin='codex-im') {
   $request=[Net.WebRequest]::Create("http://127.0.0.1:$port$($cfg.prefix)/responses")
   $request.Proxy=$null
   $request.KeepAlive=$false
@@ -189,15 +200,37 @@ function Assert-ImRoute([string]$Expected) {
   $request.ContentType='application/json'
   $request.Headers['Authorization']='Bearer test-chat'
   $request.Headers['ChatGPT-Account-Id']='test-account'
-  $request.Headers['Originator']='codex-im'
-  $bytes=[Text.Encoding]::UTF8.GetBytes('{"model":"gpt-6.3-astra","input":"IM fixture"}')
+  $request.Headers['Originator']=$Origin
+  $bytes=[Text.Encoding]::UTF8.GetBytes((@{model=$Model;input='local fixture'}|ConvertTo-Json))
   $stream=$request.GetRequestStream()
   try {$stream.Write($bytes,0,$bytes.Length)}finally{$stream.Dispose()}
   $reply=$request.GetResponse()
   try {
     $data=([IO.StreamReader]::new($reply.GetResponseStream())).ReadToEnd() | ConvertFrom-Json
-    if($data.output[0] -cne $Expected){throw "Incorrect IM route, expected $Expected"}
+    if($data.output[0] -cne $Expected){throw "Incorrect $Origin route, expected $Expected"}
   } finally {$reply.Dispose()}
+}
+function Test-ModelHelper([int]$ControllerId=0) {
+  if(!(Test-Path -LiteralPath $status) -or (Get-TestRelayProcess $app) -or !(Get-TestRelayProcess $watch)){return $false}
+  $info=Read-TestStatus
+  return $info.modelsOnly -and $info.listening -and !$info.detached -and (!$ControllerId -or
+    ($info.controller -eq $ControllerId -and $info.ready -and $info.mode -eq 'official' -and $info.last.site -eq 'official'))
+}
+function Assert-ModelRoutes {
+  $client=New-Object Net.WebClient
+  $client.Proxy=$null
+  $client.Encoding=[Text.Encoding]::UTF8
+  $client.Headers['Originator']='Codex Desktop'
+  $client.Headers['ChatGPT-Account-Id']='test-account'
+  $client.Headers['Authorization']='Bearer test-chat'
+  try {
+    $models=($client.DownloadString("http://127.0.0.1:$port$($cfg.prefix)/models") | ConvertFrom-Json).models
+    if($models.Count -ne 3 -or $models[2].display_name -notlike 'north *'){throw 'Missing endpoint model after exit'}
+    Assert-TestRoute 'chatgpt.com' $models[0].slug 'Codex Desktop'
+    Assert-TestRoute 'north.example.com' $models[2].slug 'Codex Desktop'
+    Assert-TestRoute 'chatgpt.com' $models[1].slug 'Codex Desktop'
+    Assert-TestRoute 'chatgpt.com'
+  } finally {$client.Dispose()}
 }
 function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
   $checks=[IO.File]::ReadAllText($log)
@@ -249,7 +282,7 @@ try {
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   $desktop=Start-TestDesktop
   Wait-TestState {Test-Connected} 'restarting after manual quit reconnects automatically'
-  $worker=Get-Process -Id ([IO.File]::ReadAllText($status) | ConvertFrom-Json).pid
+  $worker=Get-Process -Id (Read-TestStatus).pid
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   Wait-TestState {$worker.HasExited -and (Test-Waiting)} 'desktop exit closes gateway, worker and tray and restores config'
   $watcher=Get-TestRelayProcess $watch
@@ -358,20 +391,20 @@ try {
   [IO.File]::WriteAllText($marker,'-1')
   $controller=Start-Process -FilePath $app -ArgumentList '--startup' -WorkingDirectory $base -WindowStyle Hidden -PassThru
   Wait-TestState {(Test-Connected) -and !(Test-Path -LiteralPath $marker)} 'Windows login resumes resident gateway with no desktop open'
-  $revision=([IO.File]::ReadAllText($status) | ConvertFrom-Json).revision
-  Assert-ImRoute 'chatgpt.com'
+  $revision=(Read-TestStatus).revision
+  Assert-TestRoute 'chatgpt.com'
   $cfg.codexIm=$true
   [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json -Depth 4))
   Invoke-TestRelay '--refresh'
-  Wait-TestState {([IO.File]::ReadAllText($status) | ConvertFrom-Json).revision -gt $revision} 'resident gateway reloads IM opt-in'
-  Assert-ImRoute 'north.example.com'
+  Wait-TestState {(Read-TestStatus).revision -gt $revision} 'resident gateway reloads IM opt-in'
+  Assert-TestRoute 'north.example.com'
   $desktop=Start-TestDesktop
-  Wait-TestState {([IO.File]::ReadAllText($status) | ConvertFrom-Json).desktop} 'desktop detected during resident IM routing'
-  Assert-ImRoute 'north.example.com'
+  Wait-TestState {(Read-TestStatus).desktop} 'desktop detected during resident IM routing'
+  Assert-TestRoute 'north.example.com'
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
-  Wait-TestState {!([IO.File]::ReadAllText($status) | ConvertFrom-Json).desktop} 'desktop exit detected'
+  Wait-TestState {!(Read-TestStatus).desktop} 'desktop exit detected'
   Start-Sleep -Milliseconds 2500
-  Assert-ImRoute 'north.example.com'
+  Assert-TestRoute 'north.example.com'
   Wait-TestState {!$controller.HasExited -and (Test-Connected)} 'Codex IM stays on automatic fallback before, during and after desktop use'
   $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
   try {[void]$event.Set()}finally{$event.Dispose()}
@@ -385,6 +418,47 @@ try {
   $controller=Start-Process -FilePath $app -ArgumentList '--startup' -WorkingDirectory $base -WindowStyle Hidden -PassThru
   Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $marker) -and
     [IO.File]::ReadAllText($file) -ceq $foreign -and [IO.File]::ReadAllText($log) -ceq $before} 'resident login preserves a new native provider without checking credentials'
+
+  # Keep the model picker, but close the panel, tray and automatic routing.
+  [IO.File]::Move($watch+'.missing',$watch)
+  $cfg.alwaysOn=$false
+  $cfg.mode='north'
+  $cfg.providers[0].models=@('gpt-6')
+  $cfg.officialModels=@('gpt-6')
+  [IO.File]::WriteAllText($settings,($cfg|ConvertTo-Json -Depth 5))
+  [IO.File]::WriteAllText($file,$original)
+  $desktop=Start-TestDesktop
+  $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru
+  Wait-TestState {Test-Connected} 'starting with pinned site and model aliases'
+  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
+  try {[void]$event.Set()}finally{$event.Dispose()}
+  Wait-TestState {$controller.HasExited -and (Test-ModelHelper)} 'exit transfers to the model listener without the tray'
+  if((Read-TestStatus).pid){throw 'Model helper started a worker before a request'}
+  Assert-ModelRoutes
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  $worker=Get-Process -Id (Read-TestStatus).pid
+  if(!$worker.WaitForExit(35000)){throw 'The idle model worker did not release its credentials and memory'}
+  Wait-TestState {(Read-TestStatus).phase -eq 'idle'} 'idle listener releases worker after 30 seconds'
+  $helper=Get-TestRelayProcess $watch
+  $cpu=$helper.TotalProcessorTime
+  Start-Sleep -Milliseconds 2500
+  $helper.Refresh()
+  "OK  idle model helper private memory $([Math]::Round($helper.PrivateMemorySize64/1MB,1)) MiB and CPU $(($helper.TotalProcessorTime-$cpu).TotalMilliseconds) ms over 2500 ms"
+  $desktop=Start-TestDesktop
+  Assert-ModelRoutes
+  Wait-TestState {Test-ModelHelper $helper.Id} 'same listener serves explicit models and only sends ordinary requests to the subscription after restart'
+  if(([IO.File]::ReadAllText($settings)|ConvertFrom-Json).mode -ne 'north'){throw 'Lost the original pinned preference'}
+  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.stop')
+  try {[void]$event.Set()}finally{$event.Dispose()}
+  Wait-TestState {!(Get-TestRelayProcess $watch)} 'model helper stops for an update'
+  [IO.File]::WriteAllText($file,$original)
+  [IO.File]::WriteAllText($marker,'-1')
+  Invoke-TestRelay '--startup'
+  Wait-TestState {Test-ModelHelper} 'Windows login restores model listener only'
+  Assert-ModelRoutes
+  Invoke-TestRelay '--detach'
+  Wait-TestState {!(Get-TestRelayProcess $watch) -and !(Test-Path -LiteralPath (Join-Path $base 'models-only')) -and
+    [IO.File]::ReadAllText($file) -ceq $original} 'full disconnect clears model listener and restores the user config'
 }finally{
   foreach($path in @($fixture,$watch,$app)){
     foreach($process in (Get-TestRelayProcess $path)) {
