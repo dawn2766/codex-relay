@@ -59,8 +59,227 @@ async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
     {method:'POST',headers:{...chat,...extra}, body:Buffer.isBuffer(body)?body:JSON.stringify(body)})
   const targets=()=>calls.map(r=>new URL(r.url).hostname)
-  return {events,config,quota,calls,request,targets,address}
+  const models=(extra={})=>fetch(address+prefix+'/models?client_version=fixture',{headers:{...chat,...extra}})
+  return {events,config,quota,calls,request,targets,address,models,server}
 }
+
+const upstreamModels={models:[{slug:prompt.model,display_name:'Default',priority:1,visibility:'list',
+  supported_reasoning_levels:[{effort:'medium'}],upgrade:{model:'new'}},{slug:'hidden',priority:2,visibility:'hide'}],
+  extension:'kept'}
+const manual='org/coder-v2:free'
+const modelSites=()=>sites.map((p,i)=>({...p,models:i===2?[prompt.model,manual]:[prompt.model]}))
+const withList=send=>req=>req.method==='GET'?response(200,upstreamModels):send(req)
+
+test('subscription picker bypasses reserve and fixed mode without exposing the turn to a paid site',async t=>{
+  const r=await setup(t,withList(noQuota),()=>assert.fail('paid route'))
+  r.config.officialModels=[prompt.model,manual]
+  r.config.providers=modelSites()
+  r.quota.configure()
+  const {models}=await (await r.models()).json()
+  const {slug}=models[2]
+  assert.equal(models[2].display_name,'官方 · '+prompt.model)
+  assert.equal(models[3].display_name,'官方 · '+manual)
+  assert.notEqual(slug,models[4].slug)
+  assert.deepEqual(models[2].supported_reasoning_levels,upstreamModels.models[0].supported_reasoning_levels)
+  const metadata={'x-codex-turn-metadata':JSON.stringify({model:slug,turn_id:'test'})}
+  const body={...prompt,model:slug,account_id:'alice',identity:'native',client_metadata:metadata}
+  const raw=zstdCompressSync(JSON.stringify(body))
+  for(const mode of ['auto','north','official']) {
+    r.config.mode=mode
+    if(mode==='auto')assert.equal(r.quota.canRoute('alice',prompt.model),false)
+    else r.quota.update(rate(100,100))
+    for(const path of ['/responses','/responses/compact']) {
+      const result=await r.request(path,raw,{...metadata,'content-encoding':'zstd','x-codex-routing-hint':'model='+slug})
+      assert.equal(result.status,429)
+      assert.equal((await result.json()).error.type,'usage_limit_reached')
+      const req=r.calls.at(-1)
+      assert.equal(req.url,'https://chatgpt.com/backend-api/codex'+path)
+      for(const name of ['authorization','chatgpt-account-id','cookie'])assert.equal(req.headers[name],chat[name])
+      assert.equal(req.headers['content-encoding'],undefined)
+      assert.equal(req.headers['content-length'],undefined)
+      assert.equal(req.headers['x-codex-routing-hint'],'model='+prompt.model)
+      const turn=JSON.stringify({model:prompt.model,turn_id:'test'})
+      assert.equal(req.headers['x-codex-turn-metadata'],turn)
+      assert.deepEqual(JSON.parse(req.body),{...body,model:prompt.model,client_metadata:{'x-codex-turn-metadata':turn}})
+      assert.equal(r.config.mode,mode)
+    }
+  }
+  assert.equal(r.calls.length,7)
+})
+
+test('a manually added official-only model works without sites and is revoked immediately on removal',async t=>{
+  const r=await setup(t,withList(success))
+  r.config.providers=[]
+  r.config.officialModels=[manual]
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const request=()=>r.request('/responses',{...prompt,model:slug})
+  assert.equal((await request()).status,200)
+  assert.equal(JSON.parse(r.calls.at(-1).body).model,manual)
+  assert.equal(r.calls.at(-1).allowed(),true)
+  r.config.officialModels=[]
+  assert.equal(r.calls.at(-1).allowed(),false)
+  assert.equal((await request()).status,400)
+  assert.deepEqual(r.targets(),['chatgpt.com','chatgpt.com'])
+})
+
+test('subscription quota readings affect the next automatic turn but never reroute the explicit selection',async t=>{
+  const r=await setup(t,withList(()=>{
+    const res=success()
+    res.headers['x-codex-primary-window-minutes']='300'
+    res.headers['x-codex-primary-used-percent']='96'
+    return res
+  }))
+  r.config.officialModels=[prompt.model]
+  r.quota.configure()
+  r.quota.update(rate(94,55,true))
+  const model=(await (await r.models()).json()).models.at(-1).slug
+  await r.request('/responses',{...prompt,model})
+  await r.request()
+  await r.request('/responses',{...prompt,model})
+  await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','chatgpt.com','a.test','chatgpt.com','a.test'])
+})
+
+test('compressed official catalog keeps native rows first, scopes aliases by endpoint and refreshes on changes',async t=>{
+  const bytes=zstdCompressSync(JSON.stringify(upstreamModels))
+  const r=await setup(t,req=>req.method==='GET'?{status:200,stream:Readable.from([bytes]),headers:{
+    'content-type':'application/json','content-encoding':'zstd','content-length':String(bytes.length),etag:'"native"'}}:success())
+  r.config.providers=modelSites()
+  const reply=await r.models({'if-none-match':'"native"'})
+  const {models,extension}=await reply.json()
+  assert.equal(extension,'kept')
+  assert.equal(reply.headers.get('content-encoding'),null)
+  assert.notEqual(reply.headers.get('etag'),'"native"')
+  assert.equal(r.calls[0].headers['if-none-match'],undefined)
+  assert.match(r.calls[0].url,/codex\/models\?client_version=fixture$/)
+  assert.deepEqual(models.slice(0,2),upstreamModels.models)
+  assert.deepEqual(models.slice(2).map(m=>m.display_name),['north · '+prompt.model,'studio · '+prompt.model,'studio · '+manual])
+  assert.equal(new Set(models.map(m=>m.slug)).size,5)
+  assert.ok(models.slice(2).every(m=>m.priority>2 && m.visibility==='list' && m.upgrade===null))
+  assert.deepEqual(models[2].supported_reasoning_levels,upstreamModels.models[0].supported_reasoning_levels)
+  assert.doesNotMatch(JSON.stringify(models),/a-key|c-key|\.test|orbit/)
+  r.config.providers=[{...r.config.providers[2],key:'rotated'},r.config.providers[0]]
+  const again=await r.models()
+  assert.notEqual(again.headers.get('etag'),reply.headers.get('etag'))
+  assert.deepEqual((await again.json()).models.slice(2),[models[3],models[4],models[2]].map((m,i)=>({...m,priority:i+3})))
+  r.config.providers=[{...r.config.providers[0],baseUrl:'https://replacement.test/v1'}]
+  assert.notEqual((await (await r.models()).json()).models[2].slug,models[3].slug)
+  r.config.mode='official'
+  r.config.providers=[]
+  assert.ok((await r.request()).headers.get('x-models-etag'))
+  assert.deepEqual(await (await r.models()).json(),upstreamModels)
+  assert.equal((await r.request()).headers.get('x-models-etag'),null)
+  const count=r.calls.length
+  assert.equal((await r.request('/responses',{...prompt,model:models[2].slug})).status,400)
+  assert.equal(r.calls.length,count)
+})
+
+test('other clients, missing account, failed and malformed catalogs never get a paid default',async t=>{
+  let answer=()=>response(200,upstreamModels)
+  const r=await setup(t,()=>answer())
+  r.config.providers=modelSites()
+  for(const headers of [{originator:'codex_cli_rs'},{originator:'codex_vscode'},{originator:'codex-im'},
+    {'chatgpt-account-id':''},{authorization:''}])
+    assert.deepEqual(await (await r.models(headers)).json(),upstreamModels)
+  r.config.codexIm=true
+  assert.equal((await (await r.models({originator:'codex-im'})).json()).models.length,5)
+  for(const [status,value] of [[401,upstreamModels],[200,{models:[]}],[200,{data:[]}],[200,null]]) {
+    answer=()=>response(status,value)
+    const res=await r.models()
+    assert.equal(res.status,status)
+    assert.deepEqual(await res.json(),value)
+  }
+})
+
+test('explicit model overrides each mode for this turn only, rewrites routing fields and preserves opaque content',async t=>{
+  const r=await setup(t,withList(success))
+  r.quota.configure()
+  r.config.providers=modelSites()
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const metadata={'x-codex-turn-metadata':JSON.stringify({model:slug,thread_id:'thread',label:slug})}
+  const payload={model:slug,input:slug,previous_response_id:'remote',client_metadata:metadata,metadata:{model:slug},
+    account_id:'private',tools:[{description:slug}]}
+  for(const mode of ['auto','official','north']) {
+    r.config.mode=mode
+    for(const path of ['/responses','/responses/compact']) {
+      const result=await r.request(path,zstdCompressSync(JSON.stringify(payload)),{...metadata,
+        'content-encoding':'zstd','x-codex-routing-hint':'model='+slug})
+      assert.equal(result.status,200)
+      const req=r.calls.at(-1)
+      assert.equal(req.url,'https://c.test/v1'+path)
+      assert.equal(req.headers.authorization,'Bearer c-key')
+      assert.equal(req.headers['chatgpt-account-id'],undefined)
+      assert.equal(req.headers['x-codex-routing-hint'],'model='+manual)
+      const expected={model:manual,thread_id:'thread',label:slug}
+      assert.deepEqual(JSON.parse(req.headers['x-codex-turn-metadata']),expected)
+      const {account_id,...rest}=payload
+      assert.deepEqual(JSON.parse(req.body),{...rest,model:manual,client_metadata:{'x-codex-turn-metadata':JSON.stringify(expected)}})
+    }
+    assert.equal(r.config.mode,mode)
+    r.quota.update(rate(10,20,true))
+    await r.request('/responses',{...prompt,input:slug},metadata)
+    assert.equal(r.targets().at(-1),mode==='north'?'a.test':'chatgpt.com')
+    r.quota.update(rate(98,20))
+    await r.request()
+    assert.equal(r.targets().at(-1),mode==='official'?'chatgpt.com':'a.test')
+  }
+})
+
+test('no alias failover, unverified spend, stale binding or reassignment during verification',async t=>{
+  let verify=()=>true
+  const r=await setup(t,withList(()=>response(401,{})),()=>verify())
+  r.config.providers=modelSites()
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const request=()=>r.request('/responses',{...prompt,model:slug})
+  r.quota.update(rate(100,100))
+  assert.equal((await request()).status,403)
+  assert.deepEqual(r.targets(),['chatgpt.com','c.test'])
+  verify=()=>false
+  assert.equal((await request()).status,400)
+  for(const edit of [{models:[]},{key:''},{baseUrl:'https://moved.test'},{key:'rotated'}]) {
+    r.config.providers=modelSites()
+    verify=()=>{
+      r.config.providers=[...r.config.providers.slice(0,2),{...r.config.providers[2],...edit}]
+      return true
+    }
+    assert.equal((await request()).status,503)
+    if(edit.key!=='rotated')assert.equal((await request()).status,400)
+  }
+  assert.equal(r.calls.length,2)
+})
+
+test('a concurrent catalog refresh cannot switch an in-flight alias upload to a new credential',async t=>{
+  const r=await setup(t,withList(success))
+  r.config.providers=modelSites()
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const received=once(r.server,'request')
+  const req=http.request(r.address+prefix+'/responses',{method:'POST',headers:chat})
+  const response=once(req,'response')
+  req.write('{"model":"'+slug+'",')
+  await received
+  r.config.providers=[{...r.config.providers[2],key:'new-key'}]
+  await (await r.models()).json()
+  req.end('"input":"pending"}')
+  const [reply]=await response
+  reply.resume()
+  assert.equal(reply.statusCode,503)
+  assert.deepEqual(r.targets(),['chatgpt.com','chatgpt.com'])
+})
+
+test('non-ASCII model IDs survive JSON metadata without producing invalid HTTP headers',async t=>{
+  const r=await setup(t,withList(success))
+  const model='[专线]org/code-v2'
+  r.config.providers=parseProviders([{...sites[0],models:[model]}])
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const meta={'x-codex-turn-metadata':JSON.stringify({model:slug}),'x-codex-routing-hint':'model='+slug}
+  const result=await r.request('/responses',{model:slug,input:slug},meta)
+  assert.equal(result.status,200)
+  const req=r.calls.at(-1)
+  assert.deepEqual(JSON.parse(req.body),{model,input:slug})
+  assert.equal(req.headers['x-codex-routing-hint'],undefined)
+  assert.doesNotMatch(req.headers['x-codex-turn-metadata'],/[^\x20-\x7e]/)
+  assert.equal(JSON.parse(req.headers['x-codex-turn-metadata']).model,model)
+})
 
 test('automatic route preserves official zstd bodies, login and account data',async t=>{
   const r=await setup(t)

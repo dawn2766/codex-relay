@@ -27,9 +27,18 @@ export async function decode(bytes, encoding, limit = MAX_BODY) {
   return codec.decode(bytes, {maxOutputLength:limit})
 }
 
+export const isAlias=id=>typeof id==='string' && /^relay-[a-f0-9]{24}$/.test(id)
+export const validModel=id=>typeof id==='string' && id.length<=160 && !isAlias(id) &&
+  /^[\p{L}\p{N}_~\[][\p{L}\p{N}._:/@+~\[\]-]*$/u.test(id)
+
+export function modelIds(models=[]) {
+  if(!Array.isArray(models) || !models.every(validModel))throw new Error('invalid_models')
+  return [...new Set(models)]
+}
+
 export function parseProviders(entries) {
   const seen = new Set(['auto','official','openai','local','chatgpt'])
-  return entries.map(({id,baseUrl,key}) => {
+  return entries.map(({id,baseUrl,key,models}) => {
     const u = new URL(baseUrl)
     if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
@@ -37,7 +46,7 @@ export function parseProviders(entries) {
         !/^[a-z0-9/_.~-]*$/i.test(u.pathname) || /\/responses\/*$/i.test(u.pathname) || baseUrl.includes('..') ||
         (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
     seen.add(id.toLowerCase())
-    return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||''}
+    return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||'',models:modelIds(models)}
   })
 }
 
@@ -72,7 +81,7 @@ export function classify(body) {
   if (auxiliary.test(body?.model) || auxiliaryLabel(meta?.originator) || auxiliaryLabel(meta?.source) ||
     auxiliaryTurn(meta) || auxiliaryTurn(typeof turn==='string'?parseJSON(turn):turn) || body?.audio ||
     body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
-  return typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
+  return isAlias(body?.model) || typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
     ? 'inference':'unknown'
 }
 
@@ -85,9 +94,19 @@ function endToEnd(source) {
   return headers
 }
 
-export function officialHeaders(source) {
+export function officialHeaders(source,alias,model) {
   const headers=endToEnd(source)
   for(const k of ['host','expect','forwarded','x-forwarded-for'])delete headers[k]
+  if(alias) {
+    // Rewriting the slug produces a new uncompressed JSON payload.
+    delete headers['content-encoding']
+    delete headers['content-length']
+    replaceModel(headers,alias,model)
+    if(headers['x-codex-routing-hint']==='model='+alias) {
+      if(/^[\x21-\x7e]+$/.test(model))headers['x-codex-routing-hint']='model='+model
+      else delete headers['x-codex-routing-hint']
+    }
+  }
   return headers
 }
 
@@ -111,11 +130,16 @@ export function canReplay(body) {
   return true
 }
 
-// The paid route owns the parsed object. The original official bytes stay intact.
-export function relayBody(body,decoded) {
+// A subscription alias keeps all native account and message fields.
+export function relayBody(body,decoded,model=body.model,official=false) {
   // Remove only built-in provider fields at their protocol-defined locations.
   // Tool definitions, outputs and model-visible text are opaque to Relay.
-  let changed=false
+  let changed=model!==body.model
+  if(changed) {
+    replaceModel(body.client_metadata,body.model,model)
+    body.model=model
+  }
+  if(official)return Buffer.from(JSON.stringify(body))
   function omit(object,key) {
     if(object && Object.hasOwn(object,key)) {
       delete object[key]
@@ -135,8 +159,20 @@ const providerOnly=new Set([
   'content-encoding','content-length'
 ])
 
-export function relayHeaders(source,providers) {
-  const headers=officialHeaders(source)
+// Codex also puts the selected slug in routing metadata. Only replace
+// that field, never text, tool arguments or other model references.
+function replaceModel(fields,alias,model) {
+  const name='x-codex-turn-metadata'
+  const value=fields?.[name]
+  const meta=typeof value==='string'?parseJSON(value):value
+  if(meta?.model!==alias)return
+  meta.model=model
+  if(typeof value==='string')fields[name]=JSON.stringify(meta).replace(/[^\x20-\x7e]/g,
+    c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+}
+
+export function relayHeaders(source,providers,alias,model) {
+  const headers=officialHeaders(source,alias,model)
   // Keep authentication on its own connection, including copies in extension
   // headers. The transport sets the decoded length and the site's own key.
   const credentials=[source.authorization.slice(7),...providers.map(p=>p.key).filter(k=>k?.length>=12)]

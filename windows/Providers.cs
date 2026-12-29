@@ -43,7 +43,7 @@ namespace CodexRelay {
       options.Children.Add(Gap(Paragraph("自动切换或固定站点时，备用 API 会收到 IM 对话、附件内容和工具结果，按站点费率计费。仅适用于本机 Codex 引擎。"),24,4));
       options.Children.Add(Gap(Paragraph("要在退出桌面端后继续切站，请关闭主面板的「跟随 Codex」。"),24,4));
       Body.Children.Add(Gap(Box(options,White,14,12),0,13));
-      Body.Children.Add(Gap(Paragraph("单次任务或其他设备仍可能用完额度。Codex 已拦截的消息无法转发。若不希望使用备用站点，请选「仅官方」。"),0,12));
+      Body.Children.Add(Gap(Paragraph("单次任务或其他设备仍可能用完额度。Codex 已拦截的消息无法转发。若不希望使用备用站点，请选「仅官方」并使用普通模型。"),0,12));
       var save=Btn("保存",()=>{
         if(!Int32.TryParse(five.Text,out FiveHour)||!Int32.TryParse(week.Text,out Week)||
           FiveHour<0||FiveHour>99||Week<0||Week>99){Warn("请填写 0 到 99 之间的整数。");return;}
@@ -86,7 +86,7 @@ namespace CodexRelay {
       var apply=Btn("关联所选站点",()=>{
         Selected.AddRange(choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1));
         if(Selected.Any(p=>existing.Any(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase))) &&
-          MessageBox.Show(this,"同名站点原有的地址、凭据和停用状态将被替换，优先级保持不变。确认继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)
+          MessageBox.Show(this,"同名站点原有的地址、凭据和停用状态将被替换，优先级保持不变。地址改变时会清空该站点的模型列表。确认继续？",Title,MessageBoxButton.OKCancel)!=MessageBoxResult.OK)
           {Selected.Clear();return;}
         DialogResult=true;
       },Teal,White);
@@ -99,7 +99,11 @@ namespace CodexRelay {
     public static void Apply(List<Site> sites,List<Site> selection) {
       foreach(var p in selection) {
         int i=sites.FindIndex(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase));
-        if(i<0)sites.Add(p);else sites[i]=p;
+        if(i<0)sites.Add(p);
+        else {
+          if(sites[i].baseUrl==p.baseUrl)p.models=sites[i].models;
+          sites[i]=p;
+        }
       }
     }
   }
@@ -159,6 +163,7 @@ namespace CodexRelay {
       var enabled=Check("启用此站点",!original.disabled);
       Body.Children.Add(Gap(enabled,0,15));
       Body.Children.Add(Gap(Paragraph("该站单独计费，可能收到未经脱敏的对话、代码和工具结果。请核对地址。"),24,5));
+      Body.Children.Add(Gap(Paragraph("保存后，可在站点右侧点击「模型」，让 Codex 列出指定模型。"),24,4));
       if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
@@ -168,6 +173,9 @@ namespace CodexRelay {
         }
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);return;}
+        if(site.baseUrl==original.baseUrl)site.models=original.models;
+        else if(original.models.Length>0 && MessageBox.Show(this,"更换地址会清空该站点的模型列表，旧对话需重新选择模型。继续保存？",
+          Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         Result=site;DialogResult=true;
       },Teal,White);
       FormActions(save,add?null:Btn("移除站点",()=>{

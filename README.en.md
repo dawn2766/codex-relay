@@ -20,6 +20,7 @@
   <p>
     <a href="#why-codex-relay">Overview</a> ·
     <a href="#quick-start">Quick&nbsp;start</a> ·
+    <a href="#choose-a-model-per-conversation">Model picker</a> ·
     <a href="#automatic-switching">Switching</a> ·
     <a href="#inference-modes">Modes</a> ·
     <a href="#faq">FAQ</a>
@@ -41,7 +42,7 @@ Cross-device access, cloud sync, Dot, subscription-only plugins, and ChatGPT Sit
 Download the [Windows x64 installer](https://github.com/dawn2766/codex-relay/releases/latest/download/CodexRelay-Setup-x64.exe). It includes Node.js and is currently unsigned. You can find the SHA-256 checksum on the [release page](https://github.com/dawn2766/codex-relay/releases/latest).
 
 > [!IMPORTANT]
-> **Enable only providers you trust.** A third-party API may receive your full conversation, code, attachments, and tool results without redaction. Automatic switching can send the same content to multiple providers. For sensitive work, keep **Official only** (仅官方) selected throughout the conversation. [Data and privacy](docs/guide.en.md#data-and-privacy)
+> **Enable only providers you trust.** A third-party API may receive your full conversation, code, attachments, and tool results without redaction. Automatic switching can send the same content to multiple providers. For sensitive work, select **Official only** (仅官方) in Relay and use a model without an endpoint label in Codex throughout the conversation. [Data and privacy](docs/guide.en.md#data-and-privacy)
 
 1. **Sign in to Codex.** Choose **Sign in with ChatGPT** in Codex for Windows. Set **Settings → Model provider** to **OpenAI**.
 2. **Connect Relay.** Run the installer, leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, and click **Install and connect** (安装并接入).
@@ -63,6 +64,18 @@ This example stores the key in a Windows user environment variable named `NORTH_
 
 </details>
 
+## Choose a model per conversation
+
+Click **Official models** (官方模型) on the ChatGPT quota card or **Models** (模型) next to an endpoint. Click **Fetch list** (获取列表) and check the models you want, or enter a full model ID and press Enter. Save to add the entries the next time Codex refreshes its model picker.
+
+| Choice in Codex | Inference and context compaction for this conversation |
+| --- | --- |
+| **官方 · gpt-6.3-astra** | Uses your ChatGPT subscription only, even with a fixed endpoint. Running out of quota never sends this request to a paid API. |
+| **North · gpt-6.3-astra** | Uses North only, at its own rates, even in **Official only** mode. |
+| **gpt-6.3-astra** | A regular model follows the rules on the Relay panel. |
+
+Switching models leaves the panel settings and other conversations unchanged. [Setup and refresh instructions](docs/guide.en.md#choose-a-model-per-conversation)
+
 ## Automatic switching
 
 In this example, the five-hour quota drops from **8%** to **5%**. Relay sends the next request to the fallback endpoint North. Check **Latest inference** at the bottom of the dashboard to see which provider handled the request.
@@ -81,7 +94,7 @@ Set each threshold under **Reserves and alerts** (预留与提醒). A value of *
 
 ## Inference modes
 
-Choose a mode from the system tray. It takes effect on the next request. Drag the handle to the left of an endpoint to change its priority. Relay keeps the original model name when switching endpoints.
+These modes apply to regular models. Choose a mode from the system tray. It takes effect on the next request. Drag the handle to the left of an endpoint to change its priority. Relay keeps the original model name when switching endpoints.
 
 | Goal | Mode | Destination |
 | --- | --- | --- |

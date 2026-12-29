@@ -43,6 +43,9 @@ namespace CodexRelay {
     bool scanning,scanFailed,connecting;
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
+    readonly TextBlock routingTitle=Txt("推理方式",16,Ink,true);
+    readonly TextBlock modelNote=Paragraph("在 Codex 选择带「官方」或站点名前缀的模型时，只使用指定来源。",Teal);
+    readonly TextBlock officialLabel=Txt("官方模型",13,"#B5F8E9",true);
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
     readonly Button import;
     DateTime lastSettings,lastStatus;
@@ -153,8 +156,13 @@ namespace CodexRelay {
       refresh.Width=86;refresh.Height=30;refresh.Padding=new Thickness(0);
       refresh.BorderBrush=B("#4557E5C1");refresh.BorderThickness=new Thickness(1);
       ToolTipService.SetShowOnDisabled(refresh,true);
+      var models=Btn("官方模型",()=>EditModels(null),"#1657E5C1");
+      models.Content=Row(Symbol("models","#B5F8E9",16),Gap(officialLabel,5));
+      models.Height=30;models.Padding=new Thickness(10,0,10,0);
+      models.BorderBrush=refresh.BorderBrush;models.BorderThickness=refresh.BorderThickness;
+      models.ToolTip="在 Codex 模型列表中添加只使用 ChatGPT 订阅的选项";
       summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),
-        Row(Gap(success,0,0,4),updated,Gap(refresh,12))));
+        Row(Gap(success,0,0,4),updated,Gap(refresh,12),Gap(models,8))));
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       summary.Children.Add(Gap(gauges,0,3,8,0));
@@ -166,7 +174,7 @@ namespace CodexRelay {
       status.MaxWidth=348;
       indicator=Box(status,"#E9F8F4",0,12,"#E9F8F4");
       indicator.Padding=new Thickness(10,4,10,4);
-      routing.Children.Add(Pair(Txt("推理方式",16,Ink,true),indicator));
+      routing.Children.Add(Pair(routingTitle,indicator));
       routes.Children.Add(Btn("自动选择",()=>ChangeMode("auto")));
       routes.Children.Add(Btn("仅官方",()=>ChangeMode("official")));
       pin=Btn("固定站点",Choose);
@@ -176,6 +184,7 @@ namespace CodexRelay {
       var reserve=Btn("预留与提醒",ChangeReserve,"Transparent",Teal,"gear");
       reserve.Padding=new Thickness(6,0,6,0);
       routing.Children.Add(Gap(Pair(reserveSummary,reserve),2,7));
+      routing.Children.Add(Gap(modelNote,2,0,0,4));
       routing.Children.Add(warning);
       routingCard=Box(routing);
       routingCard.Padding=new Thickness(17,15,17,9);
@@ -399,6 +408,10 @@ namespace CodexRelay {
     }
     void RenderRouting(Pause[] paused) {
       var q=state.quota;
+      bool custom=cfg.HasModels();
+      officialLabel.Text=cfg.officialModels.Length==0?"官方模型":"官方模型 · "+cfg.officialModels.Length;
+      routingTitle.Text=custom?"普通模型的推理方式":"推理方式";
+      modelNote.Visibility=custom?Visibility.Visible:Visibility.Collapsed;
       RenderRefresh();
       for(int i=0;i<2;i++){
         var w=q==null || q.windows==null?null:q.windows.FirstOrDefault(p=>p.mins==(i==0?300:10080));
@@ -456,6 +469,7 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
+        a.kind=="model"?"指定模型不可用，请检查配置或切换模型":
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
@@ -485,7 +499,13 @@ namespace CodexRelay {
         badge.ToolTip=pause!=null?"上次请求的模型和接口暂时不可用，到时按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
-        priority.Add(p.id,SiteLabel(p,false),Row(Gap(badge,0,0,12),edit),cfg.providers.Count>1);
+        var models=Btn(p.models.Length==0?"模型":"模型 · "+p.models.Length,()=>EditModels(p),
+          "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
+        models.Width=88;
+        models.Padding=new Thickness(0);
+        models.ToolTip="配置在 Codex 中显示的站点模型";
+        System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
+        priority.Add(p.id,SiteLabel(p,false),Row(Gap(badge,0,0,4),models,edit),cfg.providers.Count>1);
       }
       if(cfg.providers.Count==0) {
         list.Children.Add(Gap(Paragraph("还没有备用站点。导入 Codex 的服务商，或添加支持 Responses API 的 HTTPS 地址。"),20,19,20,19));
@@ -696,6 +716,15 @@ namespace CodexRelay {
     void Move(int from,int to){
       var ids=cfg.providers.Select(p=>p.id).ToArray();
       Save(c=>PriorityList.Reorder(c.providers,ids,from,to));
+    }
+    void EditModels(Site site) {
+      var dialog=new SiteModels(site,cfg);
+      Modal(this,dialog);
+      if(dialog.DialogResult!=true)return;
+      Save(c=>{
+        if(site==null)c.officialModels=dialog.Result;
+        else c.providers.Single(site.Matches).models=dialog.Result;
+      });
     }
     void Edit(Site site) {
       var editor=new Editor(site,cfg.providers,site!=null && site.id==cfg.mode);

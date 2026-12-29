@@ -47,8 +47,8 @@ namespace CodexRelay {
     }
     [STAThread] static void Main() {
       var ui=new Application{ShutdownMode=ShutdownMode.OnExplicitShutdown};
-      var cfg=new Settings{mode="auto",providers=new List<Site>{
-        new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true},
+      var cfg=new Settings{mode="auto",officialModels=new[]{"gpt-6.3-astra"},providers=new List<Site>{
+        new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true,models=new[]{"gpt-6.3-astra","vendor/code-large"}},
         new Site{id="Orbit",baseUrl="https://orbit.example.com/v1",envKey="RELAY_DEMO_API_KEY",imported=true},
         new Site{id="Studio",baseUrl="https://studio.example.org/v1",disabled=true}
       }};
@@ -63,6 +63,12 @@ namespace CodexRelay {
       var dash=new Dashboard(false);
       dash.Render(cfg,snapshot);
       Render(dash,"dashboard");
+      var official=new SiteModels(null,cfg);
+      official.ShowModels(new[]{"gpt-6.3-astra","gpt-6.2-astra","gpt-6.2-sol","gpt-6.1-terra","gpt-6.1-sol","gpt-6-astra"});
+      Render(official,"official-models");
+      var models=new SiteModels(cfg.providers[0],cfg);
+      models.ShowModels(new[]{"gpt-6.3-astra","vendor/code-large","gpt-6.2-astra","gpt-6.2-sol","vendor/code-fast","vendor/code-mini"});
+      Render(models,"models");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};
       var direct=new Dashboard(false);
       var stored=new Site{id="Orbit",baseUrl="https://orbit.example.com/v1"};

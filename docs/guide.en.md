@@ -2,7 +2,7 @@
 
 [简体中文](guide.md) · **English**
 
-[Home](../README.en.md) · [Download and install](#download-and-install) · [Automatic switching](#automatic-switching) · [Everyday use](#everyday-use) · [Data and privacy](#data-and-privacy) · [Troubleshooting](#limitations-and-troubleshooting) · [Updates and uninstall](#updates-and-uninstall) · [Build from source](#build-and-test-from-source)
+[Home](../README.en.md) · [Download and install](#download-and-install) · [Model picker](#choose-a-model-per-conversation) · [Automatic switching](#automatic-switching) · [Everyday use](#everyday-use) · [Data and privacy](#data-and-privacy) · [Troubleshooting](#limitations-and-troubleshooting) · [Updates and uninstall](#updates-and-uninstall) · [Build from source](#build-and-test-from-source)
 
 ## Download and install
 
@@ -11,7 +11,7 @@
 Bring your own third-party endpoint compatible with the **Responses API** and a separate API key. The installer includes the runtime; you do not need to install Node.js separately. The current release is not code-signed and does not include a provider, an API key, or free quota.
 
 > [!IMPORTANT]
-> **Third-party API usage is billed separately.** Relay authenticates with the endpoint's own key. The endpoint may receive the full conversation, code, attachments, tool definitions, and tool results without redaction. When Relay switches endpoints automatically, multiple providers you authorized may receive the same content. Enable only providers you trust. Select **Official only** (仅官方) for sensitive projects.
+> **Third-party API usage is billed separately.** Relay authenticates with the endpoint's own key. The endpoint may receive the full conversation, code, attachments, tool definitions, and tool results without redaction. When Relay switches endpoints automatically, multiple providers you authorized may receive the same content. Enable only providers you trust. For sensitive projects, select **Official only** (仅官方) in Relay and always use a regular model without an endpoint label in Codex.
 
 1. **Stay signed in with your subscription.** [Sign in with ChatGPT](https://developers.openai.com/codex/auth/) in Codex for Windows and choose **OpenAI** under **Settings → Model provider**.
 2. **Connect Relay.** Run the installer, review the domain names, and select only fallback endpoints you trust. Leave **Automatic** (自动选择) and **Follow Codex** (跟随 Codex) enabled, then click **Install and connect** (安装并接入).
@@ -68,6 +68,35 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 </details>
 
+## Choose a model per conversation
+
+You can add the same model under your subscription and several endpoints. For example, leave Relay on **Automatic**, select **官方 · gpt-6.3-astra** in one chat and **North · gpt-6.3-astra** in another. Chats using regular models still switch based on subscription quota.
+
+1. Click **Official models** (官方模型) on the ChatGPT quota card or **Models** (模型) next to an endpoint.
+2. Click **Fetch list** (获取列表), filter by name, and check the models you want. You can also enter a full ID such as `vendor/code-large` and press Enter. IDs are case sensitive.
+3. Use **Show selected** (只看已选) to review the selection. Uncheck an entry to remove it. Click **Save models** (保存模型). While Relay is connected, Codex adds the entries the next time it loads the official catalog. If the list stays unchanged, fully quit and reopen Codex.
+4. Select a model with a provider label in Codex and send a message. Verify the destination under **Latest inference** in Relay. Choose a regular model to resume the panel rules. Leave the default provider set to OpenAI.
+
+### ChatGPT subscription
+
+**Fetch list** reads the official models visible in your local Codex client. This works even if you have no fallback endpoints. Adding an ID manually leaves your account permissions unchanged.
+
+<p align="center"><img src="../assets/official-models.png" width="490" alt="Official model picker for ChatGPT with a list of models and a count of selected items"></p>
+
+**Selecting 官方 · model ID sends inference and compaction only to your ChatGPT subscription.** This overrides a fixed endpoint and can spend reserved quota even with strict reserves enabled. If OpenAI declines the request or quota runs out, Relay returns the official response without trying a paid API.
+
+### Endpoint models
+
+Check the address before clicking **Fetch list**. Only that action calls the endpoint's `GET /models` with its own API key. It sends no conversation data and runs no inference. Manual entry also works without a list. An endpoint must be enabled and have a usable key for its models to appear in Codex.
+
+<p align="center"><img src="../assets/models.png" width="490" alt="The North model picker with a fetch button, search field, manual entry, and selected-only filter"></p>
+
+**An explicit endpoint model takes precedence over all three panel modes, including Official only.** Relay sends inference and context compaction requests for that model only to the chosen endpoint, using its key and the original model ID. It never retries at another endpoint. The endpoint bills at its own rates even when subscription quota is available. Requests may include earlier conversation history.
+
+The same model can appear under multiple endpoints. Reordering endpoints or rotating a key at the same address preserves the selection. Disabling a site, losing its key, or breaking its import link hides those entries after refresh. Switch affected conversations to an available model. Changing the address clears that endpoint's model list so old conversations cannot silently move to the new address.
+
+This list does not restrict automatic fallback for regular models. Check that the endpoint supports the Responses API and your chosen model. A model ID alone cannot confirm tool support, context size, reasoning levels, or image support.
+
 ## Automatic switching
 
 By default, **Automatic** switches to a third-party API when **5% of five-hour quota** or **2% of weekly quota** remains. Once both windows are above their respective reserve thresholds and the subscription is available again, the next inference request goes back to OpenAI.
@@ -108,7 +137,7 @@ This option covers local inference and context compaction requests identified by
 
 ### Choose an inference mode
 
-**To switch within the same conversation, use the Relay panel or tray menu.** Leave **OpenAI** as the default provider in Codex. All three modes share a single local endpoint, so the change takes effect on the next request without a restart.
+**These three modes apply to regular models.** Leave **OpenAI** as the default provider in Codex. Changes in the Relay panel or tray menu take effect on the next request. Conversations with an [explicit subscription or endpoint selection](#choose-a-model-per-conversation) keep their chosen destination.
 
 | What you want to do | Mode | Next local inference request |
 | --- | --- | --- |
@@ -167,7 +196,7 @@ Changing the default provider does not migrate conversations that are already lo
 
 **What can a third-party endpoint see?** Relay sends the selected endpoint the context that Codex supplies for inference. As with a direct connection, an `accountId` and usage figures in a tool result retain their original values. The endpoint can see them again whenever Codex includes that history in a later request.
 
-**Does Relay redact the request body?** No. Relay does not scan conversations, files, or tool results for account IDs or keys. Passwords, tokens, and other sensitive data already in that content may reach the endpoint. Review the provider's data retention policy first. If a conversation contains sensitive information, keep it on **Official only** and start a fresh conversation for third-party use.
+**Does Relay redact the request body?** No. Relay does not scan conversations, files, or tool results for account IDs or keys. Passwords, tokens, and other sensitive data already in that content may reach the endpoint. Review the provider's data retention policy first. If a conversation contains sensitive information, keep it on **Official only** with a regular model and start a fresh conversation for third-party use.
 
 **How does Relay handle authentication and client information?** Relay uses the destination's API key and removes ChatGPT authentication headers, account headers, cookies, and internal ChatGPT message data. The endpoint can receive original session, thread, window and installation IDs, `client_metadata`, tool calls and the client version. These IDs may allow providers to correlate requests when you switch endpoints. Codex controls whether to send `store` and which value to use.
 
@@ -179,10 +208,12 @@ Changing the default provider does not migrate conversations that are already lo
 | Scenario | How Relay handles it |
 | --- | --- |
 | Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
-| Relay connected, Official only | Preserves the request body, compression, and client identifier sent by Codex. Relay forwards data as it uploads and passes the reply back as it arrives. |
+| Regular model, Official only | Preserves the request body, compression, and client identifier. Relay streams uploads when the request headers identify a regular model. |
 | Relay connected, Automatic | Checks subscription quota. Only checks for provider-specific references when a fallback is needed. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
 | Relay connected, Fixed endpoint | Sends inference and compaction requests to the selected endpoint. That endpoint resolves history and file references. A failure never sends the request to another provider. |
-| Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when there are no built-in provider fields to remove. Streams responses as they arrive and leaves retries to Codex. |
+| Subscription model | Restores the model ID and sends the request only to OpenAI with the original ChatGPT authentication and request fields. Quota readings still inform Automatic mode. |
+| Endpoint model | Sends inference and compaction to the selected endpoint only. Restores its original model ID in the request body and routing metadata. |
+| Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when no model ID or provider-specific field needs changing. Streams responses as they arrive and leaves retries to Codex. |
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
 
@@ -345,6 +376,7 @@ The installer is written to `dist\`. The build verifies the bundled Node.js runt
 The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PATH`, or `codex` on PATH if it is unset. The [direct-connection parity tests](../tests/native-parity.mjs) use a temporary `CODEX_HOME`, fictitious credentials and local mock services to compare request headers, body fields and client metadata on both routes. They verify that the conversation prefix and tool output, including an account ID, stay intact and Codex receives the same simulated cache read and write counts. They also check that Codex echoes routing state after a tool call and clears it on the next turn. Other cases cover rate limits, server errors, model or context errors and disconnects at three different stages. The [conversation tests](../tests/codex-session.mjs) check six turns of history, endpoint switching, the original cache key, title generation, composer predictions and retries after a quota refresh. The [provider-switching tests](../tests/config-lifecycle.mjs) check where new and existing conversations go before and after changing the default provider. These tests do not measure a real upstream provider's cache hit rate or bill.
 
 - [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
+- The [model catalog](../src/catalog.mjs) appends explicit subscription and endpoint choices after the original models. The [picker tests](../tests/codex-models.mjs) cover duplicate IDs across providers, per-turn changes, the default model and list refreshes.
 - [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.
 - The [local endpoint](../windows/Entry.cs), [startup helper](../windows/Follow.cs), [tray application](../windows/Host.cs), and [installer](../windows/Deployment.cs) manage connecting and disconnecting, checking configuration ownership, and restoring connections.
 - The [in-app updater](../windows/Updates.cs) reads the stable release marked Latest in `dawn2766/codex-relay`. Use a `vMAJOR.MINOR.PATCH` tag, upload `CodexRelay-Setup-x64.exe`, and confirm that GitHub returns a SHA-256 digest before publishing. Include the separate `.sha256` file for manual verification.

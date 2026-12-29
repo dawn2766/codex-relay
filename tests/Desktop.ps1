@@ -8,7 +8,7 @@ $wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
 $arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
   "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
   "/resource:$root\assets\relay.png,Mark.png")
-foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Updates','UpdateDialog') {
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Updates','UpdateDialog','SiteModels') {
   $arguments+=Join-Path $root "windows\$class.cs"
 }
 $exe=Join-Path $base 'TestHost.exe'
@@ -24,8 +24,13 @@ import {Readable} from 'node:stream'
 import {writeFileSync} from 'node:fs'
 import {readBody} from './protocol.mjs'
 export function transport(){
-  return async req=>{
+  const send=async req=>{
     const bytes=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
+    if(req.url.endsWith('/models')){
+      const data=req.url.includes('chatgpt.com')?{models:[{slug:'gpt-6',visibility:'list',priority:1}]}:
+        req.headers.authorization==='Bearer picker-test'?{data:[{id:'org/new:free'}]}:{}
+      return {status:200,headers:{},stream:Readable.from([Buffer.from(JSON.stringify(data))])}
+    }
     if(bytes.includes('test-slow-response')){
       writeFileSync('in-flight','1')
       await new Promise(resolve=>setTimeout(resolve,450))
@@ -33,6 +38,8 @@ export function transport(){
     return {status:200,headers:{'content-type':'application/json'},
       stream:Readable.from([Buffer.from(JSON.stringify({output:[new URL(req.url).hostname]}))])}
   }
+  send.close=()=>{}
+  return send
 }
 '@)
 Copy-Item -LiteralPath (Join-Path $root 'node_modules\smol-toml\dist\index.cjs') -Destination (Join-Path $src 'toml.cjs')

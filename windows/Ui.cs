@@ -59,6 +59,7 @@ namespace CodexRelay {
       {"update","M3,11 A9,9 0 0 1 19.8,7.5 L21,10 M21,4 L21,10 15,10 M21,13 A9,9 0 0 1 4.2,16.5 L3,14 M3,20 L3,14 9,14"},
       {"external","M14,4 L20,4 20,10 M20,4 L10,14 M10,5 L5,5 Q4,5 4,6 L4,19 Q4,20 5,20 L18,20 Q19,20 19,19 L19,14"},
       {"edit","M4,20 L9,19 21,7 17,3 5,15 Z M14,6 L18,10"},
+      {"models","M2,7 L12,2 22,7 12,12 Z M2,12 L12,17 22,12 M2,17 L12,22 22,17"},
       {"trash","M3,6 H21 M9,6 V3 H15 V6 M5,6 L6,21 H18 L19,6 M10,10 V17 M14,10 V17"},
       {"key","M14,14 A6,6 0 1 0 10,10 L3,17 V21 H7 V18 H10 Z M16,8 H16.1"},
       {"auto","M4,8 L19,8 15,4 M20,16 L5,16 9,20"},
@@ -203,7 +204,7 @@ namespace CodexRelay {
       back.MinWidth=72;
       return back;
     }
-    protected void FormActions(Button submit,Button left=null,string cancel="取消") {
+    protected void FormActions(Button submit,FrameworkElement left=null,string cancel="取消") {
       submit.MinWidth=88;
       Footer(Row(BackButton(cancel),Gap(submit,10)),left);
     }
@@ -215,7 +216,7 @@ namespace CodexRelay {
       System.Windows.Automation.AutomationProperties.SetName(check,label);
       return check;
     }
-    static class Inputs {
+    protected static class Inputs {
       public static readonly ControlTemplate Check=(ControlTemplate)XamlReader.Parse(@"
         <ControlTemplate TargetType='CheckBox' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'
                          xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml'>

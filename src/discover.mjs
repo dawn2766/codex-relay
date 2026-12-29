@@ -3,7 +3,7 @@ import { readFileSync, existsSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { parseProviders } from './protocol.mjs'
+import { parseProviders,readBody,decode,parseJSON,validModel } from './protocol.mjs'
 
 const require = createRequire(import.meta.url)
 const {parse} = require(existsSync(new URL('./toml.cjs',import.meta.url)) ? './toml.cjs' : 'smol-toml')
@@ -73,7 +73,41 @@ export function bind(entries,config={},available=discover(config).sites) {
   }))
 }
 
+// Only the explicit picker action contacts a site. Use the same credential
+// binding as inference, and return IDs only, never raw errors or headers.
+export async function listModels(entry,user,send) {
+  const [site]=bind([entry],user)
+  if(!site.key)return {error:'key'}
+  const remote=await send({url:site.baseUrl+'/models',method:'GET',body:Buffer.alloc(0),
+    headers:{authorization:'Bearer '+site.key,accept:'application/json'},signal:AbortSignal.timeout(10000)})
+  if(remote.status!==200) {
+    remote.stream.destroy()
+    return {error:[401,403].includes(remote.status)?'auth':'unsupported'}
+  }
+  const limit=2*1024*1024
+  const data=parseJSON(await decode(await readBody(remote.stream,limit),remote.headers['content-encoding'],limit))
+  const list=Array.isArray(data)?data:data?.data??data?.models
+  if(!Array.isArray(list))return {error:'unsupported'}
+  const ids=new Set()
+  for(const item of list) {
+    const id=typeof item==='string'?item:item?.id??item?.slug
+    if(validModel(id) && !id.includes(site.key))ids.add(id)
+  }
+  return {models:[...ids].sort()}
+}
+
+async function queryModels() {
+  const {site,proxy}=JSON.parse(await readBody(process.stdin,2*1024*1024))
+  const {transport}=await import('./transport.mjs')
+  const send=transport(proxy)
+  try {return await listModels(site,site.imported?loadUser():{},send)}
+  finally {send.close()}
+}
+
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
-  try { process.stdout.write(JSON.stringify(discover(loadUser()??{}))) }
+  try {
+    const result=process.argv[2]==='--models'?await queryModels():discover(loadUser()??{})
+    process.stdout.write(JSON.stringify(result))
+  }
   catch { process.exitCode=1 } // Parser errors can contain credential-bearing lines.
 }

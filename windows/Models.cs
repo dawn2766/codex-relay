@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Web.Script.Serialization;
+using Microsoft.Win32;
 
 [assembly: System.Reflection.AssemblyFileVersion(CodexRelay.Local.Version)]
 [assembly: System.Reflection.AssemblyInformationalVersion(CodexRelay.Local.Version)]
@@ -16,6 +17,13 @@ namespace CodexRelay {
   public class Site {
     public string id,baseUrl,envKey,secret;
     public bool inline,imported,disabled;
+    public string[] models=new string[0];
+    public static bool ValidModel(string model) {
+      return Regex.IsMatch(model??"", @"^(?!relay-[a-f0-9]{24}\z)[\p{L}\p{N}_~\[][\p{L}\p{N}._:/@+~\[\]-]{0,159}\z");
+    }
+    public object Worker(bool waiting=false) {
+      return new {id,baseUrl,envKey,imported,inline,disabled,models,key=waiting?"":ReadKey()};
+    }
     public static bool AllowedVariable(string name) {
       return Regex.IsMatch(name??"",@"^[A-Za-z_][A-Za-z0-9_]{0,100}(?:KEY|TOKEN)\z",RegexOptions.IgnoreCase) &&
         !Regex.IsMatch(name,@"^(OPENAI|CHATGPT|CODEX|AWS|GITHUB|AZURE)_",RegexOptions.IgnoreCase);
@@ -67,6 +75,8 @@ namespace CodexRelay {
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
+    public string[] officialModels=new string[0];
+    public bool HasModels() {return officialModels.Length>0 || (providers!=null && providers.Any(p=>!p.disabled && p.models.Length>0));}
     public void ValidateEntry() {
       if(!String.IsNullOrEmpty(configPath) && (!Path.IsPathRooted(configPath) ||
         !String.Equals(Path.GetFileName(configPath),"config.toml",StringComparison.OrdinalIgnoreCase)))
@@ -77,7 +87,9 @@ namespace CodexRelay {
     public void Validate() {
       ValidateEntry();
       if(providers==null || fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
-        providers.Any(x=>x==null || !x.Valid()) || providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
+        officialModels==null || !officialModels.All(Site.ValidModel) ||
+        providers.Any(x=>x==null || !x.Valid() || x.models==null || !x.models.All(Site.ValidModel)) ||
+        providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
         throw new InvalidDataException("站点或预留额度配置无效。");
       if(mode!="auto" && mode!="official" && !providers.Any(s=>s.id==mode && !s.disabled))mode="official";
     }
@@ -160,7 +172,7 @@ namespace CodexRelay {
         if(five==null && weekly==null)return null;
         message=(five!=null && weekly!=null?five+"，"+weekly:five??weekly)+"，已到预留线。";
       }
-      if(state.mode=="official")return message+"当前仅使用官方订阅。";
+      if(state.mode=="official")return message+(cfg.HasModels()?"普通模型仅使用官方订阅。":"当前仅使用官方订阅。");
       if(state.mode!="auto")return message+"当前已固定备用站点。";
       if(state.usable!=null && state.usable.Length>0)return message+"自动模式将尝试备用 API，按站点计费。";
       return message+(cfg.strictReserve?"缺少备用密钥，已暂停推理。":"缺少备用密钥，仍使用官方订阅。");
@@ -188,7 +200,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.15.0";
+    public const string Version="1.16.0";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
         (follow?"本次暂停跟随。下次启动 Codex 时恢复。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
@@ -261,6 +273,23 @@ namespace CodexRelay {
         } finally {m.ReleaseMutex();}
       }
     }
+    public static string Proxy() {
+      const string path=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+      try {
+        if(Convert.ToInt32(Registry.GetValue(path,"ProxyEnable",0))!=1)return "";
+        string p=(Registry.GetValue(path,"ProxyServer","")??"").ToString().Trim();
+        if(p.Contains("=")) {
+          string part=p.Split(';').FirstOrDefault(x=>x.StartsWith("https=",StringComparison.OrdinalIgnoreCase));
+          if(part==null)return "";
+          p=part.Substring(6);
+        }
+        if(!p.Contains("://"))p="http://"+p;
+        Uri u;
+        if(Uri.TryCreate(p,UriKind.Absolute,out u) && (u.Scheme=="http"||u.Scheme=="https") && u.UserInfo=="")
+          return u.GetLeftPart(UriPartial.Authority);
+      }catch{}
+      return "";
+    }
     public static ProcessStartInfo Hidden(string file,string args) {
       var psi=new ProcessStartInfo(file,args){UseShellExecute=false,CreateNoWindow=true,WorkingDirectory=Root,
         RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8,StandardErrorEncoding=Encoding.UTF8};
@@ -268,13 +297,20 @@ namespace CodexRelay {
         psi.EnvironmentVariables.Remove(key);
       return psi;
     }
-    public static string Run(string file,string args,int seconds) {
-      using(var process=Process.Start(Hidden(file,args))) {
+    public static string Run(string file,string args,int seconds,object input=null) {
+      var psi=Hidden(file,args);
+      psi.RedirectStandardInput=input!=null;
+      using(var process=Process.Start(psi)) {
         var output=process.StandardOutput.ReadToEndAsync();
         var error=process.StandardError.ReadToEndAsync();
+        if(input!=null) {
+          var bytes=Encoding.UTF8.GetBytes(Serialize(input));
+          using(var stream=process.StandardInput.BaseStream)stream.Write(bytes,0,bytes.Length);
+        }
         if(!process.WaitForExit(seconds*1000)) { process.Kill();throw new IOException("本机检查超时。"); }
         if(process.ExitCode!=0)throw new IOException("本机检查失败。请检查登录和配置文件。");
-        return (output.Result+"\n"+error.Result).Trim().TrimStart('\uFEFF');
+        // Codex prints login status on stderr. Keep diagnostics out of JSON.
+        return (input==null && String.IsNullOrWhiteSpace(output.Result)?error.Result:output.Result).Trim().TrimStart('\uFEFF');
       }
     }
     public static Discovery Scan(string node,string root) {

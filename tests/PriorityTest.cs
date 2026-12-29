@@ -54,6 +54,69 @@ namespace CodexRelay {
         else foreach(var item in Find<T>(child))yield return item;
       }
     }
+    static void CheckModels() {
+      var site=new Site{id="north",baseUrl="https://north.example.org/v1",models=new[]{"saved"}};
+      site.Protect("picker-test");
+      var panel=new SiteModels(site,Local.Load()){ShowInTaskbar=false,ShowActivated=false,
+        WindowStartupLocation=WindowStartupLocation.Manual,Left=-5000,Top=-5000};
+      try {
+        panel.Show();
+        var list=Find<ListBox>(panel).Single();
+        var field=Find<TextBox>(panel).Single();
+        Func<string,Button> action=name=>Find<Button>(panel).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
+        var fetch=action("获取列表");
+        panel.Dispatcher.BeginInvoke(new Action(()=>fetch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent))));
+        panel.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>{}));
+        var timer=System.Diagnostics.Stopwatch.StartNew();
+        while(!fetch.IsEnabled && timer.ElapsedMilliseconds<4000) {
+          panel.Dispatcher.Invoke(System.Windows.Threading.DispatcherPriority.Background,new Action(()=>{}));
+          System.Threading.Thread.Sleep(10);
+        }
+        Check(list.Items.Count==2 && panel.Result.SequenceEqual(site.models),"read only IDs with the site's protected key and preserve selection");
+        field.Text="NEW";
+        panel.UpdateLayout();
+        var item=(ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
+        var row=(Border)VisualTreeHelper.GetChild(item,0);
+        var check=(CheckBox)row.Child;
+        Check(list.Items.Count==1 && check.IsChecked==false,"case-insensitive model list search");
+        typeof(CheckBox).GetMethod("OnClick",System.Reflection.BindingFlags.Instance|System.Reflection.BindingFlags.NonPublic)
+          .Invoke(check,null);
+        var add=action("添加");
+        field.Text="bad id";
+        Check(!add.IsEnabled,"invalid model cannot be added");
+        field.Text=" manual/model-v2:free ";
+        add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        field.Text="org/new:free";
+        Check(!add.IsEnabled && panel.Result.SequenceEqual(new[]{"manual/model-v2:free","saved","org/new:free"}),
+          "filtered selection, manual add and duplicate guard");
+        field.Clear();
+        panel.ShowModels(Enumerable.Range(1,1000).Select(n=>"model-"+n).ToArray());
+        panel.UpdateLayout();
+        Check(list.Items.Count==1003 && list.ItemContainerGenerator.ContainerFromIndex(999)==null &&
+          panel.Result.Length==3 && site.models.Length==1,"virtualized refresh keeps pending edits isolated");
+        var filter=Find<CheckBox>(panel).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c).StartsWith("只看已选"));
+        filter.IsChecked=true;
+        filter.RaiseEvent(new RoutedEventArgs(CheckBox.ClickEvent));
+        Check(list.Items.Count==3,"review selected models across filtered lists");
+      } finally {panel.Close();}
+      var cfg=Local.Load();
+      cfg.officialModels=SiteModels.OfficialIds(Local.Serialize(new {models=new[]{
+        new {slug="gpt-6",visibility="list"},new {slug="hidden",visibility="hide"},
+        new {slug="relay-0123456789abcdef01234567",visibility="list"},new {slug="gpt-6",visibility="list"}
+      }}));
+      var subscription=new SiteModels(null,cfg);
+      try {
+        Check(subscription.Result.SequenceEqual(new[]{"gpt-6"}) && cfg.HasModels(),
+          "subscription dialog keeps only unique native visible models and excludes Relay entries");
+        subscription.ShowModels(new[]{"gpt-other"});
+        Check(subscription.Result.SequenceEqual(cfg.officialModels),"official refresh preserves the saved selection");
+      } finally {subscription.Close();}
+      var sites=new List<Site>{site};
+      ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl=site.baseUrl}});
+      Check(sites[0].models.SequenceEqual(site.models),"relinking the same endpoint preserves models");
+      ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl="https://other.example.org/v1"}});
+      Check(sites[0].models.Length==0,"a replacement endpoint cannot inherit model assignments");
+    }
     static void CheckForms() {
       foreach(bool enabled in new[]{false,true}) {
         var reserve=new ReserveDialog(enabled?new Settings{codexIm=true}:Local.Parse<Settings>("{}"));
@@ -108,6 +171,7 @@ namespace CodexRelay {
         CheckCaption(false);
         CheckCaption(true);
         CheckForms();
+        CheckModels();
         const string endpoint="https://north.example.org/v1";
         var original=new Site{baseUrl=endpoint};
         original.Protect("fixture");

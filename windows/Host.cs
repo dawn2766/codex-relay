@@ -123,23 +123,6 @@ namespace CodexRelay {
       state=new State{detached=true};
       Publish();
     }
-    static string Proxy() {
-      const string path=@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-      try {
-        if(Convert.ToInt32(Registry.GetValue(path,"ProxyEnable",0))!=1)return "";
-        string p=(Registry.GetValue(path,"ProxyServer","")??"").ToString().Trim();
-        if(p.Contains("=")) {
-          string part=p.Split(';').FirstOrDefault(x=>x.StartsWith("https=",StringComparison.OrdinalIgnoreCase));
-          if(part==null)return "";
-          p=part.Substring(6);
-        }
-        if(!p.Contains("://"))p="http://"+p;
-        Uri u;
-        if(Uri.TryCreate(p,UriKind.Absolute,out u) && (u.Scheme=="http"||u.Scheme=="https") && u.UserInfo=="")
-          return u.GetLeftPart(UriPartial.Authority);
-      }catch{}
-      return "";
-    }
     void Publish(bool force=true) {
       if(closing)return;
       string phase=Retiring?"draining":state.ready?"running":child!=null?"starting":"retry";
@@ -179,13 +162,13 @@ namespace CodexRelay {
         if(File.Exists(resolvedCodex))cfg.executable=resolvedCodex;
         else LocateCodex();
       }
-      proxy=Proxy();
+      proxy=Local.Proxy();
       stamp=File.GetLastWriteTimeUtc(Local.CodexConfig);
       // The worker validates the parsed TOML, including the active profile.
       // A locked or half-written file cannot authorize a permanent detach.
-      var sites=cfg.providers.Select(p=>new {p.id,p.baseUrl,p.envKey,p.imported,p.inline,p.disabled,key=waitingForInstall?"":p.ReadKey()}).ToArray();
+      var sites=cfg.providers.Select(p=>p.Worker(waitingForInstall)).ToArray();
       Write(new {command="configure",revision=++revision,mode=cfg.mode,waitingForInstall,cfg.port,cfg.prefix,proxy,pipe,cfg.executable,
-        cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,cfg.codexIm,providers=sites});
+        cfg.fiveHourReserve,cfg.weekReserve,cfg.strictReserve,cfg.codexIm,cfg.officialModels,providers=sites});
     }
     public void Reload() {
       if(closing || Retiring)return;
@@ -289,7 +272,7 @@ namespace CodexRelay {
         Configure();
       } else if(child!=null && now>=nextConfigCheck) {
         nextConfigCheck=now.AddSeconds(4);
-        if(state.unavailable || proxy!=Proxy())Configure();
+        if(state.unavailable || proxy!=Local.Proxy())Configure();
         else {
           if(!File.Exists(cfg.executable))LocateCodex();
           if((now-heard).TotalSeconds>=12)Write(new {command="ping"});
@@ -368,6 +351,7 @@ namespace CodexRelay {
         entry.Click+=(s,e)=>ChangeMode(host,id);
         menu.Items.Add(entry);
       };
+      if(host.Config.HasModels())menu.Items.Add("普通模型的推理方式").Enabled=false;
       item("auto","自动 · 官方优先",true);
       item("official","仅官方",true);
       foreach(var p in host.Config.providers) {
@@ -517,7 +501,7 @@ namespace CodexRelay {
                   tray.ShowBalloonTip(9000,"Codex Relay · 发现新版本 "+version,"点击查看更新内容，确认后才会下载并安装。",ToolTipIcon.Info);
                 });
                 string tip="Codex Relay · "+(host.Detached?"已直连":host.Current.ready?
-                  (host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
+                  (host.Config.HasModels()?"普通模型 · ":"")+(host.Config.mode=="auto"?"自动":host.Config.mode=="official"?"仅官方":host.Config.mode):"连接中");
                 switch(host.Current.QuotaStatus(Local.Now)) {
                   case RefreshStatus.Reading:tip+=" · 正在刷新额度";break;
                   case RefreshStatus.Updated:tip+=" · 额度已更新";break;

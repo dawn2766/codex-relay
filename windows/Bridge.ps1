@@ -38,7 +38,7 @@ function Remove-RelayFiles([string]$Folder) {
   # Only files installed by Relay. Leave unrelated files, including user backups, in place.
   foreach($relative in @('bin\node.exe','bin\Node-LICENSE.txt','bin\TOML-LICENSE.txt',
       'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\relay.mjs','src\transport.mjs',
-      'src\worker.mjs','src\discover.mjs','src\availability.mjs','runtime.json','resume-on-start',
+      'src\worker.mjs','src\discover.mjs','src\availability.mjs','src\catalog.mjs','runtime.json','resume-on-start',
       'Relay.2.ico','Restore.ps1','CodexRelay.exe','RelayWatch.exe','follow-next','settings.json','update.json','Bridge.ps1','Uninstall.ps1')) {
     $file=Join-Path $Folder $relative
     if(Test-Path -LiteralPath $file -PathType Leaf) { Remove-Item -LiteralPath $file }

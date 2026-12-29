@@ -4,6 +4,7 @@ import {Quota,monitor} from './quota.mjs'
 import {bind,discover,loadUser,matches,revision} from './discover.mjs'
 import {transport} from './transport.mjs'
 import {Availability} from './availability.mjs'
+import {modelIds} from './protocol.mjs'
 
 // Control plane is the parent process's anonymous pipe, never an HTTP endpoint.
 const input = createInterface({input:process.stdin,crlfDelay:Infinity})
@@ -46,7 +47,7 @@ function configure(msg,confirm=false) {
     throw new Error('invalid_mode')
   if(!unavailable)availability.sync(providers)
   const usable=providers.filter(p=>p.key).map(p=>p.id)
-  config = {mode,providers,usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
+  config = {mode,providers,officialModels:modelIds(msg.officialModels),usable,imports,unlinked,external,unavailable,nativeProvider:!catalog.official,
     get login(){return quota.login},strictReserve:msg.strictReserve===true,codexIm:msg.codexIm===true}
   quota.configure({fiveHour:msg.fiveHourReserve,week:msg.weekReserve})
   if (!send || proxy !== msg.proxy) {

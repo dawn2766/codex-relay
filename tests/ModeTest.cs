@@ -87,6 +87,40 @@ namespace CodexRelay {
           throw new Exception("Incorrect route for "+mode);
       }
     }
+    static async Task CheckModelRoute() {
+      var before=Local.Read<State>(Local.Status);
+      Local.Change(c=>{
+        c.officialModels=new[]{"gpt-6"};
+        c.providers[0].models=new[]{"org/new:free"};
+      });
+      await Wait(()=>Local.Read<State>(Local.Status).revision>before.revision);
+      var cfg=Local.Load();
+      using(var client=new WebClient{Proxy=null,Encoding=System.Text.Encoding.UTF8}) {
+        client.Headers.Add("Authorization","Bearer test-chat");
+        client.Headers.Add("ChatGPT-Account-Id","test-account");
+        client.Headers.Add("Originator","Codex Desktop");
+        string json=await client.DownloadStringTaskAsync(new Uri(Entry.Endpoint(cfg)+"/models"));
+        var list=Local.Parse<Dictionary<string,Dictionary<string,object>[]>>(json)["models"];
+        if(list.Length!=3 || (string)list[1]["display_name"]!="官方 · gpt-6" ||
+           (string)list[2]["display_name"]!="north · org/new:free")
+          throw new Exception("Missing worker models");
+        Func<int,Task<string>> select=i=>client.UploadStringTaskAsync(new Uri(Entry.Endpoint(cfg)+"/responses"),
+          Local.Serialize(new {model=list[i]["slug"],input="test"}));
+        var reply=await select(2);
+        if(!reply.Contains("north.example.com"))throw new Exception("Failed site selection");
+        await VerifyRoute("official");
+        Local.SelectMode("north");
+        await Wait(()=>Local.Read<State>(Local.Status).mode=="north");
+        reply=await select(1);
+        if(!reply.Contains("chatgpt.com"))throw new Exception("Failed subscription selection");
+        await VerifyRoute("north");
+      }
+      Local.Change(c=>{
+        c.officialModels=new string[0];
+        c.providers[0].models=new string[0];
+      });
+      Console.WriteLine("OK  explicit subscription and site choices override the live worker mode only for that turn");
+    }
     static async Task CheckPanelQuota(Dashboard panel) {
       var refresh=Field<Button>(panel,"refresh");
       var label=Field<TextBlock>(panel,"refreshLabel");
@@ -168,7 +202,7 @@ namespace CodexRelay {
       for(int i=0;i<51;i++)Click(buttons[(i+1)%2]);
       await Wait(()=>status.Text.Contains("仅使用官方"));
       await VerifyRoute("official");
-      Local.SelectMode("north");
+      await CheckModelRoute();
       await Wait(()=>status.Text.Contains("已固定 north"));
       await VerifyRoute("north");
       var pin=buttons[2];
