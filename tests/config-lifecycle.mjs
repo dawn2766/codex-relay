@@ -14,6 +14,7 @@ import {fixtureEnv} from './codex-client.mjs'
 
 const dir=mkdtempSync(join(tmpdir(),'codexrelay-check-'))
 const calls=[]
+const models=[]
 const httpd=http.createServer(async(req,res)=>{
   const raw=await readBody(req)
   if (req.url.includes('/models')) {
@@ -22,6 +23,7 @@ const httpd=http.createServer(async(req,res)=>{
   }
   if (!req.url.endsWith('/responses')) {res.writeHead(404);res.end();return}
   const payload=JSON.parse(await decode(raw,req.headers['content-encoding']))
+  models.push(payload.model)
   assert.equal(req.headers.authorization,req.url.startsWith('/native/')?'Bearer fixture-native':'Bearer local-dummy')
   const n=calls.length+1
   calls.push({route:req.url,previous:JSON.stringify(payload.input).includes('mock-reply-1')})
@@ -85,6 +87,47 @@ async function restart(early) {
     }
   }
   throw Error('No completed turn after restart')
+}
+// No Relay in this test. A catalog entry can label a site, but both the
+// endpoint and authorization follow the selected thread provider.
+async function nativeCatalog() {
+  await stop()
+  const catalog=join(dir,'catalog.json'),slug='native/vendor-id',label='Native · vendor-id'
+  const model={slug,display_name:label,description:'Catalog test',visibility:'list',priority:1,
+    shell_type:'unified_exec',base_instructions:'Test',supported_in_api:true,default_reasoning_summary:'none',
+    supported_reasoning_levels:[],support_verbosity:false,supports_reasoning_summaries:false,
+    supports_parallel_tool_calls:true,truncation_policy:{mode:'tokens',limit:10000},experimental_supported_tools:[],
+    model_provider:'native',modelProvider:'native',provider:'native',base_url:url+'/native'}
+  writeFileSync(catalog,JSON.stringify({models:[model]}))
+  writeFileSync(config,'model_catalog_json='+JSON.stringify(catalog)+'\n'+
+    readFileSync(config,'utf8').replace(url+'/relay',url+'/after'))
+  const count=calls.length
+  proc=launch()
+  initialize()
+  for await(const line of createInterface({input:proc.stdout})) {
+    const {id,method,params,result,error}=JSON.parse(line)
+    if(error)throw Error('Catalog RPC '+id+' failed: '+error.code)
+    if(id===1){rpc('initialized');rpc('model/list',2,{})}
+    if(id===2 || id===3){
+      const item=result.data.find(m=>m.id===slug)
+      assert.equal(item?.displayName,label)
+      assert.equal(item.modelProvider,undefined)
+      if(id===2)rpc('model/list',3,{modelProvider:'native'})
+      else rpc('thread/start',4,{...start,ephemeral:true})
+    }
+    if(id===4 || id===5) {
+      assert.equal(result.modelProvider,id===4?'openai':'native')
+      rpc('turn/start',id+10,{threadId:result.thread.id,model:slug,modelProvider:'native',input:[{type:'text',text:'test'}]})
+    }
+    if(method==='turn/completed') {
+      assert.equal(params.turn.status,'completed')
+      if(calls.length===count+1)rpc('thread/start',5,{...start,model:slug,modelProvider:'native',ephemeral:true})
+      else break
+    }
+  }
+  assert.deepEqual(calls.slice(count).map(c=>c.route),['/after/responses','/native/responses'])
+  assert.deepEqual(models.slice(count),[slug,slug])
+  console.log('OK  native catalog labels and provider-prefixed IDs do not route a turn, thread/start selects the endpoint')
 }
 try {
   initialize()
@@ -154,6 +197,7 @@ try {
     await restart(false)
     await restart(true)
   }
+  await nativeCatalog()
 } finally {
   await stop()
   httpd.close()

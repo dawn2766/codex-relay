@@ -33,6 +33,7 @@ namespace CodexRelay {
     }
     readonly TcpListener listener;
     readonly Action wake;
+    readonly Stopwatch idle=new Stopwatch();
     volatile bool closing;
     int active;
     // Requests arriving during startup or worker recovery wait on one
@@ -51,8 +52,19 @@ namespace CodexRelay {
       }
     }
     public int Connections {get{return Volatile.Read(ref active);}}
-    public Gateway(int port,Action wake=null) {
+    // Park the worker and accept new clients under the same lock. A client
+    // arriving at the idle deadline waits for the new pipe instead of
+    // connecting to a process that is about to exit.
+    public bool ParkIfIdle(int seconds) {
+      lock(idle) {
+        if(active!=0 || (idle.IsRunning && idle.Elapsed.TotalSeconds<seconds))return false;
+        Target=null;
+        return true;
+      }
+    }
+    public Gateway(int port,Action wake=null,bool warm=false) {
       this.wake=wake;
+      if(warm)idle.Start();
       listener=new TcpListener(IPAddress.Loopback,port);
       listener.ExclusiveAddressUse=true;
       KeepLocal(listener.Server);
@@ -63,13 +75,12 @@ namespace CodexRelay {
       while(!closing) {
         try {
           var socket=await listener.AcceptTcpClientAsync().ConfigureAwait(false);
-          if(Interlocked.Increment(ref active)>96) {
-            Interlocked.Decrement(ref active);
-            socket.Close();
-          } else {
-            Forward(socket);
-            if(Target==null && wake!=null)wake();
+          lock(idle) {
+            if(active>=96){socket.Close();continue;}
+            active++;
           }
+          Forward(socket);
+          if(Target==null && wake!=null)wake();
           continue;
         } catch {if(closing)return;}
         await Task.Delay(250).ConfigureAwait(false);
@@ -109,7 +120,7 @@ namespace CodexRelay {
           }
         }
       } catch { /* Peer cancelled or worker stopped. Never log request data. */ }
-      finally {Interlocked.Decrement(ref active);}
+      finally {lock(idle)if(--active==0)idle.Restart();}
     }
     public void Dispose() {
       if(closing)return;

@@ -108,7 +108,9 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 | **保留模型并退出** | 仍可选择「官方 · 模型 ID」和「站点名 · 模型 ID」。普通模型只走官方，暂停自动切站、固定站点和提醒。手动打开 Relay 后恢复原模式 |
 | **完全退出** | 移除本机入口并停止自动接入。模型配置保存在 Relay 中，再次接入后可用。若旧对话仍显示已缓存的站点模型，请先改选普通模型 |
 
-当前版本的 Codex 在同一段对话中切换模型时只提供模型 ID，单独保存[模型列表](https://developers.openai.com/codex/config-reference/)无法指定每个选项的服务器和密钥。保留模型时，`RelayWatch.exe` 会接管本机回环入口。它仍处理经过入口的请求和认证头。转发进程按需启动，所有连接断开 30 秒后释放。登录 Windows 时通过原有启动项恢复。禁用启动项、移除本机入口或改用其他默认服务商后，请重新接入。
+**为什么还需要助手？** Codex 的[静态模型目录](https://learn.chatgpt.com/docs/config-file/config-reference)能显示站点名。[原生客户端对照测试](../tests/config-lifecycle.mjs)中，选中这类条目后，模型 ID 仍原样发往当前对话的服务商，目录里的站点地址和服务商字段没有改变请求去向。要完全直连，可以在 Codex 中切换服务商后新建对话。[App Server 接口](https://learn.chatgpt.com/docs/app-server)也支持在创建对话时指定服务商。
+
+保留模型时，`RelayWatch.exe` 监听本机回环地址，按需启动转发进程，处理请求和认证头。最后一条连接关闭 **5 秒** 后，转发进程退出。此模式下，闲置的模型 WebSocket 保留 20 秒供下一轮复用，正在生成的回复不受空闲计时影响。Windows 登录时通过原有启动项恢复。禁用启动项、移除本机入口或改用其他默认服务商后，请重新接入。
 
 ### WebSocket 与 HTTP
 
@@ -117,13 +119,13 @@ Codex 发起连接且握手信息能识别模型时，以下规则适用于本�
 | 所选模型 | 传输方式 |
 | --- | --- |
 | 官方模型，或「仅官方」和「保留模型」下的普通模型 | 优先使用官方 WebSocket |
-| 站点模型 | 默认优先使用站点 WebSocket。可以在该站「模型」窗口取消勾选。关联的 Codex 服务商若明确设置 `supports_websockets = false`，也会使用 HTTP |
-| 「自动选择」或「固定站点」下的普通模型 | 使用 HTTP 流式请求，保留完整上下文，方便下一次切换 |
+| 站点模型，或「固定站点」下的普通模型 | 优先使用所选站点的 WebSocket。取消勾选「本站优先使用 WebSocket」或关联的 Codex 服务商明确设置 `supports_websockets = false` 时使用 HTTP |
+| 「自动选择」下的普通模型 | 使用 HTTP 流式请求，保留完整上下文，便于检查额度、保护预留值和切换站点 |
 | 上下文压缩 | 使用 HTTP，遵循当前模型的来源选择 |
 
 [WebSocket 续传](https://developers.openai.com/api/docs/guides/websocket-mode/)可以只发送新增内容和上一条回复的 ID，减少多轮对话和工具调用的重复上传。首字时间与断流情况也受站点实现和网络影响。Codex 连接本机入口，助手用对应凭据连接上游，每次发送前都核对模型和站点。换模型时会断开不匹配的连接，由 Codex 带上历史重新连接。
 
-若握手失败，Relay 返回 426，让 Codex 通过 HTTP 向同一来源发送请求。已进入 HTTP 模式的会话可能继续使用 HTTP，想重新尝试 WebSocket 可用目标模型新建对话。请求已发出后，Relay 不会因断流自行重发。如果站点握手成功却不兼容 Responses 协议，请关闭该站的 WebSocket 选项。
+若握手失败，Relay 返回 426，让 Codex 通过 HTTP 向同一来源发送请求。当前转发进程会为握手失败的第三方站点暂停尝试 60 秒。已进入 HTTP 模式的会话可能继续使用 HTTP，之后可用目标模型新建对话再试。请求已发出后，Relay 不会因断流自行重发。如果站点握手成功却不兼容 Responses 协议，请关闭该站的 WebSocket 选项。
 
 ## 自动切换规则
 
@@ -258,7 +260,7 @@ Relay 只对标明 `codex-im` 的本机模型推理和上下文压缩请求应�
 
 原站的缓存通常无法跨站复用。即使一直使用同一站，工具定义、模型参数、上下文压缩、请求间隔和上游路由也可能改变结果。比较时请固定站点、模型和对话，分别看首轮、连续多轮和压缩后的记录。若上游提供用量数据，用多轮 `cached_tokens` 的总和除以 `input_tokens` 的总和。实际费用还取决于读写单价、优先服务、缓存保留时长和重试，以站点账单为准。
 
-Relay 原样转发 Codex 提供的 `prompt_cache_key`、`session-id`、`thread-id` 和 `x-client-request-id`，包括子代理各自不同的值。
+Relay 原样转发 Codex 提供的 `prompt_cache_key`、`session-id`、`thread-id` 和 `x-client-request-id`，包括子代理各自不同的值。WebSocket 续传可减少重复上传，缓存命中率则以服务端返回的用量为准。[首字速度、长输出和缓存实测](transport-check.md)
 
 站点返回的 `x-codex-turn-state` 供 Codex 在同一轮工具调用后带回。切站、更换地址或更换 API Key 时，如果 Relay 识别出旧的路由状态，就会改用目标站和当前密钥在本轮取得的状态，首次联系时省略旧值。单纯刷新设置不影响原有状态。Relay 仅在内存中暂存最近 128 轮的路由状态，重启后清空。
 

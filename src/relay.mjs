@@ -413,6 +413,9 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   server.on('listening',()=>{host='127.0.0.1:'+(bridgePort || server.address().port)})
   server.on('clientError',(_err,socket)=>socket.destroy())
   const tunnels=new Set(),connections=new Map()
+  // A failed upgrade says nothing about HTTP availability. Keep it local
+  // to this exact site configuration, with no retained keys after a reload.
+  const retrySocket=new WeakMap()
   server.closeIdleModels=()=>{for(const close of connections.values())close(false)}
 
   async function upgradeModel(req,socket,head,reject) {
@@ -422,20 +425,24 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return reject(426)
     catalog.sync(cfg)
     const alias=isAlias(slug)?slug:undefined
-    const route=alias?catalog.routes.get(slug):null
-    // Automatic switching needs full HTTP input for reserve decisions and
-    // failover. A plain model is eligible only when locked to OpenAI.
+    // Only a single destination can own an incremental conversation.
+    // Ordinary auto turns must retain full HTTP input, even when the
+    // current quota would always choose the same site.
+    if(classify({model:slug})!=='inference' || (!alias && cfg.mode==='auto'))return reject(426)
+    const route=alias && catalog.routes.get(slug)
     if(alias && !route)return reject(426)
-    if(!alias && (cfg.mode!=='official' || classify({model:slug})!=='inference'))return reject(426)
-    const site=route?.site,model=route?.model??slug
+    const model=route?.model??slug
+    const site=alias?route.site:cfg.providers.find(p=>p.id===cfg.mode)
+    if(!alias && !site && cfg.mode!=='official')return reject(426)
+    if(site && retrySocket.get(site)>quota.now())return reject(426)
     const allowed=()=>{
       const s=settings()
       if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
          (source.originator==='codex-im' && !s.codexIm))return false
       if(!site)return alias?s.officialModels?.includes(model):s.mode==='official'
-      return site.key && site.key!==source.authorization.slice(7) && s.providers.some(p=>
+      return (alias || s.mode===site.id) && site.key && site.key!==source.authorization.slice(7) && s.providers.some(p=>
         !p.disabled && !p.httpOnly && p.id===site.id && p.key===site.key &&
-        p.baseUrl===site.baseUrl && p.models?.includes(model))
+        p.baseUrl===site.baseUrl && (!alias || p.models?.includes(model)))
     }
     if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
     const headers=site?relayHeaders(source,cfg.providers,alias,model):officialHeaders(source,alias,model)
@@ -444,11 +451,18 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     delete headers[TURN_STATE]
     const abort=new AbortController()
     socket.once('close',()=>abort.abort())
-    const upstream=await connect({url:(site?.baseUrl??OFFICIAL)+'/responses',headers,allowed,signal:abort.signal})
+    let upstream
+    try {
+      upstream=await connect({url:(site?.baseUrl??OFFICIAL)+'/responses',headers,allowed,signal:abort.signal})
+    } catch {
+      if(site && allowed())retrySocket.set(site,quota.now()+60)
+      return reject(426)
+    }
     if(!allowed()){upstream.peer.terminate();return reject(426)}
     catalog.hint(upstream.headers,!site)
     if(!site && quota.observeHeaders(account,model,upstream.headers))changed()
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
+      idleMs:cfg.modelsOnly?20000:120000,
       authorize:()=>authorize(account),active:()=>active(account,false,model,'/responses'),
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
       report:(kind,code)=>report(site?.id??'official',kind,code)})

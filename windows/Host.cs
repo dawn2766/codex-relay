@@ -23,7 +23,7 @@ namespace CodexRelay {
     State state=new State();
     int failures,revision;
     string pipe,proxy,published,resolvedCodex;
-    DateTime retry,heard,nextConfigCheck,nextLookup,stamp,lastUse;
+    DateTime retry,heard,nextConfigCheck,nextLookup,stamp;
     bool closing,desktop,detached,waitingForInstall,locating;
     public bool Retiring {get;private set;}
     public bool ModelsOnly {get;private set;}
@@ -57,7 +57,6 @@ namespace CodexRelay {
       cfg=Local.Load();
       ModelsOnly=modelsOnly;
       if(modelsOnly && !cfg.HasModels())throw new IOException("没有配置可保留的模型。");
-      if(installing)lastUse=DateTime.UtcNow;
       if(!String.Equals(Entry.PathFor(cfg),Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
         throw new IOException("Codex 配置目录已更改，未启动网关。");
       if(connect) {
@@ -79,7 +78,7 @@ namespace CodexRelay {
         if(!installing)throw new IOException("本机入口已移除。");
         detached=waitingForInstall=true;
       }
-      gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>{if(child==null)Tick();})));
+      gate=new Gateway(cfg.port,()=>dispatcher.BeginInvoke(new Action(()=>{if(child==null)Tick();})),installing);
       changes=Listen(".configure",()=>{
         Reload();
         if(child==null)Tick();
@@ -271,14 +270,13 @@ namespace CodexRelay {
       if(Retiring){Publish(false);return;}
       var now=DateTime.UtcNow;
       if(!ModelsOnly)try {desktop=detect();}catch{}
-      if(ModelsOnly && !waitingForInstall && !InUse && (now-lastUse).TotalSeconds>=30) {
+      if(ModelsOnly && !waitingForInstall && gate.ParkIfIdle(5)) {
         // Keep only the loopback listener. A new connection wakes the
         // worker through the existing bounded queue, without polling Codex.
         if(child!=null)StopWorker();
         Publish(false);
         return;
       }
-      if(InUse || waitingForInstall)lastUse=now;
       if(waitingForInstall && connectEntry==null)try {
         if(Entry.Owned(cfg)) {
           waitingForInstall=false;

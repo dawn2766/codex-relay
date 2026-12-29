@@ -1,6 +1,7 @@
 import {createRequire} from 'node:module'
 import {existsSync} from 'node:fs'
 import {MAX_BODY,classify,parseJSON,relayBody} from './protocol.mjs'
+import {limitError} from './quota.mjs'
 
 // The installer carries the pinned JS implementation. HTTP-only sessions
 // never load the frame parser or allocate a WebSocket server.
@@ -42,7 +43,7 @@ export function connectWebSocket({url,headers,allowed,signal},agent) {
 // Close before forwarding a mismatched frame so Codex can reconnect with
 // its full history. Relay itself never resends an inference.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
-  observe,report,active,connections}) {
+  observe,report,active,connections,idleMs}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
@@ -61,7 +62,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     function resting() {
       busy=false
       clearTimeout(timer)
-      timer=setTimeout(stop,120000)
+      timer=setTimeout(stop,idleMs)
       timer.unref()
     }
     // Keep intermediary idle timers from cutting off a long tool or
@@ -92,7 +93,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         active()
         if(site && !await authorize())return stop()
         if(!allowed() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
-        const payload=slug===model?bytes:relayBody(body,bytes,model,!site)
+        const payload=!site && slug===model?bytes:relayBody(body,bytes,model,!site)
         report('ws',101)
         peer.send(payload,{binary:false},err=>{
           if(err)return stop()
@@ -114,7 +115,17 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         }
         if(busy && ['response.completed','response.failed','response.incomplete','error'].includes(event?.type)) {
           lastId=event.type==='response.completed'?event.response?.id:undefined
-          if(event.type==='response.failed' || event.type==='error')report('wsError',0)
+          if(event.type==='response.failed' || event.type==='error') {
+            report('wsError',0)
+            // As with HTTP, a site's billing or key error must not affect
+            // the ChatGPT login or signal that the subscription is empty.
+            if(site && (limitError(event) || [401,407].includes(event.status) ||
+              bytes.includes(site.key) || bytes.includes('invalid_api_key'))) {
+              bytes=JSON.stringify({type:'error',status:403,error:{type:'invalid_request_error',
+                code:'provider_error',message:'Check the selected provider’s key and balance.'}})
+              binary=false
+            }
+          }
           if(draining)return client.send(bytes,{binary},stop)
           resting()
         }

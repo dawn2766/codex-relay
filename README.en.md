@@ -78,7 +78,7 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **Keep your models after exiting.** Once you have configured models, click **Exit Relay** → **Keep models and exit** (保留模型并退出). The tray and automatic switching stop. A lightweight helper keeps the local endpoint available across Codex restarts. Regular models use OpenAI only. Labeled models keep their selected destination. [Exit options](docs/guide.en.md#keep-models-after-exiting)
 
-**WebSocket.** Explicit subscription and endpoint models can reuse context over a supported connection. **Latest inference** shows the transport. For incompatible providers, turn off the WebSocket preference in that endpoint's **Models** dialog. [When WebSocket is used](docs/guide.en.md#websocket-and-http)
+**WebSocket** — Labeled models, Official only and Fixed endpoint can reuse context over supported connections. Regular models in Automatic mode use HTTP to preserve failover. **Latest inference** shows the transport. For incompatible providers, turn off the WebSocket preference in that endpoint's **Models** dialog. [When WebSocket is used](docs/guide.en.md#websocket-and-http)
 
 ## Automatic switching
 

@@ -23,15 +23,49 @@ const normal={slug:ordinary,display_name:'Official',description:'Fixture',priori
   truncation_policy:{mode:'tokens',limit:10000},experimental_supported_tools:[]}
 const cfg={mode:'South',officialModels:[ordinary],providers:['North','South'].map(id=>({
   id,models:[ordinary,custom],baseUrl:'https://'+id.toLowerCase()+'.test/v1',key:'fixture-'+id}))}
-const calls=[]
+const calls=[],payloads=[]
+const tool={type:'function',name:'picker_test',description:'Fixture',inputSchema:{type:'object',properties:{}}}
+const toolOutput='history-tool-result'
 function events() {
   const response={id:'resp_'+calls.length}
-  const item={type:'message',id:'msg_'+calls.length,role:'assistant',content:[{type:'output_text',text:'ok'}]}
+  const item=calls.length===1?
+    {type:'function_call',id:'fc_picker',call_id:'call_picker',name:tool.name,arguments:'{}'}:
+    {type:'message',id:'msg_'+calls.length,role:'assistant',content:[{type:'output_text',text:'reply-'+(calls.length-1)}]}
+  const usage={input_tokens:8192,output_tokens:10,total_tokens:8202,
+    input_tokens_details:{cached_tokens:512*(calls.length-1),cache_write_tokens:128}}
   return [{type:'response.created',response},{type:'response.output_item.done',item,output_index:0},
-    {type:'response.completed',response:{...response,status:'completed',output:[item]}}]
+    {type:'response.completed',response:{...response,status:'completed',output:[item],usage}}]
+}
+
+function checkHistory(thread) {
+  const expected=[]
+  for(const [i,body] of payloads.entries()) {
+    assert.equal(body.prompt_cache_key,thread,'original cache key on request '+i)
+    const delta=ws && i===1
+    assert.equal(body.previous_response_id,delta?'resp_'+i:undefined)
+    if(i===1)expected.push('call_picker',toolOutput)
+    else {
+      if(i>1)expected.push('reply-'+(i-1))
+      expected.push('question-'+(i||1))
+    }
+    const seen=body.input.flatMap(item=>{
+      if(item.type==='function_call')return [item.call_id]
+      if(item.type==='function_call_output') {
+        assert.equal(item.call_id,'call_picker')
+        return [item.output]
+      }
+      return (item.content??[]).map(part=>part.text).filter(s=>/^(question|reply)-\d+$/.test(s))
+    })
+    assert.deepEqual(seen,delta?expected.slice(-1):expected,'conversation history on request '+i)
+    if(i>0 && i<=3) {
+      assert.deepEqual(body.tools,payloads[0].tools)
+      assert.equal(body.instructions,payloads[0].instructions)
+      if(!delta)assert.deepEqual(body.input.slice(0,payloads[0].input.length),payloads[0].input)
+    }
+  }
 }
 const ws=process.argv.includes('--ws')?new WebSocketServer({host:'127.0.0.1',port:0}):null
-let connections=0,attempts=0
+let connections=0,attempts=0,expired=false
 if(ws) {
   await once(ws,'listening')
   ws.on('connection',(peer,req)=>{
@@ -41,8 +75,17 @@ if(ws) {
     peer.on('message',bytes=>{
       const data=JSON.parse(bytes)
       assert.equal(data.type,'response.create')
-      assert.equal(data.previous_response_id,calls.length===1?'resp_1':undefined)
-      if(calls.length>1)assert.ok(data.input.length>calls.length)
+      // The provider lost its in-memory continuation. Only Codex has the
+      // full transcript. It must reconnect with user, assistant and tool
+      // history in order, without issuing the tool call a second time.
+      if(calls.length===2 && !expired) {
+        assert.equal(data.previous_response_id,'resp_2')
+        expired=true
+        peer.send(JSON.stringify({type:'error',status:400,error:{type:'invalid_request_error',
+          code:'previous_response_not_found',message:'Previous response not found',param:'previous_response_id'}}))
+        return
+      }
+      payloads.push(data)
       calls.push([host,data.model,'ws'])
       for(const event of events())peer.send(JSON.stringify(event))
     })
@@ -65,6 +108,7 @@ const relay=createRelay({prefix,settings:()=>cfg,quota:new Quota(),connect,send:
   if(!pathname.endsWith('/responses'))return {...reply({}),status:404}
   const raw=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
   const payload=JSON.parse(await decode(raw,req.headers['content-encoding']))
+  payloads.push(payload)
   calls.push([hostname,payload.model,req.headers['x-codex-routing-hint']])
   return reply(events().map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''),
     {'content-type':'text/event-stream'})
@@ -87,8 +131,8 @@ try {
     windowsHide:true,timeout:30000,stdio:['pipe','pipe','ignore']})
   const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
   rpc('initialize',1,{clientInfo:{name:'Codex Desktop',title:'Relay fixture',version:'1.0.0'},capabilities:{experimentalApi:true}})
-  let threadId,models,step=0,refreshed=false
-  const ask=()=>rpc('turn/start',10+step,{threadId,model:models[step],input:[{type:'text',text:'test'}]})
+  let threadId,models,usage,step=0,toolCalls=0,refreshed=false
+  const ask=()=>rpc('turn/start',10+step,{threadId,model:models[step],input:[{type:'text',text:'question-'+(step+1)}]})
   for await(const line of createInterface({input:proc.stdout})) {
     const {id,method,params,result,error}=JSON.parse(line)
     if(error)throw Error('RPC '+id+' failed: '+error.code)
@@ -98,14 +142,25 @@ try {
       assert.deepEqual(list.map(m=>m.displayName),['Official','官方 · '+ordinary,'North · '+ordinary,'North · '+custom,
         'South · '+ordinary,'South · '+custom])
       assert.deepEqual(list.filter(m=>m.isDefault).map(m=>m.id),[ordinary])
-      models=[list[3].id,list[3].id,list[5].id,list[2].id,list[1].id,ordinary,ordinary]
-      rpc('thread/start',3,{model:models[0],cwd:dir,ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
+      models=[list[3].id,list[3].id,list[3].id,list[5].id,list[2].id,list[1].id,ordinary,ordinary]
+      rpc('thread/start',3,{model:models[0],cwd:dir,ephemeral:true,dynamicTools:[tool],approvalPolicy:'never',sandbox:'read-only'})
     }
     if(id===3){threadId=result.thread.id;ask()}
+    if(method==='item/tool/call') {
+      toolCalls++
+      assert.equal(params.tool,tool.name)
+      proc.stdin.write(JSON.stringify({id,result:{success:true,contentItems:[{type:'inputText',text:toolOutput}]}})+'\n')
+    }
+    if(method==='thread/tokenUsage/updated' && params.threadId===threadId)usage=params.tokenUsage.last
     if(method==='turn/completed' && params.threadId===threadId) {
       assert.equal(params.turn.status,'completed')
       step++
-      if(step===6){cfg.mode='official';cfg.providers=[];cfg.officialModels=[]}
+      assert.equal(usage?.cachedInputTokens,512*step)
+      assert.equal(usage?.cacheWriteInputTokens,128)
+      if(step===2)relay.closeIdleModels()
+      // Keep the ordinary model selected but change the destination. The
+      // old pinned socket must close before Codex retries with full input.
+      if(step===7){cfg.mode='auto';cfg.providers=[];cfg.officialModels=[]}
       if(step<models.length)ask()
       else rpc('model/list',4,{})
     }
@@ -116,12 +171,15 @@ try {
     }
   }
   assert.ok(refreshed)
-  assert.deepEqual(calls,[['north.test',custom],['north.test',custom],['south.test',custom],['north.test',ordinary],
+  assert.equal(toolCalls,1)
+  checkHistory(threadId)
+  assert.deepEqual(calls,[...Array(4).fill(['north.test',custom]),['south.test',custom],['north.test',ordinary],
     ['chatgpt.com',ordinary],['south.test',ordinary],['chatgpt.com',ordinary]]
-    .map(([site,model],i)=>[site,model,ws && i<5?'ws':'model='+model]))
-  if(ws)assert.equal(connections,4)
+    .map(([site,model],i)=>[site,model,ws && i<8?'ws':'model='+model]))
+  if(ws)assert.equal(connections,7)
   else assert.equal(attempts,1,'Codex should fall back to HTTP on a rejected handshake')
-  if(ws)console.log('OK  WebSocket reuse, model changes, fresh history and return to HTTP')
+  if(ws)console.log('OK  WebSocket reuse, model changes, fixed site and full HTTP history on return to auto')
+  console.log('OK  native cache key, usage, prefix, ordered tool and message history across reconnect and provider changes')
   console.log('OK  native model/list, same-ID sites, manual ID, explicit subscription, pinned default and live removal')
 } finally {
   if(proc?.pid && proc.exitCode===null && proc.signalCode===null) {

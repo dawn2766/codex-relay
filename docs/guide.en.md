@@ -108,7 +108,9 @@ Once you have added a subscription model or a model on an enabled endpoint, clic
 | **Keep models and exit** (保留模型并退出) | Labeled models keep their selected destination. Regular models use OpenAI only. Automatic switching, fixed routing, the tray, and alerts stop. Open Relay manually to restore your previous mode. |
 | **Exit completely** (完全退出) | Removes the local endpoint, stops automatic reconnection, and restores direct access. Saved choices return when you reconnect. If an old chat still shows a cached endpoint model, choose a regular model first. |
 
-The Codex build tested here sends a model ID when you change models within a thread. A [model catalog](https://developers.openai.com/codex/config-reference/) alone cannot assign a separate server and key to each choice. When you keep models, `RelayWatch.exe` takes over the loopback listener. It still handles requests and authentication headers. The worker starts on demand and exits 30 seconds after all connections close. The existing startup shortcut restores the listener at Windows sign-in. Reconnect manually if you disable that shortcut, remove the local endpoint, or change the default provider.
+**Why keep a helper?** A [static catalog](https://learn.chatgpt.com/docs/config-file/config-reference) can display site names. In the [native client test](../tests/config-lifecycle.mjs), selecting such an entry sent the model ID unchanged to the thread's existing provider. The provider and URL fields on the entry had no effect. For direct access, switch providers in Codex and start a new chat. The [App Server API](https://learn.chatgpt.com/docs/app-server) also supports selecting a provider at thread creation.
+
+When you keep models, `RelayWatch.exe` listens on loopback and starts a worker on demand to handle requests and authentication headers. The worker exits **5 seconds** after the last connection closes. In this mode, idle model WebSockets stay open for 20 seconds for reuse. Active responses have no idle countdown. The existing startup shortcut restores the listener at Windows sign-in. Reconnect manually if you disable that shortcut, remove the local endpoint, or change the default provider.
 
 ### WebSocket and HTTP
 
@@ -117,13 +119,13 @@ When Codex initiates a WebSocket connection and identifies the model during the 
 | Selection | Transport |
 | --- | --- |
 | Explicit subscription model, or regular model in Official only or Keep models mode | Prefers an OpenAI WebSocket |
-| Endpoint model | Prefers the endpoint's WebSocket. Clear the checkbox in its **Models** dialog to use HTTP. A linked Codex provider with `supports_websockets = false` also uses HTTP. |
-| Regular model in Automatic or Fixed endpoint mode | Streams over HTTP with full context so the next request can change destinations |
+| Endpoint model, or regular model in Fixed endpoint mode | Prefers the endpoint's WebSocket. Clear the checkbox in its **Models** dialog to use HTTP. A linked Codex provider with `supports_websockets = false` also uses HTTP. |
+| Regular model in Automatic mode | Streams over HTTP with full context for quota checks, reserve protection and failover |
 | Context compaction | Uses HTTP with the selected model's routing rules |
 
 [WebSocket continuation](https://developers.openai.com/api/docs/guides/websocket-mode/) can send only new input and the previous response ID. This reduces repeated uploads across turns and tool calls. Network and provider behavior still affect time to first token and reliability. Codex connects to the local listener, which connects to the upstream with the appropriate credentials. Each new request must match the connection's model and endpoint. Changing models closes the mismatched connection so Codex can reconnect with the full history.
 
-On a failed handshake, Relay returns 426 so Codex can submit the request over HTTP to the same destination. A conversation may stay on HTTP after fallback. To try WebSocket again, start a new chat with the intended model. Relay never resubmits an inference after a stream breaks. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+On a failed handshake, Relay returns 426 so Codex can submit the request over HTTP to the same destination. The current worker skips further WebSocket attempts for that third-party endpoint for 60 seconds. A conversation may stay on HTTP after fallback. To try WebSocket again later, start a new chat with the intended model. Relay never resubmits an inference after a stream breaks. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
 
 ## Automatic switching
 
@@ -258,7 +260,7 @@ For official streams using gzip, zstd, br or deflate, Relay reads quota events a
 
 A cache on one endpoint usually cannot be reused on another. Even on the same endpoint, tool definitions, model parameters, context compaction, request intervals, and upstream routing can affect the result. For a useful comparison, keep the endpoint, model, and conversation fixed. Look separately at the first turn, consecutive turns, and turns after compaction. If the upstream reports usage, divide total `cached_tokens` across the turns by total `input_tokens` across those turns. Read and write prices, priority service, cache retention, and retries can all affect the final cost. Check the provider's bill for the actual charge.
 
-Relay preserves the original `prompt_cache_key`, `session-id`, `thread-id` and `x-client-request-id`, including distinct values for subagents.
+Relay preserves the original `prompt_cache_key`, `session-id`, `thread-id` and `x-client-request-id`, including distinct values for subagents. WebSocket continuation reduces repeated uploads. Use the provider's usage counters to measure prompt cache hits. [Latency, streaming and cache measurements (Chinese)](transport-check.md)
 
 Codex echoes `x-codex-turn-state` after tool calls in the same turn. If you switch endpoints, change the URL or rotate the API key, Relay replaces a recognized old value with the state for the current endpoint and key, or omits it on first contact. Refreshing unchanged settings preserves that state. Relay keeps routing state in memory for up to 128 recent turns and clears it on restart.
 

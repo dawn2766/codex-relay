@@ -123,7 +123,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   const upstream=https.createServer(tls)
   const ws=new WebSocketServer({server:upstream})
   const calls=[],handshakes=[]
-  let refuse=false,held
+  let refuse=false,held,attempts=0,now=1000
   ws.on('headers',fields=>fields.push('X-Codex-Turn-State: remote','Set-Cookie: private=1'))
   ws.on('connection',(peer,req)=>{
     peer.on('error',()=>{})
@@ -144,9 +144,10 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   const catalog=new ModelCatalog()
   catalog.sync(cfg)
   const [official,north]=catalog.routes.keys()
-  const quota=new Quota()
+  const quota=new Quota(()=>now)
   quota.identify('acct')
   const server=createRelay({prefix,quota,settings:()=>cfg,connect:req=>{
+    attempts++
     assert.ok(['https://north.test/v1/responses','https://chatgpt.com/backend-api/codex/responses'].includes(req.url))
     const url='https://127.0.0.1:'+upstream.address().port+'/responses'
     return connectWebSocket({...req,url,allowed:()=>!refuse && req.allowed()},transportClient.agent)
@@ -209,15 +210,26 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   refuse=true
   assert.equal(await open(north),426)
   assert.equal(handshakes.length,3)
-  cfg.providers=[{...site,httpOnly:true}]
+  const failed=attempts
   refuse=false
+  now+=59
   assert.equal(await open(north),426)
+  assert.equal(attempts,failed,'skip a failing handshake for the same site')
+  now++
+  const recovered=await open(north)
+  recovered.close()
+  await once(recovered,'close')
+  assert.equal(attempts,failed+1)
+  cfg.providers=[{...site,httpOnly:true}]
+  assert.equal(await open(north),426)
+  cfg.mode=site.id
+  assert.equal(await open(model),426)
   cfg.mode='official'
   const plain=await open(model)
   const idle=once(plain,'close')
   server.closeIdleModels()
   await idle
-  assert.equal(handshakes.length,4)
+  assert.equal(handshakes.length,5)
   // A previous connection's delta cannot be sent to a fresh upstream.
   cfg.providers=[site]
   const fresh=await open(north)
@@ -236,6 +248,29 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   assert.equal((await completed).response.id,'last')
   await ended
   assert.equal(calls.length,4)
+
+  // A fixed site receives the same redacted payload as an explicit alias.
+  // It must never receive a subsequent automatic turn on the old socket.
+  cfg.mode=site.id
+  cfg.providers=[{...site,models:[]}]
+  const pinned=await open(model)
+  held=Promise.withResolvers()
+  const error=turn(pinned,model,{identity:'private',input:[{role:'user',content:'sample'}]})
+  const upstreamPeer=await held.promise
+  assert.deepEqual(calls.at(-1),{type:'response.create',model,input:[{role:'user',content:'sample'}]})
+  assert.equal(handshakes.at(-1).authorization,'Bearer north-private')
+  assert.equal(handshakes.at(-1)['chatgpt-account-id'],undefined)
+  upstreamPeer.send(JSON.stringify({type:'error',status:401,error:{message:site.key,code:'usage_limit_reached'}}))
+  const response=await error
+  assert.equal(response.status,403)
+  assert.equal(response.error.code,'provider_error')
+  assert.ok(!JSON.stringify(response).includes(site.key))
+  cfg.mode='auto'
+  const unpinned=once(pinned,'close')
+  send(pinned,model)
+  await unpinned
+  assert.equal(await open(model),426)
+  assert.equal(calls.length,5)
 })
 
 test('TLS passthrough preserves compressed bytes, original length and upload backpressure',{timeout:7000},async t=>{

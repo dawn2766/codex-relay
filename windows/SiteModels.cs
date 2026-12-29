@@ -97,10 +97,10 @@ namespace CodexRelay {
       results.Children.Add(empty);
       Body.Children.Add(Box(results,White,5,12));
       if(!official) {
-        preferSocket=Check("站点模型优先使用 WebSocket",!site.httpOnly);
+        preferSocket=Check("本站优先使用 WebSocket",!site.httpOnly);
         preferSocket.ToolTip="握手失败或关联的 Codex 服务商明确禁用 WebSocket 时，仍使用 HTTP。";
         Body.Children.Add(Gap(preferSocket,1,12));
-        Body.Children.Add(Gap(Paragraph("握手失败时改用 HTTP。若站点兼容性不佳，可取消勾选。"),25,3));
+        Body.Children.Add(Gap(Paragraph("用于站点模型和固定站点模式，握手失败时改用 HTTP。"),25,3));
       }
       Body.Children.Add(Gap(Paragraph("接入 Relay 后，Codex 刷新列表时生效。若列表未更新，请重启 Codex。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();

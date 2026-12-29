@@ -16,14 +16,14 @@ using System.Windows.Threading;
 namespace CodexRelay {
   sealed class ModelExitDialog : Ui {
     public bool Keep;
-    public ModelExitDialog():base("退出 Codex Relay",510,true) {
+    public ModelExitDialog(bool hasSites=true):base("退出 Codex Relay",480,true) {
       var options=new StackPanel();
       options.Children.Add(Row(Symbol("models",Teal,18),Gap(Txt("保留模型",15,Ink,true),8)));
-      options.Children.Add(Gap(Paragraph("关闭托盘、自动切站和提醒。普通模型只走官方，带站点名的模型仍按该站计费。"),26,5));
-      options.Children.Add(Gap(Paragraph("轻量助手保留本机入口，按需转发。重启 Codex 后仍可用，重新打开 Relay 可恢复原模式。",Teal),26,6));
+      options.Children.Add(Gap(Paragraph("助手在后台运行，重启 Codex 后仍可选择已配置的模型。\n"+
+        (hasSites?"普通模型只走官方，站点模型由所选站点计费。":"所有模型只走官方。")),26,5));
       options.Children.Add(Gap(Separator(),0,14,0,14));
       options.Children.Add(Row(Symbol("exit",Gray,18),Gap(Txt("完全退出",15,Ink,true),8)));
-      options.Children.Add(Gap(Paragraph("移除本机入口，停止自动接入并恢复 Codex 直连。模型配置会保存，下次接入后可用。"),26,5));
+      options.Children.Add(Gap(Paragraph("关闭后台助手，Codex 恢复直连。模型设置会保留。"),26,5));
       Body.Children.Add(Box(options,White,16,12));
       FormActions(Btn("保留模型并退出",()=>{Keep=true;DialogResult=true;},Teal,White),
         Btn("完全退出",()=>DialogResult=true,White,Ink));
@@ -278,7 +278,7 @@ namespace CodexRelay {
       }
       string action=".pause";
       if(cfg.HasModels()) {
-        var dialog=new ModelExitDialog();
+        var dialog=new ModelExitDialog(cfg.HasSiteModels());
         Modal(this,dialog);
         if(dialog.DialogResult!=true)return;
         if(!dialog.Keep)action=".retire";

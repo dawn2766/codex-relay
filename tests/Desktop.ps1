@@ -437,8 +437,17 @@ try {
   Assert-ModelRoutes
   $desktop.Kill();[void]$desktop.WaitForExit(2500)
   $worker=Get-Process -Id (Read-TestStatus).pid
-  if(!$worker.WaitForExit(35000)){throw 'The idle model worker did not release its credentials and memory'}
-  Wait-TestState {(Read-TestStatus).phase -eq 'idle'} 'idle listener releases worker after 30 seconds'
+  # An open client and then a burst shorter than one controller tick must
+  # both defer retirement. The last disconnect starts the five-second grace.
+  $client=[Net.Sockets.TcpClient]::new('127.0.0.1',$port)
+  try {
+    if($worker.WaitForExit(5500)){throw 'Worker stopped while a client was connected'}
+  } finally {$client.Dispose()}
+  Start-Sleep -Milliseconds 1800
+  Assert-TestRoute 'chatgpt.com'
+  $grace=[Diagnostics.Stopwatch]::StartNew()
+  if(!$worker.WaitForExit(8500) -or $grace.ElapsedMilliseconds -lt 4500){throw 'Unexpected worker idle timeout'}
+  Wait-TestState {(Read-TestStatus).phase -eq 'idle'} "idle listener released worker after $($grace.ElapsedMilliseconds) ms"
   $helper=Get-TestRelayProcess $watch
   $cpu=$helper.TotalProcessorTime
   Start-Sleep -Milliseconds 2500

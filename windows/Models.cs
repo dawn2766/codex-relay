@@ -76,7 +76,8 @@ namespace CodexRelay {
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
     public string[] officialModels=new string[0];
-    public bool HasModels() {return officialModels.Length>0 || (providers!=null && providers.Any(p=>!p.disabled && p.models.Length>0));}
+    public bool HasSiteModels() {return providers!=null && providers.Any(p=>!p.disabled && p.models.Length>0);}
+    public bool HasModels() {return officialModels.Length>0 || HasSiteModels();}
     public void ValidateEntry() {
       if(!String.IsNullOrEmpty(configPath) && (!Path.IsPathRooted(configPath) ||
         !String.Equals(Path.GetFileName(configPath),"config.toml",StringComparison.OrdinalIgnoreCase)))
@@ -200,7 +201,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.17.0";
+    public const string Version="1.17.1";
     public const string ModelHelp="保留模型并退出 Relay？\n\n关闭托盘和自动切站。普通模型只走官方。下次打开 Codex 仍能选择已配置的模型，站点模型按该站计费。\n\n轻量助手会保留本机入口，按需转发请求。重新打开 Relay 可恢复原模式。";
     public const string DetachHelp="完全退出并恢复 Codex 直连？\n\n移除本机入口，停止自动接入。已保存的模型配置会保留，再次接入后可用。";
     public static string ExitHelp(bool follow) {
