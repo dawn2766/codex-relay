@@ -116,7 +116,10 @@ try {
   $modelData=@{etag='"'+$slug+'"';client_version='fixture';models=@(@{slug='gpt-6';priority=4},@{slug=$slug})}
   $relayCache=$modelData | ConvertTo-Json -Depth 5
   [IO.File]::WriteAllText($picker,$relayCache)
+  # Older versions could exit completely and leave a tagged picker behind.
+  if($entry::Owned($cfg) -or (Test-Path -LiteralPath (Join-Path $base 'models-only'))){throw 'Expected direct installation'}
   $entry::ClearAliases($fixture)
+  if($entry::Read($fixture) -cne $original){throw 'Offline picker cleanup changed the native configuration'}
   $clean=[IO.File]::ReadAllText($picker) | ConvertFrom-Json
   if($clean.etag -or $clean.client_version -ne 'fixture' -or $clean.models.Count -ne 1 -or
     $clean.models[0].slug -ne 'gpt-6' -or $clean.models[0].priority -ne 4){throw 'Corrupt picker after restoring direct access'}

@@ -240,7 +240,8 @@ namespace CodexRelay {
         }catch{}
         throw;
       }
-      if(restore || waitForDesktop)Entry.ClearAliases(path);
+      // Older versions could leave cached models even after a full exit.
+      if(!enable || waitForDesktop)Entry.ClearAliases(path);
       try {File.Delete(legacyMarker);} catch { /* Obsolete since 1.19. */ }
       if(enable) {
         try {File.Delete(Path.Combine(Root,"resume-on-start"));} catch {}
