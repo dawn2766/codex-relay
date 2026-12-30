@@ -1,7 +1,7 @@
 import {createRequire} from 'node:module'
 import {existsSync} from 'node:fs'
-import {MAX_BODY,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent} from './protocol.mjs'
-import {limitError} from './quota.mjs'
+import {OFFICIAL,MAX_BODY,validModel,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent} from './protocol.mjs'
+import {limitError,subscriptionAuth} from './quota.mjs'
 
 // The installer carries the pinned JS implementation. HTTP-only sessions
 // never load the frame parser or allocate a WebSocket server.
@@ -26,14 +26,19 @@ export function connectWebSocket({url,headers,allowed,signal},agent) {
         threshold:4096,zlibDeflateOptions:{level:2}},
       finishRequest(request) {
         request.once('socket',socket=>{
-          const dispatch=()=>allowed() && !signal.aborted?request.end():request.destroy(new Error('route_changed'))
+          const dispatch=()=>allowed() && !signal?.aborted?request.end():request.destroy(new Error('route_changed'))
           if(socket.authorized || request.reusedSocket)dispatch()
           else socket.once('secureConnect',dispatch)
         })
       }
     })
     // Include DNS, proxy and TLS setup in the fallback deadline.
-    const deadline=setTimeout(()=>peer.terminate(),8000)
+    const deadline=setTimeout(()=>{reject(new Error('timeout'));peer.terminate()},8000)
+    peer.once('unexpected-response',(_req,res)=>{
+      reject(Object.assign(new Error('handshake'),{status:res.statusCode}))
+      res.destroy()
+      peer.terminate()
+    })
     let response
     peer.once('upgrade',res=>{response=res.headers;res.socket.setKeepAlive(true,15000)})
     peer.on('error',err=>{clearTimeout(deadline);reject(err)})
@@ -41,12 +46,69 @@ export function connectWebSocket({url,headers,allowed,signal},agent) {
   })
 }
 
+// One explicit test, no conversation data and no HTTP inference fallback.
+// Only send the non-generating Responses warmup after a valid upgrade.
+export async function probeWebSocket(site,model,executable,agent) {
+  const headers={originator:'Codex Desktop','openai-beta':'responses_websockets=2026-02-06'}
+  if(site) {
+    if(!site.key)return {status:'key'}
+    headers.authorization='Bearer '+site.key
+  } else {
+    const auth=await subscriptionAuth(executable).catch(()=>null)
+    if(!auth?.token)return {status:'auth'}
+    headers.authorization='Bearer '+auth.token
+    headers['chatgpt-account-id']=auth.accountId
+  }
+  const start=performance.now()
+  let peer
+  try {
+    const url=(site?site.baseUrl:OFFICIAL)+'/responses'
+    peer=(await connectWebSocket({url,headers,allowed:()=>true},agent)).peer
+    const ms=Math.round(performance.now()-start)
+    if(!validModel(model))return {status:'handshake',ms}
+    const status=await new Promise(resolve=>{
+      const timer=setTimeout(()=>finish('handshake'),6000)
+      function finish(value){clearTimeout(timer);resolve(value)}
+      peer.once('close',()=>finish('handshake'))
+      peer.once('error',()=>finish('handshake'))
+      peer.on('message',bytes=>{
+        const event=parseJSON(bytes)
+        if(event?.type==='response.output_text.delta' || event?.type==='response.output_item.done')
+          return finish('generated')
+        if(event?.type==='response.completed') {
+          const r=event.response
+          if(r?.output?.length || r?.usage?.output_tokens)return finish('generated')
+          return finish(r?.id && !r.error && (!r.status || r.status==='completed')?'supported':'handshake')
+        }
+        if(event?.type!=='error' && event?.type!=='response.failed')return
+        const error=event.response?.error??event.error
+        if(limitError(event) || error?.code==='insufficient_quota')return finish('quota')
+        if(['model_not_found','unsupported_model','model_not_supported'].includes(error?.code))return finish('model')
+        const code=Number(event.status??event.status_code??error?.status)
+        if([401,403].includes(code) || error?.code==='invalid_api_key')return finish('auth')
+        finish('handshake')
+      })
+      // Some providers reject empty input, others ignore generate:false.
+      // Use a tiny fixed instruction and stop on the first generated output.
+      peer.send(JSON.stringify({type:'response.create',model,generate:false,store:false,stream:true,
+        input:[{type:'message',role:'developer',content:[{type:'input_text',text:'Connection test. Return OK only.'}]}],
+        instructions:'Return OK only.',tools:[]}))
+    })
+    return {status,ms}
+  } catch(err) {
+    const code=err.status
+    const status=[401,403].includes(code)?'auth':[404,405,426].includes(code)?'unsupported':
+      err.message==='timeout'||err.code==='ETIMEDOUT'?'timeout':'error'
+    return {status,code}
+  } finally {peer?.terminate()}
+}
+
 // One connection has exactly one upstream. Codex can reuse it on model
 // changes, including for a request that references an earlier response.
 // Close before forwarding a mismatched frame so Codex can reconnect with
 // its full history. Relay itself never resends an inference.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
-  observe,report,active,connections,idleMs,refused}) {
+  observe,report,active,connections,refused}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
@@ -69,7 +131,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       busy=false
       seen=Date.now()
       clearTimeout(timer)
-      timer=setTimeout(stop,idleMs)
+      timer=setTimeout(stop,120000)
       timer.unref()
     }
     // Test the upstream while idle, without increasing the idle timeout.
@@ -101,6 +163,10 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(body?.type==='response.cancel' && busy)return peer.send(bytes,{binary:false})
       const meta=turnMetadata(body)
       if(busy || body?.type!=='response.create' || body.model!==slug || classify(body,meta)!=='inference')return stop()
+      // Some paid endpoints bill generate:false as a normal request. Decline
+      // speculative warmup before dispatch. Codex opens the first real turn
+      // with full input and no dependency on a fabricated response ID.
+      if(site && body.generate===false)return stop()
       cacheKey=body.prompt_cache_key
       thread=meta?.thread_id??body.client_metadata?.thread_id
       if(body.previous_response_id && (body.previous_response_id!==last?.id ||

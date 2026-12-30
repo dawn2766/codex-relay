@@ -8,7 +8,7 @@ import {Readable} from 'node:stream'
 import {mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
-import {fixtureEnv,prewarm} from './codex-client.mjs'
+import {fixtureEnv} from './codex-client.mjs'
 import {createRelay} from '../src/relay.mjs'
 import {Quota} from '../src/quota.mjs'
 import {readBody,decode} from '../src/protocol.mjs'
@@ -21,8 +21,8 @@ const normal={slug:ordinary,display_name:'Official',description:'Fixture',priori
   shell_type:'unified_exec',base_instructions:'Fixture.',supported_in_api:true,default_reasoning_summary:'none',
   support_verbosity:false,supports_reasoning_summaries:false,supports_parallel_tool_calls:true,
   truncation_policy:{mode:'tokens',limit:10000},experimental_supported_tools:[]}
-const cfg={mode:'South',officialModels:[ordinary],providers:['North','South'].map(id=>({
-  id,models:[ordinary,custom],baseUrl:'https://'+id.toLowerCase()+'.test/v1',key:'fixture-'+id}))}
+const cfg={mode:'South',officialWebSocket:true,officialModels:[ordinary],providers:['North','South'].map(id=>({
+  id,webSocket:true,models:[ordinary,custom],baseUrl:'https://'+id.toLowerCase()+'.test/v1',key:'fixture-'+id}))}
 const calls=[],payloads=[]
 const tool={type:'function',name:'picker_test',description:'Fixture',inputSchema:{type:'object',properties:{}}}
 const toolOutput='history-tool-result'
@@ -42,7 +42,7 @@ function checkHistory(thread) {
   for(const [i,body] of payloads.entries()) {
     assert.equal(body.prompt_cache_key,thread,'original cache key on request '+i)
     const delta=ws && i===1
-    assert.equal(body.previous_response_id,delta?'resp_'+i:i===0?warmed:undefined)
+    assert.equal(body.previous_response_id,delta?'resp_'+i:undefined)
     if(i===1)expected.push('call_picker',toolOutput)
     else {
       if(i>1)expected.push('reply-'+(i-1))
@@ -65,17 +65,18 @@ function checkHistory(thread) {
   }
 }
 const ws=process.argv.includes('--ws')?new WebSocketServer({host:'127.0.0.1',port:0}):null
-let connections=0,attempts=0,expired=false,warmed
+let connections=0,attempts=0,expired=false
 if(ws) {
   await once(ws,'listening')
   ws.on('connection',(peer,req)=>{
-    connections++
+    let used=false
     const host=req.url.slice(1)
     peer.on('error',()=>{})
     peer.on('message',bytes=>{
       const data=JSON.parse(bytes)
       assert.equal(data.type,'response.create')
-      if(prewarm(peer,data)){warmed='resp_warm';return}
+      assert.notEqual(data.generate,false,'no speculative generation on a paid site')
+      if(!used){connections++;used=true}
       // The provider lost its in-memory continuation. Only Codex has the
       // full transcript. It must reconnect with user, assistant and tool
       // history in order, without issuing the tool call a second time.
@@ -146,7 +147,12 @@ try {
       models=[list[3].id,list[3].id,list[3].id,list[5].id,list[2].id,list[1].id,ordinary,ordinary]
       rpc('thread/start',3,{model:models[0],cwd:dir,ephemeral:true,dynamicTools:[tool],approvalPolicy:'never',sandbox:'read-only'})
     }
-    if(id===3){threadId=result.thread.id;ask()}
+    if(id===3){
+      threadId=result.thread.id
+      // Give the native client time to attempt a speculative warmup.
+      if(ws)await new Promise(resolve=>setTimeout(resolve,300))
+      ask()
+    }
     if(method==='item/tool/call') {
       toolCalls++
       assert.equal(params.tool,tool.name)

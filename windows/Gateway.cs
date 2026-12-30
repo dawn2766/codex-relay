@@ -32,8 +32,6 @@ namespace CodexRelay {
         throw new IOException("无法设置本机连接的进程隔离。");
     }
     readonly TcpListener listener;
-    readonly Action wake;
-    readonly Stopwatch idle=new Stopwatch();
     volatile bool closing;
     int active;
     // Requests arriving during startup or worker recovery wait on one
@@ -52,19 +50,7 @@ namespace CodexRelay {
       }
     }
     public int Connections {get{return Volatile.Read(ref active);}}
-    // Park the worker and accept new clients under the same lock. A client
-    // arriving at the idle deadline waits for the new pipe instead of
-    // connecting to a process that is about to exit.
-    public bool ParkIfIdle(int seconds) {
-      lock(idle) {
-        if(active!=0 || (idle.IsRunning && idle.Elapsed.TotalSeconds<seconds))return false;
-        Target=null;
-        return true;
-      }
-    }
-    public Gateway(int port,Action wake=null,bool warm=false) {
-      this.wake=wake;
-      if(warm)idle.Start();
+    public Gateway(int port) {
       listener=new TcpListener(IPAddress.Loopback,port);
       listener.ExclusiveAddressUse=true;
       KeepLocal(listener.Server);
@@ -75,12 +61,9 @@ namespace CodexRelay {
       while(!closing) {
         try {
           var socket=await listener.AcceptTcpClientAsync().ConfigureAwait(false);
-          lock(idle) {
-            if(active>=96){socket.Close();continue;}
-            active++;
-          }
+          if(closing || Connections>=96){socket.Close();continue;}
+          Interlocked.Increment(ref active);
           Forward(socket);
-          if(Target==null && wake!=null)wake();
           continue;
         } catch {if(closing)return;}
         await Task.Delay(250).ConfigureAwait(false);
@@ -110,17 +93,19 @@ namespace CodexRelay {
                 Task inbound=network.CopyToAsync(pipe,32768);
                 Task outbound=pipe.CopyToAsync(network,32768);
                 await Task.WhenAny(inbound,outbound).ConfigureAwait(false);
-                // Cancelling a client stops an upstream stream. No replay.
-                pipe.Dispose();
-                network.Dispose();
-                try {await Task.WhenAll(inbound,outbound).ConfigureAwait(false);} catch {}
+                // Disposing both streams cancels the opposite copy. Its
+                // completion callback can outlive the connection on Windows.
+                ObserveCompletion(inbound,outbound);
                 return;
               }
             }
           }
         }
       } catch { /* Peer cancelled or worker stopped. Never log request data. */ }
-      finally {lock(idle)if(--active==0)idle.Restart();}
+      finally {Interlocked.Decrement(ref active);}
+    }
+    static async void ObserveCompletion(Task inbound,Task outbound) {
+      try {await Task.WhenAll(inbound,outbound).ConfigureAwait(false);} catch {}
     }
     public void Dispose() {
       if(closing)return;

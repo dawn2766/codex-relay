@@ -15,7 +15,7 @@ import {transport} from '../src/transport.mjs'
 import {createRelay} from '../src/relay.mjs'
 import {Quota} from '../src/quota.mjs'
 import {WebSocket,WebSocketServer} from 'ws'
-import {connectWebSocket} from '../src/responses-ws.mjs'
+import {connectWebSocket,probeWebSocket} from '../src/responses-ws.mjs'
 import {ModelCatalog} from '../src/catalog.mjs'
 
 async function start(t,server,options={}) {
@@ -116,6 +116,63 @@ test('unidentified desktop WebSockets fall back to HTTP, official tunnels relay 
   await Promise.all(closed)
 })
 
+test('WSS probe separates upgrades, Responses warmup, unexpected generation and refusals',{timeout:10000},async t=>{
+  const tls=localCertificate(t)
+  if(!tls)return
+  const upstream=https.createServer(tls)
+  const ws=new WebSocketServer({noServer:true})
+  const client=transport('',{ca:tls.cert})
+  let reject=0,opens=0,requests=0,reply
+  const site={key:'fixture-secret'}
+  upstream.on('upgrade',(req,socket,head)=>{
+    assert.equal(req.url,'/v1/responses')
+    assert.equal(req.headers.authorization,'Bearer '+site.key)
+    assert.equal(req.headers['chatgpt-account-id'],undefined)
+    if(reject)return socket.end('HTTP/1.1 '+reject+' Rejected\r\nConnection: close\r\n\r\n')
+    ws.handleUpgrade(req,socket,head,peer=>{
+      opens++
+      peer.on('error',()=>{})
+      peer.on('message',bytes=>{
+        requests++
+        const body=JSON.parse(bytes)
+        assert.equal(body.generate,false)
+        assert.equal(body.store,false)
+        assert.equal(body.type,'response.create')
+        assert.equal(body.model,'gpt-6')
+        assert.equal(body.input.length,1)
+        assert.equal(body.input[0].role,'developer')
+        assert.deepEqual(body.tools,[])
+        peer.send(JSON.stringify(reply))
+      })
+    })
+  })
+  upstream.listen(0,'127.0.0.1')
+  await once(upstream,'listening')
+  t.after(()=>{client.close();upstream.close();ws.close()})
+  site.baseUrl='https://127.0.0.1:'+upstream.address().port+'/v1'
+  const probe=(model='gpt-6')=>probeWebSocket(site,model,null,client.agent)
+  assert.equal((await probe('')).status,'handshake')
+  assert.equal(requests,0)
+  reply={type:'response.completed',response:{id:'resp_warm',output:[],usage:{input_tokens:1}}}
+  assert.equal((await probe()).status,'supported')
+  reply={type:'response.output_text.delta',delta:'unexpected'}
+  assert.equal((await probe()).status,'generated')
+  reply={type:'error',status:403,error:{code:'model_not_found',message:site.key}}
+  const result=await probe()
+  assert.equal(result.status,'model')
+  assert.ok(!JSON.stringify(result).includes(site.key))
+  reply={type:'error',error:{type:'usage_limit_reached'}}
+  assert.equal((await probe()).status,'quota')
+  reply={type:'response.failed',response:{error:{code:'insufficient_quota'}}}
+  assert.equal((await probe()).status,'quota')
+  reject=403
+  assert.deepEqual(await probe(),{status:'auth',code:403})
+  reject=426
+  assert.deepEqual(await probe(),{status:'unsupported',code:426})
+  assert.equal(opens,6)
+  assert.equal(requests,5)
+})
+
 test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale sockets before dispatch',
   {timeout:10000},async t=>{
   const tls=localCertificate(t)
@@ -139,8 +196,8 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   await once(upstream,'listening')
   const prefix='/0123456789abcdef0123456789abcdef/codex'
   const transportClient=transport('',{ca:tls.cert})
-  const model='gpt-6',site={id:'north',baseUrl:'https://north.test/v1',key:'north-private',models:[model]}
-  const cfg={mode:'auto',officialModels:[model],providers:[site]}
+  const model='gpt-6',site={id:'north',webSocket:true,baseUrl:'https://north.test/v1',key:'north-private',models:[model]}
+  const cfg={mode:'auto',officialWebSocket:true,officialModels:[model],providers:[site]}
   const catalog=new ModelCatalog()
   catalog.sync(cfg)
   const [official,north]=catalog.routes.keys()
@@ -221,7 +278,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   recovered.close()
   await once(recovered,'close')
   assert.equal(attempts,failed+1)
-  cfg.providers=[{...site,httpOnly:true}]
+  cfg.providers=[{...site,webSocket:false}]
   assert.equal(await open(north),426)
   cfg.mode=site.id
   assert.equal(await open(model),426)
@@ -270,7 +327,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   const unpinned=once(pinned,'close')
   send(pinned,model)
   await unpinned
-  cfg.providers=[{...site,httpOnly:true}]
+  cfg.providers=[{...site,webSocket:false}]
   assert.equal(await open(model),426)
   assert.equal(calls.length,5)
 })

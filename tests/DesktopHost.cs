@@ -43,10 +43,13 @@ namespace CodexRelay {
         };
         open();
         var first=menu.Bounds;
-        var site=new Site{id=new string('W',20)};
+        var site=new Site{id=new string('W',20),models=new[]{"gpt-6"}};
         host.Config.providers.Add(site);
         open();
         Check(menu.Width>first.Width && menu.Height>first.Height,"tray menu grows above the same click");
+        int exits=0;
+        foreach(ToolStripItem item in menu.Items)if(item.Text.Contains("退出"))exits++;
+        Check(exits==1 && menu.Items[menu.Items.Count-1].Text=="退出 Relay","one tray exit with custom models");
         host.Config.providers.Remove(site);
         open();
         Check(menu.Bounds==first,"tray menu returns to its first-open bounds");
@@ -321,12 +324,10 @@ namespace CodexRelay {
             Check(lookups==1 && host.Config.executable==currentExe,"resolve the updated desktop path once across all selections");
             Local.Change(c=>{c.officialModels=new[]{"gpt-6"};c.mode="north";});
             Wait(()=>host.Current.mode=="north");
-            host.KeepModels(true);
-            Wait(()=>host.Current.mode=="official" && host.Current.modelsOnly);
-            Check(Local.Load().mode=="north" && File.Exists(Local.ModelFile),"exit policy does not change the pinned preference");
-            host.KeepModels(false);
-            Wait(()=>host.Current.mode=="north" && host.Current.CanSelect());
-            Check(!File.Exists(Local.ModelFile),"reopening the panel restores the original mode");
+            host.Suspend(StopReason.UserExit);
+            Wait(()=>host.Drained,12000);
+            Check(!Listening() && !Entry.Owned(host.Config) && Local.Load().mode=="north",
+              "exit with custom models restores direct access without changing the pinned preference");
           }
         }
         return 0;

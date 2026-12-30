@@ -14,21 +14,6 @@ using System.Windows.Shapes;
 using System.Windows.Threading;
 
 namespace CodexRelay {
-  sealed class ModelExitDialog : Ui {
-    public bool Keep;
-    public ModelExitDialog(bool hasSites=true):base("退出 Codex Relay",480,true) {
-      var options=new StackPanel();
-      options.Children.Add(Row(Symbol("models",Teal,18),Gap(Txt("保留模型",15,Ink,true),8)));
-      options.Children.Add(Gap(Paragraph("助手在后台运行，重启 Codex 后仍可选择已配置的模型。\n"+
-        (hasSites?"普通模型只走官方，站点模型由所选站点计费。":"所有模型只走官方。")),26,5));
-      options.Children.Add(Gap(Separator(),0,14,0,14));
-      options.Children.Add(Row(Symbol("exit",Gray,18),Gap(Txt("完全退出",15,Ink,true),8)));
-      options.Children.Add(Gap(Paragraph("关闭后台助手，Codex 恢复直连。模型设置会保留。"),26,5));
-      Body.Children.Add(Box(options,White,16,12));
-      FormActions(Btn("保留模型并退出",()=>{Keep=true;DialogResult=true;},Teal,White),
-        Btn("完全退出",()=>DialogResult=true,White,Ink));
-    }
-  }
   class Dashboard : Ui {
     Settings cfg;
     State state;
@@ -175,7 +160,7 @@ namespace CodexRelay {
       models.Content=Row(Symbol("models","#B5F8E9",16),Gap(officialLabel,5));
       models.Height=30;models.Padding=new Thickness(10,0,10,0);
       models.BorderBrush=refresh.BorderBrush;models.BorderThickness=refresh.BorderThickness;
-      models.ToolTip="在 Codex 模型列表中添加只使用 ChatGPT 订阅的选项";
+      models.ToolTip="配置官方模型，测试或开启官方订阅的 WebSocket";
       summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),
         Row(Gap(success,0,0,4),updated,Gap(refresh,12),Gap(models,8))));
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
@@ -276,14 +261,8 @@ namespace CodexRelay {
         }catch {Warn("无法更新跟随设置，请检查安装目录。");}
         return;
       }
-      string action=".pause";
-      if(cfg.HasModels()) {
-        var dialog=new ModelExitDialog(cfg.HasSiteModels());
-        Modal(this,dialog);
-        if(dialog.DialogResult!=true)return;
-        if(!dialog.Keep)action=".retire";
-      } else if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)!=MessageBoxResult.OK)return;
-      if(!Local.Signal(action))Refresh(true);
+      if(MessageBox.Show(this,Local.ExitHelp(!cfg.alwaysOn),Title,MessageBoxButton.OKCancel,MessageBoxImage.Information)==MessageBoxResult.OK &&
+         !Local.Signal(".pause"))Refresh(true);
     }
     async void Enable() {
       if(connecting || !Direct || scanning || catalog==null || catalog.custom || Local.Running())return;
@@ -354,8 +333,7 @@ namespace CodexRelay {
       follow.Visibility=!direct || pending?Visibility.Visible:Visibility.Collapsed;
       follow.ToolTip=direct?"关闭后取消自动接入并停止启动助手。":"开启后，Codex 退出时释放端口，只保留启动助手。\n关闭后网关常驻，直到手动退出。";
       close.ToolTip=pending?"关闭面板，保留自动接入":direct?"关闭面板":"关闭面板，保留托盘服务";
-      quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":
-        cfg.HasModels()?"退出时可保留模型或恢复直连":"关闭网关并恢复 Codex 直连";
+      quit.ToolTip=pending && !cfg.alwaysOn?"暂停跟随，直到下次启动 Codex":direct?"退出 Relay":"关闭网关并恢复 Codex 直连";
       if(direct) {
         requestDeadline=0;
         bool draining=state.phase=="draining";
@@ -526,7 +504,7 @@ namespace CodexRelay {
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置在 Codex 中显示的站点模型";
+        models.ToolTip="配置站点模型，测试或开启该站点的 WebSocket";
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
         priority.Add(p.id,SiteLabel(p,false),Row(Gap(badge,0,0,4),models,edit),cfg.providers.Count>1);
       }
@@ -745,11 +723,14 @@ namespace CodexRelay {
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
       Save(c=>{
-        if(site==null)c.officialModels=dialog.Result;
+        if(site==null) {
+          c.officialModels=dialog.Result;
+          c.officialWebSocket=dialog.WebSocket;
+        }
         else {
           var saved=c.providers.Single(site.Matches);
           saved.models=dialog.Result;
-          saved.httpOnly=dialog.HttpOnly;
+          saved.webSocket=dialog.WebSocket;
         }
       });
     }

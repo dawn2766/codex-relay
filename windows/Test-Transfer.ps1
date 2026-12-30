@@ -111,6 +111,27 @@ try {
   $bad.prefix=$cfg.prefix
   if(!$entry::Detach($bad) -or $entry::Read($fixture) -cne $original){throw 'Broken sites prevented endpoint recovery'}
   'Verified recovery without valid provider or quota settings'
+  $picker=Join-Path $base 'models_cache.json'
+  $slug='relay-0123456789abcdef01234567'
+  $modelData=@{etag='"'+$slug+'"';client_version='fixture';models=@(@{slug='gpt-6';priority=4},@{slug=$slug})}
+  $relayCache=$modelData | ConvertTo-Json -Depth 5
+  [IO.File]::WriteAllText($picker,$relayCache)
+  $entry::ClearAliases($fixture)
+  $clean=[IO.File]::ReadAllText($picker) | ConvertFrom-Json
+  if($clean.etag -or $clean.client_version -ne 'fixture' -or $clean.models.Count -ne 1 -or
+    $clean.models[0].slug -ne 'gpt-6' -or $clean.models[0].priority -ne 4){throw 'Corrupt picker after restoring direct access'}
+  foreach($sample in $relayCache.Replace($slug,'relay-short'),$relayCache.Replace('etag','other'),'{invalid') {
+    [IO.File]::WriteAllText($picker,$sample)
+    $entry::ClearAliases($fixture)
+    if([IO.File]::ReadAllText($picker) -cne $sample){throw 'Foreign or damaged cache was changed'}
+  }
+  [IO.File]::WriteAllText($picker,$relayCache)
+  $lock=[IO.File]::Open($picker,'Open','Read','None')
+  try {
+    $entry::Commit($fixture,$original,$next)
+    if(!$entry::Detach($cfg) -or $entry::Read($fixture) -cne $original){throw 'A locked cache blocked restoration'}
+  } finally {$lock.Dispose()}
+  'Verified selective model cache cleanup and direct access despite a locked cache'
   $env:CODEX_HOME=$base
   $link=Join-Path $base 'test.lnk'
   $files::Shortcut($link,$trial,$true)
@@ -179,6 +200,7 @@ try {
   $other=Join-Path $isolated 'update-keep.exe'
   [IO.File]::WriteAllText($other,'keep')
   [IO.File]::WriteAllText((Join-Path $isolated 'update.json'),'fixture')
+  [IO.File]::WriteAllText((Join-Path $isolated 'models-only'),'1')
   [IO.File]::WriteAllText((Join-Path $isolated 'update-0123456789abcdef0123456789abcdef.exe'),'fixture')
   Remove-RelayFiles $isolated
   if ((Get-ChildItem -LiteralPath $isolated -Force | Measure-Object).Count -ne 2 -or

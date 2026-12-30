@@ -93,41 +93,42 @@ Check the address before clicking **Fetch list**. Only that action calls the end
 
 **An explicit endpoint model takes precedence over all three panel modes, including Official only.** Relay sends inference and context compaction requests for that model only to the chosen endpoint, using its key and the original model ID. It never retries at another endpoint. The endpoint bills at its own rates even when subscription quota is available. Requests may include earlier conversation history.
 
-The same model can appear under multiple endpoints. Reordering endpoints or rotating a key at the same address preserves the selection. Disabling a site, losing its key, or breaking its import link hides those entries after refresh. Switch affected conversations to an available model. Changing the address clears that endpoint's model list so old conversations cannot silently move to the new address.
+The same model can appear under multiple endpoints. Reordering endpoints or rotating a key at the same address preserves the selection. Disabling a site, losing its key, or breaking its import link hides those entries after refresh. Switch affected conversations to an available model. Changing the address clears that endpoint's model list and resets its transport to HTTP so old conversations cannot silently move to the new address.
 
 This list does not restrict automatic fallback for regular models. Check that the endpoint supports the Responses API and your chosen model. A model ID alone cannot confirm tool support, context size, reasoning levels, or image support.
 
-### Keep models after exiting
+### Exit and restore direct access
 
-Once you have added a subscription model or a model on an enabled endpoint, click **Exit Relay** (退出 Relay) in the panel or choose an exit option in the tray menu.
+Choose **Exit Relay** (退出 Relay) in the panel or tray menu. Relay removes the local endpoint it added and stops accepting new requests. Replies already in progress can finish. Clicking × closes only the panel.
 
-<p align="center"><img src="../assets/model-exit.png" width="470" alt="Exit options for keeping models available or restoring direct access"></p>
+**Models labeled with 官方 or an endpoint name work only while Relay is connected.** After you exit, Codex connects directly. If an old chat still lists a cached endpoint model, choose a regular model. If it still points to the old address, reload the conversation or restart Codex. Relay keeps your endpoints and model choices. The entries return when Codex refreshes its list after Relay reconnects.
 
-| Choice | Next time you open Codex |
-| --- | --- |
-| **Keep models and exit** (保留模型并退出) | Labeled models keep their selected destination. Regular models use OpenAI only. Automatic switching, fixed routing, the tray, and alerts stop. Open Relay manually to restore your previous mode. |
-| **Exit completely** (完全退出) | Removes the local endpoint, stops automatic reconnection, and restores direct access. Saved choices return when you reconnect. If an old chat still shows a cached endpoint model, choose a regular model first. |
-
-**Why keep a helper?** A [static catalog](https://learn.chatgpt.com/docs/config-file/config-reference) can display site names. In the [native client test](../tests/config-lifecycle.mjs), selecting such an entry sent the model ID unchanged to the thread's existing provider. The provider and URL fields on the entry had no effect. For direct access, switch providers in Codex and start a new chat. The [App Server API](https://learn.chatgpt.com/docs/app-server) also supports selecting a provider at thread creation.
-
-When you keep models, `RelayWatch.exe` listens on loopback and starts a worker on demand to handle requests and authentication headers. The worker exits **5 seconds** after the last connection closes. In this mode, idle model WebSockets stay open for 20 seconds for reuse. Active responses have no idle countdown. The existing startup shortcut restores the listener at Windows sign-in. Reconnect manually if you disable that shortcut, remove the local endpoint, or change the default provider.
+With **Follow Codex** enabled, exiting pauses Follow until you next launch Codex. With Follow off, reconnect manually. To disable Relay long-term and keep your settings, [remove the local endpoint](#updates-and-uninstall) with the installer.
 
 ### WebSocket and HTTP
 
-When Codex initiates a WebSocket connection and identifies the model during the handshake, Relay uses the following rules. **Latest inference** shows **WebSocket** or **HTTP**.
+**Your subscription and each endpoint default to HTTP streaming.** When upgrading from 1.18.x or earlier, enable WebSocket separately for each provider you want to use it with.
 
-| Selection | Transport |
+1. Open **Official models** or an enabled endpoint's **Models** dialog. Relay tests the first checked model, or the first listed model if none are checked. With no model ID it can only test the handshake.
+2. Click **Test connection** (测试连接). You can run the test with WebSocket off. With a model selected, Relay sends a short, fixed test instruction with `generate: false`. It sends no conversation history or tool results. The test checks only that provider and leaves your settings unchanged. If the provider generates output despite the warmup flag, Relay warns you about possible charges.
+3. If supported, check **Prefer WebSocket** (优先使用 WebSocket) and click **Save models**. Start a new local chat, send a message, and check the actual transport under **Latest inference**.
+
+A successful handshake confirms the connection. A successful warmup also shows that the selected model accepts the tested Responses message. The handshake time cannot predict time to first token, long-running task reliability, or compatibility with other models. If the handshake is rejected, keep HTTP. For authentication errors or unavailable models, check your sign-in, endpoint key and model permissions.
+
+| Request | Transport setting |
 | --- | --- |
-| Explicit subscription model, or regular model in Official only or Keep models mode | Prefers an OpenAI WebSocket |
-| Endpoint model, or regular model in Fixed endpoint mode | Prefers the endpoint's WebSocket. Clear the checkbox in its **Models** dialog to use HTTP. A linked Codex provider with `supports_websockets = false` also uses HTTP. |
-| Regular model in Automatic mode | Selects the destination by quota, reserves and endpoint order, then prefers WebSocket. An HTTP-only endpoint keeps its priority. |
+| Explicit subscription model, or regular model in Official only mode | Uses the subscription setting |
+| Endpoint model, or regular model in Fixed endpoint mode | Uses that endpoint's setting. A linked Codex provider with `supports_websockets = false` still uses HTTP. |
+| Regular model in Automatic mode | Selects the destination by quota, reserves and endpoint order, then applies its setting. An HTTP-only endpoint keeps its priority. |
 | Context compaction | Uses HTTP with the selected model's routing rules |
 
 [WebSocket continuation](https://developers.openai.com/api/docs/guides/websocket-mode/) can send only new input and the previous response ID. This reduces repeated uploads across turns and tool calls. Network and provider behavior still affect time to first token and reliability.
 
 **Automatic failover** — Relay checks the route before each request, including tool results. If quota data is unavailable, the usual waiting and reserve rules apply. A mode or quota change leaves a streaming reply in progress. If the next request needs another endpoint, Relay closes the old connection before sending it. Codex may briefly show a reconnect notice as it supplies the full history. Previous response IDs stay with their endpoint. Inputs that depend on remote file IDs cannot switch automatically. A different provider may need to cache the prompt again.
 
-**HTTP fallback** — If the handshake fails or lacks a model identifier, Relay returns 426. Codex can then send an HTTP request under the same routing rules. The current worker skips WebSocket attempts for that third-party endpoint for 60 seconds after a failed handshake. An existing chat may stay on HTTP. New chats can try WebSocket again. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+**HTTP fallback** — Relay only tries WebSocket when Codex initiates the connection. If WebSocket is off for the provider, the handshake fails or the model cannot be identified, Relay returns 426. Codex can then send an HTTP request under the same routing rules. If a third-party handshake fails, the current worker skips WebSocket attempts for that endpoint for 60 seconds. An existing chat may stay on HTTP. New chats can try WebSocket again. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+
+**Warmup and billing** — Some providers generate and bill a response even when Codex requests a warmup. Relay blocks automatic warmup requests to third-party endpoints. Codex may need to reconnect for the first message. The subscription retains native warmup. Manually testing a third-party model can still incur a charge.
 
 **Connection reuse** — Relay pings the upstream WebSocket every 20 seconds. If an idle connection has been silent for 40 seconds or reaches 55 minutes of age, Relay retires it before the next request to leave room for the [connection limit](https://developers.openai.com/api/docs/guides/websocket-mode/#connection-behavior-and-limits). Heartbeats leave the idle timeout unchanged. These checks never interrupt a response in progress.
 
@@ -364,14 +365,12 @@ When Windows confirms shutdown, restart, or sign-out, Relay tries to remove its 
 | Action | Result |
 | --- | --- |
 | Close the panel with × | Keeps the current connection and Follow settings. When Relay is connected, reopen the panel from the tray. |
-| Exit with configured models | Choose [Keep models and exit](#keep-models-after-exiting) or exit completely to restore direct access. |
-| Exit with Follow enabled and no configured models | Restores direct access for this session and exits after in-flight requests finish. Follow resumes the next time Codex starts. |
+| [Exit Relay](#exit-and-restore-direct-access) | Restores direct access and disables labeled models. With Follow enabled, Relay reconnects the next time Codex starts. Otherwise, reconnect manually. |
 | Turn off **Follow Codex** | If Relay is connected, it becomes always-on: the gateway stays up after Codex fully exits and is restored at the next Windows sign-in. If Relay is waiting for the next Codex launch, turning off Follow cancels the wait. |
-| Disable Relay long-term | Choose **Exit completely** or remove the local endpoint with the installer. Endpoint settings and keys are retained. |
-| Run the installer → **Remove local endpoint** (移除本机入口) | Restores a direct connection. Keeps provider settings and shortcuts. Useful after an abnormal exit. Relay will not reconnect automatically at the next Windows sign-in. |
+| Run the installer → **Remove local endpoint** (移除本机入口) | Restores direct access long-term and keeps endpoints, keys and shortcuts. Useful after an abnormal exit. Relay will not reconnect automatically at the next Windows sign-in. |
 | **Check for updates** → **Download and install** | The [in-app updater](#check-for-updates) waits for connections to become idle before installing. Updating in direct mode preserves the direct connection. |
 | Run a newer installer → **Update and connect** (更新并接入) | Wait for the current task to finish and save any endpoint edits first. Existing endpoints, their order, the port, mode, and reserve thresholds are retained. |
-| Silently upgrade an installed version | Run `CodexRelay-Setup-x64.exe --upgrade`. If you previously removed the local endpoint, this updates only the application and uninstall information, preserves direct mode, and does not start the gateway. |
+| Silently upgrade an installed version | Run `CodexRelay-Setup-x64.exe --upgrade`. Direct connections stay direct. If an earlier version was forwarding labeled models after you exited, upgrading stops forwarding, restores direct access and keeps your model settings. |
 | Windows **Settings → Apps → Installed apps → Codex Relay → Uninstall** | Fully exit Codex first. Uninstall removes the local endpoint, application, and endpoints and keys saved by Relay. Codex user configuration, conversations, and environment variables are preserved. |
 
 Force-ending the process in Task Manager can leave the local endpoint in place. Restart Relay, or run the installer and choose **Remove local endpoint**. Uninstall through Windows rather than deleting the application directory; deleting it also discards the settings needed to identify the original endpoint.

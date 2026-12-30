@@ -140,7 +140,7 @@ namespace CodexRelay {
     public static void Restore() {
       Follow.Disable(Root);
       Entry.Detach(Local.Read<Settings>(SettingsFile));
-      File.Delete(Path.Combine(Root,Local.ModelMarker));
+      File.Delete(Path.Combine(Root,"models-only"));
       Local.Signal(".retire");
     }
     static void CheckIdle(Settings cfg,string previous) {
@@ -155,10 +155,15 @@ namespace CodexRelay {
     public static void Install(Payload payload,Settings cfg,string previous,bool updateOnly=false,bool direct=false) {
       cfg.Validate();
       string path=Entry.PathFor(cfg),original=Entry.Read(path),next=original;
-      bool attached=Entry.SetRoute(original,cfg,true)!=original;
-      bool offline=updateOnly && !attached;
+      string detached=Entry.SetRoute(original,cfg,true);
+      bool attached=detached!=original;
+      // An older release could keep the listener after an explicit exit.
+      // Silent updates must never promote it to a paid or automatic gateway.
+      string legacyMarker=Path.Combine(Root,"models-only");
+      bool restore=updateOnly && File.Exists(legacyMarker);
+      bool offline=updateOnly && (!attached || restore);
       bool enable=!offline && !direct;
-      bool waitForDesktop=enable && !cfg.alwaysOn && !File.Exists(Path.Combine(Root,Local.ModelMarker)) && Follow.Desktop()==0;
+      bool waitForDesktop=enable && !cfg.alwaysOn && Follow.Desktop()==0;
       if(direct && attached)throw new IOException("本机入口已接入，请先退出 Relay 后再选择直连安装。");
       if(!offline) {
         if(!String.Equals(path,Local.CodexConfig,StringComparison.OrdinalIgnoreCase))
@@ -223,8 +228,7 @@ namespace CodexRelay {
         registered=true;
         RegisterRemoval();
         ShellIcons.Update(Exe);
-        if(enable)Entry.Commit(path,original,next);
-        else if(Entry.Read(path)!=original)throw new IOException("Codex 配置已变化，请重试。");
+        Entry.Commit(path,original,restore?detached:next);
       } catch {
         Stop();
         foreach(var file in added)File.Delete(file);
@@ -236,6 +240,8 @@ namespace CodexRelay {
         }catch{}
         throw;
       }
+      if(restore || waitForDesktop)Entry.ClearAliases(path);
+      try {File.Delete(legacyMarker);} catch { /* Obsolete since 1.19. */ }
       if(enable) {
         try {File.Delete(Path.Combine(Root,"resume-on-start"));} catch {}
         try {Local.Signal(".configure");} catch {}
@@ -243,7 +249,7 @@ namespace CodexRelay {
       foreach(var backup in backups.Values)try {File.Delete(backup);} catch {}
       if(waitForDesktop)Follow.Arm(false,Root);
       else if(waiting) {
-        if(enable)Follow.Disable(Root);
+        if(enable || restore)Follow.Disable(Root);
         else if(!cfg.alwaysOn)Follow.Start(Root);
       }
       if(priorVersion=="1.9.0")try {

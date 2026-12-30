@@ -4,13 +4,25 @@ import { createInterface } from 'node:readline'
 // Use the logged-in app server's public RPC. Never open auth.json, the keyring,
 // or a session database. A short-lived client also picks up account changes.
 export function readLimits(executable,identity) {
+  return readAccount(executable,identity,false)
+}
+
+// Only the explicit subscription connection test needs authentication.
+// A CLI override leaves a user's selected third-party provider untouched.
+export function subscriptionAuth(executable) {
+  return readAccount(executable,null,true)
+}
+
+function readAccount(executable,identity,probe) {
   return new Promise((resolve, reject) => {
-    const proc = spawn(executable, ['app-server', '--stdio'], {
+    const args=['app-server','--stdio']
+    if(probe)args.push('-c','model_provider="openai"')
+    const proc = spawn(executable, args, {
       windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
       env: { ...process.env, RUST_LOG: 'off' }
     })
     const input = createInterface({input:proc.stdout})
-    const timer = setTimeout(() => finish(), 18000)
+    const timer = setTimeout(() => finish(), probe?9000:18000)
     let closed=false,workspace
     function finish(result) {
       if (closed) return
@@ -41,8 +53,13 @@ export function readLimits(executable,identity) {
         const type=msg.result.account?.type
         if(type!=='chatgpt')return finish({login:type?'api':'signedOut'})
         workspace=msg.result.workspaceRouting?.chatgptAccountId
+        if(probe)return send('getAuthStatus',4,{includeToken:true,refreshToken:false})
         if(typeof workspace==='string' && workspace)identity?.(workspace)
         send('account/rateLimits/read',3,{})
+      } else if(probe && msg.id===4) {
+        const auth=msg.result
+        if(!workspace || auth?.authMethod!=='chatgpt' || !auth.authToken)return finish()
+        finish({login:'chatgpt',accountId:workspace,token:auth.authToken})
       } else if(msg.id===3) {
         // Some older app servers only supply the workspace in this RPC.
         // A failed usage read does not invalidate a separate identity read.
@@ -54,7 +71,7 @@ export function readLimits(executable,identity) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.18.1'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.19.0'}})
   })
 }
 

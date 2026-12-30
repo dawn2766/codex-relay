@@ -11,8 +11,8 @@ import {decode,readBody} from '../src/protocol.mjs'
 
 const prefix='/12345678123456781234567812345678/codex'
 const account='fixture-account',official='chatgpt.com'
-const cfg={mode:'auto',login:'chatgpt',providers:['first','other'].map(id=>({
-  id,baseUrl:'https://'+id+'.test/v1',key:'fixture-key-'+id}))}
+const cfg={mode:'auto',login:'chatgpt',officialWebSocket:true,providers:['first','other'].map(id=>({
+  id,webSocket:true,baseUrl:'https://'+id+'.test/v1',key:'fixture-key-'+id}))}
 let now=1000,turn,thread,warmed
 const quota=new Quota(()=>now)
 quota.configure({fiveHour:5,week:2})
@@ -94,7 +94,7 @@ try {
     thread=id
     turn=n
     if(n===4){now+=65;balance(30)}
-    if(n===6){now+=310;balance(99);cfg.providers[0].httpOnly=true}
+    if(n===6){now+=310;balance(99);cfg.providers[0].webSocket=false}
     if(n===7){now+=70;balance(10)}
   },{...options,tool})
   assert.ok(results.every(r=>r.status==='completed'))

@@ -5,10 +5,9 @@ import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses} from './responses-ws.mjs'
-import {readBody,decode,parseJSON,isAlias,officialHeaders,relayHeaders,relayBody,
+import {OFFICIAL,readBody,decode,parseJSON,isAlias,officialHeaders,relayHeaders,relayBody,
   publicHeaders,hasOutput,openingEvent,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
 
-const OFFICIAL='https://chatgpt.com/backend-api/codex'
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
 const TURN_STATE='x-codex-turn-state'
@@ -229,7 +228,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const {mode,providers,strictReserve}=cfg
     if(cfg.external)return disconnected(res)
     const modelRequest=req.method==='POST' && (path==='/responses' || path==='/responses/compact')
-    if(signedOut(cfg) || (modelRequest && (cfg.login || cfg.modelsOnly) && headers.authorization && !account)) {
+    if(signedOut(cfg) || (modelRequest && cfg.login && headers.authorization && !account)) {
       report('local','login',0)
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
@@ -439,7 +438,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     let cfg=settings()
     const meta=switchableTurn(source,false,cfg.codexIm)
     const slug=meta?.model
-    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg))
+    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg) ||
+       (!cfg.officialWebSocket && !cfg.providers.some(p=>p.webSocket && p.key)))
       return reject(426)
     catalog.sync(cfg)
     const alias=isAlias(slug)?slug:undefined
@@ -484,10 +484,10 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       const s=settings()
       if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
          (source.originator==='codex-im' && !s.codexIm))return false
-      if(!site)return alias?s.officialModels?.includes(model):destination(s)===null
+      if(!site)return s.officialWebSocket===true && (alias?s.officialModels?.includes(model):destination(s)===null)
       const p=alias?s.providers.find(p=>p.id===site.id):destination(s)
       return p && p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key &&
-        independent(p,token) && !p.httpOnly && (!alias || p.models?.includes(model))
+        independent(p,token) && p.webSocket===true && (!alias || p.models?.includes(model))
     }
     if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
     const headers=site?relayHeaders(source,cfg.providers,alias,model):officialHeaders(source,alias,model)
@@ -534,7 +534,6 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return next && next.id!==site.id
     }
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
-      idleMs:cfg.modelsOnly?20000:120000,
       authorize:()=>authorize(account),active:prepare,refused:auto?refused:null,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
       report:(kind,code)=>report(site?.id??'official',kind,code)})

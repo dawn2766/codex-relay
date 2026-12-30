@@ -69,7 +69,7 @@ export function bind(entries,config={},available=discover(config).sites) {
     if(!s.imported)return s
     const match=available.find(p=>matches(p,s))
     const key=!match?'':match.inline?config.model_providers[s.id].experimental_bearer_token:s.key
-    return {...s,key,httpOnly:s.httpOnly || (match && config.model_providers[s.id].supports_websockets===false)}
+    return {...s,key,webSocket:s.webSocket===true && match && config.model_providers[s.id].supports_websockets!==false}
   }))
 }
 
@@ -96,17 +96,26 @@ export async function listModels(entry,user,send) {
   return {models:[...ids].sort()}
 }
 
-async function queryModels() {
-  const {site,proxy}=JSON.parse(await readBody(process.stdin,2*1024*1024))
+async function queryModels(probe) {
+  const {site,proxy,model,executable}=JSON.parse(await readBody(process.stdin,2*1024*1024))
   const {transport}=await import('./transport.mjs')
   const send=transport(proxy)
-  try {return await listModels(site,site.imported?loadUser():{},send)}
+  try {
+    const user=site?.imported?loadUser():{}
+    if(!probe)return await listModels(site,user,send)
+    const {probeWebSocket}=await import('./responses-ws.mjs')
+    if(site===null)return await probeWebSocket(null,model,executable,send.agent)
+    const [target]=bind([{...site,webSocket:true}],user)
+    if(target.key && !target.webSocket)return {status:'disabled'}
+    return await probeWebSocket(target,model,null,send.agent)
+  }
   finally {send.close()}
 }
 
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   try {
-    const result=process.argv[2]==='--models'?await queryModels():discover(loadUser()??{})
+    const arg=process.argv[2]
+    const result=arg==='--models' || arg==='--websocket'?await queryModels(arg==='--websocket'):discover(loadUser()??{})
     process.stdout.write(JSON.stringify(result))
   }
   catch { process.exitCode=1 } // Parser errors can contain credential-bearing lines.

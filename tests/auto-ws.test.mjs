@@ -22,8 +22,8 @@ async function fixture(t,autoPong=true) {
   let now=1000
   const quota=new Quota(()=>now)
   quota.configure({fiveHour:5,week:2})
-  const cfg={mode:'auto',login:'chatgpt',providers:['north','south'].map(id=>({
-    id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
+  const cfg={mode:'auto',login:'chatgpt',officialWebSocket:true,providers:['north','south'].map(id=>({
+    id,webSocket:true,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
   const f={cfg,quota,peers:[],calls:[],reports:[],headers:{},auth:true,
     advance:seconds=>{now+=seconds},
     balance:(used,week=15)=>quota.update({accountId:account,ordinaryUsageAllowed:true,rateLimits:{limitId:'codex',
@@ -66,6 +66,35 @@ async function fixture(t,autoPong=true) {
   return f
 }
 
+test('HTTP is the default and opting in affects only the chosen destination',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  delete f.cfg.officialWebSocket
+  for(const p of f.cfg.providers)delete p.webSocket
+  f.prepare=()=>assert.fail('HTTP default should skip WS quota preparation')
+  assert.equal(await f.open(),426)
+  f.prepare=null
+  f.cfg.providers[0].webSocket=true
+  assert.equal(await f.open(),426,'subscription is still HTTP')
+  f.balance(98)
+  const ws=await f.open()
+  assert.equal(f.target,'north.test')
+  f.cfg.officialWebSocket=true
+  f.cfg.providers[0].webSocket=false
+  const closed=once(ws,'close')
+  send(ws,user)
+  await closed
+  assert.equal(f.calls.length,0)
+  assert.equal(await f.open(),426,'the first paid site is still HTTP')
+  f.cfg.mode='official'
+  const official=await f.open()
+  assert.equal(f.target,'chatgpt.com')
+  f.cfg.officialWebSocket=false
+  const stopped=once(official,'close')
+  send(official,user)
+  await stopped
+  assert.equal(f.calls.length,0)
+})
+
 test('automatic handshake protects both reserves, waits for fresh usage and respects site order',async t=>{
   const f=await fixture(t)
   f.advance(181)
@@ -74,10 +103,10 @@ test('automatic handshake protects both reserves, waits for fresh usage and resp
   f.auth=false
   assert.equal(await f.open(),426)
   f.auth=true
-  f.cfg.providers[0].httpOnly=true
+  f.cfg.providers[0].webSocket=false
   assert.equal(await f.open(),426)
   assert.equal(f.peers.length,0)
-  f.cfg.providers[0].httpOnly=false
+  f.cfg.providers[0].webSocket=true
   const ws=await f.open()
   assert.equal(f.target,'north.test')
   assert.equal(f.request.authorization,'Bearer fixture-north')
@@ -305,6 +334,22 @@ test('an idle socket cannot forward the next request after sleep before the hear
   assert.equal(f.calls.length,0)
 })
 
+test('a paid provider never receives speculative warmup, only the real turn',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.balance(98)
+  const warm=await f.open()
+  assert.equal(f.target,'north.test')
+  const closed=once(warm,'close')
+  send(warm,{...user,generate:false,input:[{type:'message',role:'developer',content:'instructions'}]})
+  await closed
+  assert.deepEqual(f.calls,[])
+  assert.deepEqual(f.reports,[])
+  const real=await f.open()
+  await f.submit(real)
+  assert.equal(f.target,'north.test')
+  assert.deepEqual(f.calls,[user])
+})
+
 test('a prewarmed WebSocket turn state cannot follow a tool result to a different HTTP provider',async t=>{
   const f=await fixture(t)
   const state='x-codex-turn-state',meta='x-codex-turn-metadata'
@@ -319,7 +364,7 @@ test('a prewarmed WebSocket turn state cannot follow a tool result to a differen
   send(f.peer,done)
   await receive(ws)
   f.balance(96)
-  f.cfg.providers[0].httpOnly=true
+  f.cfg.providers[0].webSocket=false
   const requests=[]
   f.http=req=>{
     requests.push(req)

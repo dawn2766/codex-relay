@@ -77,13 +77,15 @@ test('a removed, redirected or re-keyed site is suspended without transferring i
   assert.equal(bind([{...s,disabled:true}],raw)[0].key,'')
 })
 
-test('HTTP-only preferences from either the model picker or its linked provider prevent WebSocket upgrades',()=>{
+test('WebSockets require explicit Relay opt-in even for old sites and enabled Codex providers',()=>{
   const site={...discover(raw).sites[0],key:'first-key'}
   const linked=supports_websockets=>doc({...entry,supports_websockets})
-  assert.equal(bind([site],raw)[0].httpOnly,false)
-  assert.equal(bind([site],linked(false))[0].httpOnly,true)
-  assert.equal(bind([site],linked(true))[0].httpOnly,false)
-  assert.equal(bind([{...site,httpOnly:true}],linked(true))[0].httpOnly,true)
+  for(const old of [{},{httpOnly:false},{httpOnly:true},{webSocket:'true'}])
+    assert.equal(bind([{...site,...old}],linked(true))[0].webSocket,false)
+  site.webSocket=true
+  assert.equal(bind([site],raw)[0].webSocket,true)
+  assert.equal(bind([site],linked(false))[0].webSocket,false)
+  assert.equal(bind([site],linked(true))[0].webSocket,true)
 })
 
 test('inline keys are resolved by the worker, never printed in discovery or parser errors',t=>{

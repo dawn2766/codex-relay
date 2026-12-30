@@ -54,8 +54,23 @@ if($LASTEXITCODE){throw 'Desktop tests failed'}
 $sortTest=Join-Path $base 'PriorityTest.exe'
 & $compiler /main:CodexRelay.PriorityTest "/out:$sortTest" @arguments (Join-Path $PSScriptRoot 'PriorityTest.cs')
 if($LASTEXITCODE){throw 'Priority test compilation failed'}
+# Keep the WPF support test offline, including the native subscription path.
+$discovery=Join-Path $src 'discover.mjs'
+$originalDiscovery=[IO.File]::ReadAllText($discovery)
+$mockProbe=@'
+if(process.argv[2]==='--websocket'){
+  let input=''
+  for await(const chunk of process.stdin)input+=chunk
+  const {site,model,executable}=JSON.parse(input)
+  const ok=site===null?executable && model==='gpt-6':site.key==='picker-test' && (model==='saved' || model==='')
+  console.log(JSON.stringify({status:!ok?'error':model?'supported':'handshake',ms:42}))
+  process.exit()
+}
+'@
+[IO.File]::WriteAllText($discovery,$mockProbe+[Environment]::NewLine+$originalDiscovery)
 & $sortTest
 if($LASTEXITCODE){throw 'Priority tests failed'}
+[IO.File]::WriteAllText($discovery,$originalDiscovery)
 
 # Exercise the actual entry point with a private event namespace, fake login
 # client and the in-memory transport from above. Do not touch the installed app.
@@ -165,7 +180,7 @@ if($LASTEXITCODE){throw 'Fixture compilation failed'}
 function Build-TestWatcher([switch]$Legacy) {
   $flags='WATCHER,RELAY_TEST'
   if($Legacy){$flags+=',LEGACY_WINDOWS'}
-  & $compiler /nologo /platform:x64 /optimize+ /target:winexe "/define:$flags" "/r:$app" "/out:$watch" (Join-Path $root 'windows\Follow.cs')
+  & $compiler /nologo /platform:x64 /optimize+ /target:winexe "/define:$flags" "/out:$watch" (Join-Path $root 'windows\Follow.cs')
   if($LASTEXITCODE){throw 'Watcher compilation failed'}
 }
 Build-TestWatcher
@@ -210,12 +225,6 @@ function Assert-TestRoute([string]$Expected,[string]$Model='gpt-6.3-astra',[stri
     if($data.output[0] -cne $Expected){throw "Incorrect $Origin route, expected $Expected"}
   } finally {$reply.Dispose()}
 }
-function Test-ModelHelper([int]$ControllerId=0) {
-  if(!(Test-Path -LiteralPath $status) -or (Get-TestRelayProcess $app) -or !(Get-TestRelayProcess $watch)){return $false}
-  $info=Read-TestStatus
-  return $info.modelsOnly -and $info.listening -and !$info.detached -and (!$ControllerId -or
-    ($info.controller -eq $ControllerId -and $info.ready -and $info.mode -eq 'official' -and $info.last.site -eq 'official'))
-}
 function Assert-ModelRoutes {
   $client=New-Object Net.WebClient
   $client.Proxy=$null
@@ -225,11 +234,13 @@ function Assert-ModelRoutes {
   $client.Headers['Authorization']='Bearer test-chat'
   try {
     $models=($client.DownloadString("http://127.0.0.1:$port$($cfg.prefix)/models") | ConvertFrom-Json).models
-    if($models.Count -ne 3 -or $models[2].display_name -notlike 'north *'){throw 'Missing endpoint model after exit'}
-    Assert-TestRoute 'chatgpt.com' $models[0].slug 'Codex Desktop'
+    if($models.Count -ne 3 -or $models[2].display_name -notlike 'north *'){throw 'Missing endpoint model while connected'}
+    Assert-TestRoute 'north.example.com' $models[0].slug 'Codex Desktop'
     Assert-TestRoute 'north.example.com' $models[2].slug 'Codex Desktop'
     Assert-TestRoute 'chatgpt.com' $models[1].slug 'Codex Desktop'
-    Assert-TestRoute 'chatgpt.com'
+    Assert-TestRoute 'north.example.com'
+    $cache=@{etag=$client.ResponseHeaders['ETag'];models=$models;client_version='fixture'}
+    [IO.File]::WriteAllText($modelCache,($cache|ConvertTo-Json -Depth 5))
   } finally {$client.Dispose()}
 }
 function Assert-DirectWhileChecking([string]$Expected,[string]$Label) {
@@ -419,7 +430,8 @@ try {
   Wait-TestState {$controller.HasExited -and !(Test-Path -LiteralPath $marker) -and
     [IO.File]::ReadAllText($file) -ceq $foreign -and [IO.File]::ReadAllText($log) -ceq $before} 'resident login preserves a new native provider without checking credentials'
 
-  # Keep the model picker, but close the panel, tray and automatic routing.
+  # Custom models are available only during an active Relay session.
+  $modelCache=Join-Path $base 'models_cache.json'
   [IO.File]::Move($watch+'.missing',$watch)
   $cfg.alwaysOn=$false
   $cfg.mode='north'
@@ -430,44 +442,25 @@ try {
   $desktop=Start-TestDesktop
   $controller=Start-Process -FilePath $app -ArgumentList '--connect' -WorkingDirectory $base -WindowStyle Hidden -PassThru
   Wait-TestState {Test-Connected} 'starting with pinned site and model aliases'
+  Assert-ModelRoutes
   $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.pause')
   try {[void]$event.Set()}finally{$event.Dispose()}
-  Wait-TestState {$controller.HasExited -and (Test-ModelHelper)} 'exit transfers to the model listener without the tray'
-  if((Read-TestStatus).pid){throw 'Model helper started a worker before a request'}
-  Assert-ModelRoutes
-  $desktop.Kill();[void]$desktop.WaitForExit(2500)
-  $worker=Get-Process -Id (Read-TestStatus).pid
-  # An open client and then a burst shorter than one controller tick must
-  # both defer retirement. The last disconnect starts the five-second grace.
-  $client=[Net.Sockets.TcpClient]::new('127.0.0.1',$port)
-  try {
-    if($worker.WaitForExit(5500)){throw 'Worker stopped while a client was connected'}
-  } finally {$client.Dispose()}
-  Start-Sleep -Milliseconds 1800
-  Assert-TestRoute 'chatgpt.com'
-  $grace=[Diagnostics.Stopwatch]::StartNew()
-  if(!$worker.WaitForExit(8500) -or $grace.ElapsedMilliseconds -lt 4500){throw 'Unexpected worker idle timeout'}
-  Wait-TestState {(Read-TestStatus).phase -eq 'idle'} "idle listener released worker after $($grace.ElapsedMilliseconds) ms"
-  $helper=Get-TestRelayProcess $watch
-  $cpu=$helper.TotalProcessorTime
-  Start-Sleep -Milliseconds 2500
-  $helper.Refresh()
-  "OK  idle model helper private memory $([Math]::Round($helper.PrivateMemorySize64/1MB,1)) MiB and CPU $(($helper.TotalProcessorTime-$cpu).TotalMilliseconds) ms over 2500 ms"
-  $desktop=Start-TestDesktop
-  Assert-ModelRoutes
-  Wait-TestState {Test-ModelHelper $helper.Id} 'same listener serves explicit models and only sends ordinary requests to the subscription after restart'
-  if(([IO.File]::ReadAllText($settings)|ConvertFrom-Json).mode -ne 'north'){throw 'Lost the original pinned preference'}
-  $event=[Threading.EventWaitHandle]::OpenExisting($scope+'.stop')
-  try {[void]$event.Set()}finally{$event.Dispose()}
-  Wait-TestState {!(Get-TestRelayProcess $watch)} 'model helper stops for an update'
-  [IO.File]::WriteAllText($file,$original)
-  [IO.File]::WriteAllText($marker,'-1')
+  Wait-TestState {$controller.HasExited -and (Test-Waiting)} 'user exit with custom models leaves no listener and restores Codex'
+  $cached=[IO.File]::ReadAllText($modelCache)|ConvertFrom-Json
+  if($cached.etag -or $cached.models.Count -ne 1 -or $cached.models[0].slug -ne 'gpt-6' -or
+     $cached.client_version -ne 'fixture'){throw 'Exit failed to remove only aliases from the picker cache'}
+  $saved=[IO.File]::ReadAllText($settings)|ConvertFrom-Json
+  if($saved.mode -ne 'north' -or $saved.providers[0].models[0] -ne 'gpt-6' -or
+     $saved.officialModels[0] -ne 'gpt-6'){throw 'Lost saved pins or models after exit'}
   Invoke-TestRelay '--startup'
-  Wait-TestState {Test-ModelHelper} 'Windows login restores model listener only'
+  if(!(Test-Waiting)){throw 'A second startup reconnected the same desktop'}
+  $desktop.Kill();[void]$desktop.WaitForExit(2500)
+  $desktop=Start-TestDesktop
+  Wait-TestState {Test-Connected} 'next desktop launch starts Relay before exposing custom models'
   Assert-ModelRoutes
   Invoke-TestRelay '--detach'
-  Wait-TestState {!(Get-TestRelayProcess $watch) -and !(Test-Path -LiteralPath (Join-Path $base 'models-only')) -and
-    [IO.File]::ReadAllText($file) -ceq $original} 'full disconnect clears model listener and restores the user config'
+  Wait-TestState {!(Get-TestRelayProcess $app) -and !(Get-TestRelayProcess $watch) -and !(Test-Path -LiteralPath $marker) -and
+    [IO.File]::ReadAllText($file) -ceq $original -and ([IO.File]::ReadAllText($modelCache)|ConvertFrom-Json).models.Count -eq 1} 'uninstall detach restores config and picker'
 }finally{
   foreach($path in @($fixture,$watch,$app)){
     foreach($process in (Get-TestRelayProcess $path)) {

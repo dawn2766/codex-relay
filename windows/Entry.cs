@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Web.Script.Serialization;
 
 namespace CodexRelay {
   // Both setup and the tray own exactly one root TOML setting. Never restore
@@ -90,7 +92,32 @@ namespace CodexRelay {
       cfg.ValidateEntry();
       string path=PathFor(cfg),old=Read(path),next=SetRoute(old,cfg,true);
       Commit(path,old,next);
+      ClearAliases(path);
       return old!=next;
+    }
+    // Codex caches /models even with Cache-Control: no-store. Only remove
+    // synthetic slugs from a catalogue tagged by this Relay. Never replace a
+    // newer cache written by Codex while we were parsing the old one.
+    public static void ClearAliases(string configPath) {
+      try {
+        string path=Path.Combine(Path.GetDirectoryName(configPath),"models_cache.json");
+        var old=Read(path);
+        if(old.IndexOf("relay-",StringComparison.Ordinal)<0)return;
+        var json=new JavaScriptSerializer{MaxJsonLength=Int32.MaxValue};
+        var cache=json.Deserialize<Dictionary<string,object>>(old.TrimStart('\uFEFF'));
+        if(!Regex.IsMatch(cache["etag"] as string??"","^\"relay-[0-9a-f]{24}\"\\z"))return;
+        var kept=new List<object>();
+        bool changed=false;
+        foreach(var item in (System.Collections.IEnumerable)cache["models"]) {
+          var model=(Dictionary<string,object>)item;
+          if(Regex.IsMatch(model["slug"] as string??"",@"^relay-[0-9a-f]{24}\z"))changed=true;
+          else kept.Add(model);
+        }
+        if(!changed)return;
+        cache["models"]=kept;
+        cache["etag"]=null;
+        TryCommit(path,old,json.Serialize(cache));
+      }catch { /* A locked or malformed cache must not block restoration. */ }
     }
     public static void CheckLogin(string exe) {
       try {

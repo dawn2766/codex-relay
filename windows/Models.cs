@@ -16,13 +16,13 @@ using Microsoft.Win32;
 namespace CodexRelay {
   public class Site {
     public string id,baseUrl,envKey,secret;
-    public bool inline,imported,disabled,httpOnly;
+    public bool inline,imported,disabled,webSocket;
     public string[] models=new string[0];
     public static bool ValidModel(string model) {
       return Regex.IsMatch(model??"", @"^(?!relay-[a-f0-9]{24}\z)[\p{L}\p{N}_~\[][\p{L}\p{N}._:/@+~\[\]-]{0,159}\z");
     }
     public object Worker(bool waiting=false) {
-      return new {id,baseUrl,envKey,imported,inline,disabled,models,httpOnly,key=waiting?"":ReadKey()};
+      return new {id,baseUrl,envKey,imported,inline,disabled,models,webSocket,key=waiting?"":ReadKey()};
     }
     public static bool AllowedVariable(string name) {
       return Regex.IsMatch(name??"",@"^[A-Za-z_][A-Za-z0-9_]{0,100}(?:KEY|TOKEN)\z",RegexOptions.IgnoreCase) &&
@@ -70,7 +70,7 @@ namespace CodexRelay {
   public class Settings {
     public string node,executable,prefix,mode,configPath;
     public int port;
-    public bool alwaysOn,strictReserve,codexIm;
+    public bool alwaysOn,strictReserve,codexIm,officialWebSocket;
     public bool quotaAlerts=true,checkUpdates=true;
     public const int DefaultFiveHour=5,DefaultWeek=2;
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
@@ -108,7 +108,7 @@ namespace CodexRelay {
   public class Activity { public string site,kind; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class State {
-    public bool ready,listening,desktop,external,nativeProvider,detached,unavailable,modelsOnly;
+    public bool ready,listening,desktop,external,nativeProvider,detached,unavailable;
     public int pid,controller,imports,revision;
     public string mode,phase;
     public string login;
@@ -117,7 +117,7 @@ namespace CodexRelay {
     public QuotaCheck quotaCheck;
     public string[] usable,unlinked;
     public Pause[] paused;
-    public bool CanSelect() {return ready && !modelsOnly && !detached && !external && !unavailable && login=="chatgpt";}
+    public bool CanSelect() {return ready && !detached && !external && !unavailable && login=="chatgpt";}
     public RefreshStatus QuotaStatus(long now) {
       if(quotaCheck==null || !ready || unavailable || detached)return RefreshStatus.Idle;
       long end=quotaCheck.finished;
@@ -201,17 +201,13 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.18.1";
-    public const string ModelHelp="保留模型并退出 Relay？\n\n关闭托盘和自动切站。普通模型只走官方。下次打开 Codex 仍能选择已配置的模型，站点模型按该站计费。\n\n轻量助手会保留本机入口，按需转发请求。重新打开 Relay 可恢复原模式。";
-    public const string DetachHelp="完全退出并恢复 Codex 直连？\n\n移除本机入口，停止自动接入。已保存的模型配置会保留，再次接入后可用。";
+    public const string Version="1.19.0";
     public static string ExitHelp(bool follow) {
-      return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。已打开的对话可能需要重新加载。直连后，官方额度用尽时无法借用备用站点。\n\n"+
-        (follow?"本次暂停跟随。下次启动 Codex 时恢复。长期停用请先关闭「跟随 Codex」再退出。":"下次需手动接入 Relay。");
+      return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
+        (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");
     }
     public static readonly string Root=AppDomain.CurrentDomain.BaseDirectory;
     public static readonly string Config=Path.Combine(Root,"settings.json");
-    public const string ModelMarker="models-only";
-    public static readonly string ModelFile=Path.Combine(Root,ModelMarker);
     public static readonly string Status=Path.Combine(Root,"runtime.json");
     public static readonly string Scope=Follow.Scope;
     public static string CodexConfig {get{return Follow.ConfigPath;}}
