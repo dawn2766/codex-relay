@@ -59,12 +59,13 @@ async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
     {method:'POST',headers:{...chat,...extra}, body:Buffer.isBuffer(body)?body:JSON.stringify(body)})
   const targets=()=>calls.map(r=>new URL(r.url).hostname)
-  const models=(extra={})=>fetch(address+prefix+'/models?client_version=fixture',{headers:{...chat,...extra}})
+  const models=(extra={},query='?client_version=fixture')=>fetch(address+prefix+'/models'+query,{headers:{...chat,...extra}})
   return {events,config,quota,calls,request,targets,address,models,server}
 }
 
 const upstreamModels={models:[{slug:prompt.model,display_name:'Default',priority:1,visibility:'list',
-  supported_reasoning_levels:[{effort:'medium'}],upgrade:{model:'new'}},{slug:'hidden',priority:2,visibility:'hide'}],
+  supported_reasoning_levels:[{effort:'medium'}],tool_mode:'code_mode_only',experimental_supported_tools:['clock'],
+  upgrade:{model:'new'}},{slug:'hidden',priority:2,visibility:'hide'}],
   extension:'kept'}
 const manual='org/coder-v2:free'
 const modelSites=()=>sites.map((p,i)=>({...p,models:i===2?[prompt.model,manual]:[prompt.model]}))
@@ -80,7 +81,8 @@ test('subscription picker bypasses reserve and fixed mode without exposing the t
   assert.equal(models[2].display_name,'官方 · '+prompt.model)
   assert.equal(models[3].display_name,'官方 · '+manual)
   assert.notEqual(slug,models[4].slug)
-  assert.deepEqual(models[2].supported_reasoning_levels,upstreamModels.models[0].supported_reasoning_levels)
+  for(const field of ['supported_reasoning_levels','tool_mode','experimental_supported_tools'])
+    assert.deepEqual(models[2][field],upstreamModels.models[0][field])
   const metadata={'x-codex-turn-metadata':JSON.stringify({model:slug,turn_id:'test'})}
   const body={...prompt,model:slug,account_id:'alice',identity:'native',client_metadata:metadata}
   const raw=zstdCompressSync(JSON.stringify(body))
@@ -174,15 +176,43 @@ test('compressed official catalog keeps native rows first, scopes aliases by end
   assert.equal(r.calls.length,count)
 })
 
-test('other clients, missing account, failed and malformed catalogs never get a paid default',async t=>{
+test('app-servers share a versioned catalog and ETag without sharing permission to route turns',async t=>{
+  const r=await setup(t,req=>{
+    const reply=req.method==='GET'?response(200,upstreamModels):success()
+    reply.headers[req.method==='GET'?'etag':'x-models-etag']='"native"'
+    return reply
+  })
+  r.config.providers=modelSites()
+  r.config.mode='studio'
+  const desktop=await r.models(),etag=desktop.headers.get('etag')
+  const list=await desktop.json(),model=list.models[2].slug
+  for(const originator of ['codex_cli_rs','codex_vscode','codex-im','other-app']) {
+    const client={originator}
+    const res=await r.models(client,'?client_version=0.180.0')
+    assert.equal(res.headers.get('etag'),etag)
+    assert.deepEqual(await res.json(),list)
+    assert.deepEqual(await (await r.models(client)).json(),upstreamModels)
+    const ordinary=await r.request('/responses',prompt,client)
+    assert.equal(ordinary.headers.get('x-models-etag'),etag)
+    const count=r.calls.length
+    for(const [path,label] of [['/responses',{'x-codex-routing-hint':'model='+model}],
+      ['/responses/compact',{'x-codex-turn-metadata':JSON.stringify({model})}]])
+      assert.equal((await r.request(path,{...prompt,model},{...client,...label})).status,400)
+    assert.equal(r.calls.length,count)
+  }
+  assert.ok(r.targets().every(host=>host===hosts[0]))
+  r.config.codexIm=true
+  assert.equal((await (await r.models({originator:'codex-im'},'')).json()).models.length,5)
+  assert.equal((await r.request('/responses',{...prompt,model},{originator:'codex-im'})).headers.get('x-models-etag'),etag)
+  assert.equal(r.targets().at(-1),'a.test')
+})
+
+test('missing identity, failed and malformed catalogs never get a paid default',async t=>{
   let answer=()=>response(200,upstreamModels)
   const r=await setup(t,()=>answer())
   r.config.providers=modelSites()
-  for(const headers of [{originator:'codex_cli_rs'},{originator:'codex_vscode'},{originator:'codex-im'},
-    {'chatgpt-account-id':''},{authorization:''}])
-    assert.deepEqual(await (await r.models(headers)).json(),upstreamModels)
-  r.config.codexIm=true
-  assert.equal((await (await r.models({originator:'codex-im'})).json()).models.length,5)
+  for(const headers of [{originator:''},{'chatgpt-account-id':''},{authorization:''},{authorization:'Basic test'}])
+    assert.deepEqual(await (await r.models(headers,'?client_version=0.180.0')).json(),upstreamModels)
   for(const [status,value] of [[401,upstreamModels],[200,{models:[]}],[200,{data:[]}],[200,null]]) {
     answer=()=>response(status,value)
     const res=await r.models()
@@ -1725,4 +1755,40 @@ test('switching after a paid stream starts affects only the next request',async 
   assert.match(await first.text(),/response.completed/)
   assert.equal((await r.request()).status,200)
   assert.deepEqual(r.targets(),['a.test','chatgpt.com'])
+})
+
+test('a pinned manual-only site receives the full history once per turn when its upstream and reported usage change',async t=>{
+  let reply
+  const r=await setup(t,withList(()=>reply))
+  r.config.providers=modelSites()
+  r.config.providers[2].excludeFromAuto=true
+  const {slug}=(await (await r.models()).json()).models.at(-1)
+  const tool=name=>({type:'function',name,parameters:{type:'object'}})
+  const history=[
+    {type:'additional_tools',role:'developer',tools:[tool('lookup')]},
+    {type:'message',role:'user',content:'Read the fixture.'},
+    {type:'function_call',call_id:'lookup-1',name:'lookup',arguments:'{}'},
+    {type:'function_call_output',call_id:'lookup-1',output:'fixture '.repeat(72*1024)},
+    {type:'configuration_update',tools:{add:[tool('compare')]}}
+  ]
+  for(const [via,attempts,input_tokens] of [['101','0',145000],['202','1',18]]) {
+    const completed=frame('response.completed',{response:{status:'completed',usage:{input_tokens,output_tokens:2}}})
+    reply=response(200,[completed],true)
+    reply.headers['x-axonhub-routed-via']=via
+    reply.headers['x-axonhub-fallback-attempts']=attempts
+    history.push({type:'message',role:'user',content:'Check result '+attempts})
+    const body={...prompt,model:slug,instructions:'Use the complete history.',
+      tools:[tool('read')],tool_choice:'auto',input:history}
+    const res=await r.request('/responses',zstdCompressSync(JSON.stringify(body)),{'content-encoding':'zstd'})
+    assert.equal(await res.text(),completed)
+    assert.equal(res.headers.get('x-axonhub-routed-via'),via)
+    assert.equal(res.headers.get('x-axonhub-fallback-attempts'),attempts)
+    const sent=r.calls.at(-1)
+    assert.equal(sent.url,'https://c.test/v1/responses')
+    assert.equal(sent.headers.authorization,'Bearer c-key')
+    assert.equal(sent.headers['chatgpt-account-id'],undefined)
+    assert.deepEqual(JSON.parse(sent.body),{...body,model:manual})
+    history.push({type:'message',role:'assistant',content:'OK'})
+  }
+  assert.deepEqual(r.targets(),['chatgpt.com','c.test','c.test'])
 })

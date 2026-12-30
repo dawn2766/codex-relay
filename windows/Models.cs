@@ -107,7 +107,7 @@ namespace CodexRelay {
   }
   public class QuotaCheck { public int id; public long finished; public bool ok; }
   public enum RefreshStatus { Idle, Reading, Updated, Failed }
-  public class Activity { public string site,kind; public int code; public long at; }
+  public class Activity { public string site,kind,route; public int code; public long at; }
   public class Pause {public string id; public long until;}
   public class State {
     public bool ready,listening,desktop,external,nativeProvider,detached,unavailable;
@@ -206,7 +206,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.20.0";
+    public const string Version="1.20.1";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
         (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");

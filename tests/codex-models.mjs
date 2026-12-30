@@ -5,12 +5,12 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline'
 import {Readable} from 'node:stream'
-import {mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
+import {existsSync,mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {fixtureEnv} from './codex-client.mjs'
 import {createRelay} from '../src/relay.mjs'
-import {Quota} from '../src/quota.mjs'
+import {Quota,readLimits,subscriptionAuth} from '../src/quota.mjs'
 import {readBody,decode} from '../src/protocol.mjs'
 import {WebSocket,WebSocketServer} from 'ws'
 
@@ -102,11 +102,20 @@ async function connect({url}) {
 }
 const reply=(value,headers={})=>({status:200,headers:{'content-type':'application/json',...headers},
   stream:Readable.from([Buffer.from(typeof value==='string'?value:JSON.stringify(value))])})
+let listings=0
 const relay=createRelay({prefix,settings:()=>cfg,quota:new Quota(),connect,send:async req=>{
   const {hostname,pathname}=new URL(req.url)
-  if(pathname.endsWith('/accounts/check'))
-    return reply({accounts:{test:{account:{account_id:'test',plan_type:'plus'}}},account_ordering:['test']})
-  if(pathname.endsWith('/models'))return reply({models:[normal]},{etag:'"official"'})
+  if(pathname.endsWith('/accounts/check')) {
+    const account={account_id:'test',plan_type:'plus',workspace_backend_origin:'https://127.0.0.1',
+      account_routing_override:'NO_CONSTRAINT'}
+    return reply({accounts:{test:{account}},account_ordering:['test']})
+  }
+  if(pathname.endsWith('/usage'))return reply({plan_type:'plus',rate_limit:{allowed:true,limit_reached:false,
+    primary_window:{used_percent:17,limit_window_seconds:18000,reset_after_seconds:300,reset_at:Math.floor(Date.now()/1000)+300}}})
+  if(pathname.endsWith('/models')){
+    listings++
+    return reply({models:[normal]},{etag:'"official"'})
+  }
   if(!pathname.endsWith('/responses'))return {...reply({}),status:404}
   const raw=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
   const payload=JSON.parse(await decode(raw,req.headers['content-encoding']))
@@ -119,6 +128,33 @@ relay.listen(0,'127.0.0.1')
 await once(relay,'listening')
 const url='http://127.0.0.1:'+relay.address().port+prefix
 const parent=realpathSync(tmpdir()),dir=mkdtempSync(join(parent,'codexrelay-picker-'))
+const executable=process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex'
+function launch(name) {
+  const proc=spawn(executable,['app-server','--stdio'],{env:fixtureEnv(dir),cwd:dir,
+    windowsHide:true,timeout:30000,stdio:['pipe','pipe','ignore']})
+  const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
+  rpc('initialize',1,{clientInfo:{name,title:'Relay fixture',version:'1.0.0'},capabilities:{experimentalApi:true}})
+  return {proc,rpc}
+}
+async function stop(proc) {
+  if(!proc?.pid || proc.exitCode!==null || proc.signalCode!==null)return
+  const stopped=once(proc,'exit')
+  proc.kill()
+  await stopped
+}
+
+// The second process prefetches before initialize, even with a fresh cache.
+async function refreshFromOtherClient() {
+  const {proc,rpc}=launch('other-client')
+  try {
+    for await(const line of createInterface({input:proc.stdout})) {
+      const {id,error,result}=JSON.parse(line)
+      assert.ifError(error)
+      if(id===1){rpc('initialized');rpc('model/list',2,{})}
+      if(id===2)return result.data.map(m=>m.id)
+    }
+  } finally {await stop(proc)}
+}
 let proc
 try {
   writeFileSync(join(dir,'config.toml'),'openai_base_url="'+url+'"\nchatgpt_base_url="'+url+'"\n'+
@@ -128,22 +164,39 @@ try {
     'https://api.openai.com/auth':{chatgpt_account_id:'test',chatgpt_plan_type:'plus',chatgpt_user_id:'test'}})).toString('base64url')+'.y'
   writeFileSync(join(dir,'auth.json'),JSON.stringify({auth_mode:'chatgpt',last_refresh:new Date(),
     tokens:{access_token:dummy,id_token:dummy,account_id:'test',refresh_token:'fixture'}}))
-  proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',['app-server','--stdio'],{
-    env:{...fixtureEnv(dir),CODEX_INTERNAL_ORIGINATOR_OVERRIDE:'Codex Desktop'},cwd:dir,
-    windowsHide:true,timeout:30000,stdio:['pipe','pipe','ignore']})
-  const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
-  rpc('initialize',1,{clientInfo:{name:'Codex Desktop',title:'Relay fixture',version:'1.0.0'},capabilities:{experimentalApi:true}})
+  // Both helpers must work without requesting or caching the picker.
+  const env=process.env
+  try {
+    process.env=fixtureEnv(dir)
+    const usage=await readLimits(executable)
+    assert.equal(usage.accountId,'test')
+    assert.equal(usage.rateLimits.primary.usedPercent,17)
+    assert.deepEqual(await subscriptionAuth(executable),{login:'chatgpt',accountId:'test',token:dummy})
+  } finally {process.env=env}
+  assert.equal(listings,0)
+  assert.equal(existsSync(join(dir,'models_cache.json')),false)
+  const desktop=launch('Codex Desktop')
+  proc=desktop.proc
+  const {rpc}=desktop
   let threadId,models,usage,step=0,toolCalls=0,refreshed=false
   const ask=()=>rpc('turn/start',10+step,{threadId,model:models[step],input:[{type:'text',text:'question-'+(step+1)}]})
   for await(const line of createInterface({input:proc.stdout})) {
     const {id,method,params,result,error}=JSON.parse(line)
     if(error)throw Error('RPC '+id+' failed: '+error.code)
+    if(method==='warning')assert.doesNotMatch(params.message,/model metadata/i)
     if(id===1){rpc('initialized');rpc('model/list',2,{})}
-    if(id===2) {
+    if(id===2 || id===5) {
       const list=result.data
       assert.deepEqual(list.map(m=>m.displayName),['Official','官方 · '+ordinary,'North · '+ordinary,'North · '+custom,
         'South · '+ordinary,'South · '+custom])
       assert.deepEqual(list.filter(m=>m.isDefault).map(m=>m.id),[ordinary])
+      if(id===2) {
+        const before=listings
+        assert.deepEqual(await refreshFromOtherClient(),list.map(m=>m.id))
+        assert.ok(listings>before)
+        rpc('model/list',5,{})
+        continue
+      }
       models=[list[3].id,list[3].id,list[3].id,list[5].id,list[2].id,list[1].id,ordinary,ordinary]
       rpc('thread/start',3,{model:models[0],cwd:dir,ephemeral:true,dynamicTools:[tool],approvalPolicy:'never',sandbox:'read-only'})
     }
@@ -167,7 +220,10 @@ try {
       if(step===2)relay.closeIdleModels()
       // Keep the ordinary model selected but change the destination. The
       // old pinned socket must close before Codex retries with full input.
-      if(step===7){cfg.mode='auto';cfg.providers=[];cfg.officialModels=[]}
+      if(step===7){
+        assert.equal(listings,2,'unchanged turns must not keep refreshing the catalog')
+        cfg.mode='auto';cfg.providers=[];cfg.officialModels=[]
+      }
       if(step<models.length)ask()
       else rpc('model/list',4,{})
     }
@@ -189,11 +245,7 @@ try {
   console.log('OK  native cache key, usage, prefix, ordered tool and message history across reconnect and provider changes')
   console.log('OK  native model/list, same-ID sites, manual ID, explicit subscription, pinned default and live removal')
 } finally {
-  if(proc?.pid && proc.exitCode===null && proc.signalCode===null) {
-    const stopped=once(proc,'exit')
-    proc.kill()
-    await stopped
-  }
+  await stop(proc)
   relay.closeTunnels()
   relay.close()
   ws?.close()

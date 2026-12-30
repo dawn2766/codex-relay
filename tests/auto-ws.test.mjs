@@ -36,7 +36,7 @@ async function fixture(t,autoPong=true) {
     f.peers.push(peer)
   })
   const server=createRelay({prefix,quota,settings:()=>cfg,send:req=>f.http(req),
-    report:(site,kind)=>f.reports.push([site,kind]),
+    report:(site,kind,code,route)=>{f.reports.push([site,kind]);f.route=route},
     active:(...args)=>f.prepare?.(...args),authorize:async()=>f.auth,
     connect:async({url,headers,allowed})=>{
       assert.ok(allowed())
@@ -98,6 +98,32 @@ test('HTTP is the default and opting in affects only the chosen destination',{ti
   send(official,user)
   await stopped
   assert.equal(f.calls.length,0)
+})
+
+test('recent inference distinguishes automatic WS and explicit manual-only HTTP for the same model',async t=>{
+  const f=await fixture(t)
+  f.balance(95)
+  const [manual,auto]=f.cfg.providers
+  Object.assign(manual,{webSocket:false,excludeFromAuto:true,models:[model]})
+  const http=[]
+  f.http=async req=>{
+    http.push(new URL(req.url).hostname)
+    const data=req.method==='GET'?{models:[{slug:model,visibility:'list'}]}:{}
+    return {status:200,headers:{},stream:Readable.from([Buffer.from(JSON.stringify(data))])}
+  }
+  const headers={originator:'Codex Desktop',authorization:'Bearer sub','chatgpt-account-id':account}
+  const {models}=await (await fetch(f.url.replace(/responses$/,'models'),{headers})).json()
+  const alias=models[1].slug
+  assert.equal(await f.open({model:alias}),426)
+  const ws=await f.open()
+  assert.equal(f.target,auto.id+'.test')
+  await f.submit(ws)
+  assert.equal(f.route,'auto')
+  const response=await fetch(f.url,{method:'POST',headers,body:JSON.stringify({model:alias,input:'test'})})
+  assert.equal(response.status,200)
+  assert.equal(f.route,'model')
+  assert.deepEqual(http,['chatgpt.com',manual.id+'.test'])
+  assert.equal(f.calls.length,1)
 })
 
 test('automatic handshake protects both reserves, waits for fresh usage and respects site order',async t=>{

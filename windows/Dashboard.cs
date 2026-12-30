@@ -35,7 +35,8 @@ namespace CodexRelay {
     readonly RotateTransform chevron=new RotateTransform();
     readonly Border subscription,routingCard,directCard;
     readonly Border indicator;
-    readonly StackPanel bottom,updateLink=Row();
+    readonly DockPanel bottom=new DockPanel{VerticalAlignment=VerticalAlignment.Center};
+    readonly StackPanel updateLink=Row();
     readonly UpdateSchedule updateSchedule=new UpdateSchedule();
     readonly TextBlock provider=Txt("",19,White,true),directNote=Paragraph("","#C6D6E8");
     Discovery catalog;
@@ -196,8 +197,8 @@ namespace CodexRelay {
       total.Padding=new Thickness(7,2,7,2);
       Body.Children.Add(Gap(Pair(Row(Txt("备用站点",16,Ink,true),Gap(total,9,1)),Row(import,Gap(add,8))),1,17,1,10));
       Body.Children.Add(Box(list,White,0));
-      bottom=Row(Symbol("time",Gray,15),Gap(recent,6));
-      recent.MaxWidth=400;
+      bottom.Children.Add(Symbol("time",Gray,15));
+      bottom.Children.Add(Gap(recent,6));
       UpdateLink(null);
       Body.Children.Add(Gap(Pair(bottom,updateLink),2,8,0,0));
       if(live) {
@@ -478,8 +479,11 @@ namespace CodexRelay {
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
-      recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg;
-      recent.ToolTip=recent.Text;
+      string route=a==null?"":a.route=="auto"?"自动选择":a.route=="model"?"对话指定":
+        a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
+      recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+
+        (a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg+(route==""?"":"  ·  "+route);
+      recent.ToolTip=recent.Text+"\n显示所有对话（含子任务）中最近一次推理。";
     }
     void RenderSites(bool direct,Pause[] paused) {
       var controls=((StackPanel)import.Content).Children;

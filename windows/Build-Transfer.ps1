@@ -28,6 +28,7 @@ $files=[ordered]@{
   'bin\Node-LICENSE.txt'=$license
   'bin\TOML-LICENSE.txt'=(Join-Path $root 'node_modules\smol-toml\LICENSE')
   'src\toml.cjs'=(Join-Path $root 'node_modules\smol-toml\dist\index.cjs')
+  'src\account-models.json'=(Join-Path $root 'src\account-models.json')
   'Bridge.ps1'=(Join-Path $PSScriptRoot 'Bridge.ps1')
   'Restore.ps1'=(Join-Path $PSScriptRoot 'Restore.ps1')
 }

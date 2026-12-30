@@ -7,7 +7,7 @@ const digest=values=>hash('sha256',JSON.stringify(values)).slice(0,24)
 export class ModelCatalog {
   routes=new Map()
   revision=''
-  published=''
+  etag=''
   // Remember removed models until the worker retires. Open conversations
   // can keep using a stale slug even after the picker has refreshed.
   hadModels=false
@@ -30,11 +30,16 @@ export class ModelCatalog {
         this.routes.set(slug,{site,model})
       }
     }
-    this.revision=this.routes.size?digest([...this.routes.keys()]):''
+    const revision=this.routes.size?digest([...this.routes.keys()]):''
+    if(revision!==this.revision) {
+      this.revision=revision
+      this.etag=this.tag()??'"relay-empty"'
+    }
   }
 
   // Codex compares the model list ETag with x-models-etag on a turn.
-  // Invalidate a warm picker on edits, including removal of the last model.
+  // A fetch by one app-server doesn't mean the others have updated. Echo
+  // the merged tag on site turns too. Matching tags cost no extra request.
   tag(upstream) {
     return this.revision?'"relay-'+digest([upstream,this.revision])+'"':upstream
   }
@@ -42,19 +47,18 @@ export class ModelCatalog {
   hint(headers,official) {
     const name='x-models-etag'
     if(official && headers[name])headers[name]=this.tag(headers[name])
-    else if(this.revision!==this.published)headers[name]=this.tag()??'"relay-empty"'
-    else if(!official && this.revision)delete headers[name]
+    else if(this.etag)headers[name]=this.etag
   }
 
   requestHeaders(headers) {
-    if(this.revision || this.published) {
+    if(this.etag) {
       delete headers['if-none-match']
       delete headers['if-modified-since']
     }
   }
 
   merge(remote,data,token) {
-    if(!this.revision){this.published='';return}
+    if(!this.revision){this.etag='';return}
     const list=data?.models
     // Never turn a paid choice into the default on an empty/error response.
     if(!Array.isArray(list) || !list.some(m=>m?.slug && m.visibility==='list'))return
@@ -84,6 +88,6 @@ export class ModelCatalog {
     h['cache-control']='private, no-store'
     h.etag=this.tag(h.etag)
     remote.bytes=Buffer.from(JSON.stringify(data))
-    this.published=this.revision
+    this.etag=h.etag
   }
 }

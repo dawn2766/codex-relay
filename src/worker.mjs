@@ -20,8 +20,8 @@ function publish() {
     usable:config.usable,unlinked:config.unlinked}
   process.stdout.write(JSON.stringify(state)+'\n')
 }
-function report(site,kind,code) {
-  last = {site,kind,code,at:Math.floor(Date.now()/1000)}
+function report(site,kind,code,route) {
+  last = {site,kind,code,route,at:Math.floor(Date.now()/1000)}
   publish()
 }
 function configure(msg,confirm=false) {

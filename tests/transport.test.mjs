@@ -86,9 +86,9 @@ test('unidentified desktop WebSockets fall back to HTTP, official tunnels relay 
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>{server.closeTunnels();server.close()})
-  const upgrade=(path,originator,account='acct',source='user')=>new Promise((resolve,reject)=>{
+  const upgrade=(path,originator,account='acct',source='user',model)=>new Promise((resolve,reject)=>{
     const headers={authorization:'Bearer fixture','chatgpt-account-id':account,originator,
-      'x-codex-turn-metadata':JSON.stringify({thread_source:source}),
+      'x-codex-turn-metadata':JSON.stringify({thread_source:source,model}),
       connection:'Upgrade',upgrade:'websocket','sec-websocket-key':'dGhlIHNhbXBsZSBub25jZQ==','sec-websocket-version':'13'}
     const req=http.request('http://127.0.0.1:'+server.address().port+prefix+path,{headers})
     req.on('error',reject)
@@ -98,6 +98,7 @@ test('unidentified desktop WebSockets fall back to HTTP, official tunnels relay 
   })
   assert.equal(await upgrade('/responses','Codex Desktop'),426)
   assert.equal(await upgrade('/responses',''),426)
+  assert.equal(await upgrade('/responses','codex_cli_rs','acct','user','relay-'+'a'.repeat(24)),426)
   assert.equal(await upgrade('/realtime','Codex Desktop',''),403)
   const closed=[]
   const official=[['/responses','codex_cli_rs'],['/realtime?voice=1','Codex Desktop'],

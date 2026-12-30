@@ -37,7 +37,7 @@ function Remove-RelayFiles([string]$Folder) {
   Assert-RelayFolder $Folder
   # Only files installed by Relay. Leave unrelated files, including user backups, in place.
   foreach($relative in @('bin\node.exe','bin\Node-LICENSE.txt','bin\TOML-LICENSE.txt',
-      'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\relay.mjs','src\transport.mjs',
+      'src\toml.cjs','src\protocol.mjs','src\quota.mjs','src\account-models.json','src\relay.mjs','src\transport.mjs',
       'src\worker.mjs','src\discover.mjs','src\availability.mjs','src\catalog.mjs','src\responses-ws.mjs','runtime.json','resume-on-start','models-only',
       'src\ws\index.js','src\ws\LICENSE','src\ws\lib\buffer-util.js','src\ws\lib\constants.js','src\ws\lib\event-target.js',
       'src\ws\lib\extension.js','src\ws\lib\limiter.js','src\ws\lib\permessage-deflate.js','src\ws\lib\receiver.js',

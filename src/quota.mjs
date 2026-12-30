@@ -1,5 +1,10 @@
 import { spawn } from 'node:child_process'
+import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+
+// Even an account-only app-server refreshes /models on startup. A private
+// catalog prevents these short-lived helpers from replacing the desktop cache.
+const accountCatalog='model_catalog_json='+JSON.stringify(join(import.meta.dirname,'account-models.json'))
 
 // Use the logged-in app server's public RPC. Never open auth.json, the keyring,
 // or a session database. A short-lived client also picks up account changes.
@@ -15,7 +20,7 @@ export function subscriptionAuth(executable) {
 
 function readAccount(executable,identity,probe) {
   return new Promise((resolve, reject) => {
-    const args=['app-server','--stdio']
+    const args=['app-server','--stdio','-c',accountCatalog]
     if(probe)args.push('-c','model_provider="openai"')
     const proc = spawn(executable, args, {
       windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'],
@@ -71,7 +76,7 @@ function readAccount(executable,identity,probe) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.20.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.20.1'}})
   })
 }
 

@@ -61,6 +61,15 @@ function auxiliaryTurn(t) {
   return auxiliaryLabel(t?.thread_source) || auxiliaryLabel(t?.request_kind) || t?.turn_trigger==='composer_predictions'
 }
 
+export const chatAuth=headers=>!!headers['chatgpt-account-id'] && /^Bearer \S+$/i.test(headers.authorization || '')
+
+// A client that shares the picker cache may not be allowed to use its aliases.
+export function aliasHint(headers,meta) {
+  const hint=headers['x-codex-routing-hint']
+  return (hint?.startsWith('model=') && isAlias(hint.slice(6))) ||
+    isAlias((meta??parseJSON(headers['x-codex-turn-metadata']))?.model)
+}
+
 // Handshakes can predate client labels. An unknown origin must fall
 // back to HTTP for classification, never open a persistent official tunnel.
 export function switchableTurn(headers,upgrade=false,codexIm=false) {
@@ -70,7 +79,7 @@ export function switchableTurn(headers,upgrade=false,codexIm=false) {
   } else {
     if(!/^codex[._ -](?:work[._ -])?(?:desktop|app)$/i.test(origin) &&
        !(codexIm===true && origin==='codex-im'))return
-    if(!headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(headers.authorization || ''))return
+    if(!chatAuth(headers))return
   }
   const turn=parseJSON(headers['x-codex-turn-metadata'])
   if(auxiliaryLabel(headers['x-codex-subagent']) || auxiliaryTurn(turn))return

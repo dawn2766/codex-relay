@@ -1,0 +1,15 @@
+{
+  "models": [{
+    "slug": "relay-helper",
+    "display_name": "Relay",
+    "visibility": "hide",
+    "priority": 0,
+    "supported_in_api": false,
+    "base_instructions": "",
+    "shell_type": "unified_exec",
+    "support_verbosity": false,
+    "supported_reasoning_levels": [],
+    "experimental_supported_tools": [],
+    "truncation_policy": {"mode": "tokens", "limit": 10000}
+  }]
+}

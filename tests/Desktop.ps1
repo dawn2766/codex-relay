@@ -17,6 +17,7 @@ if($LASTEXITCODE){throw 'Desktop test compilation failed'}
 $src=Join-Path $base 'src'
 [void](New-Item -ItemType Directory -Path $src)
 Get-ChildItem -LiteralPath (Join-Path $root 'src') -Filter '*.mjs' | Copy-Item -Destination $src
+Copy-Item -LiteralPath (Join-Path $root 'src\account-models.json') -Destination $src
 # The running controller, panel and worker use their real IPC. Substitute only
 # the remote transport so a request can never leave this fixture.
 [IO.File]::WriteAllText((Join-Path $src 'transport.mjs'),@'

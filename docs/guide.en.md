@@ -75,7 +75,11 @@ You can add the same model under your subscription and several endpoints. For ex
 1. Click **Official models** (官方模型) on the ChatGPT quota card or **Models** (模型) next to an endpoint.
 2. Click **Fetch list** (获取列表), filter by name, and check the models you want. You can also enter a full ID such as `vendor/code-large` and press Enter. IDs are case sensitive.
 3. Use **Show selected** (只看已选) to review the selection. Uncheck an entry to remove it. Click **Save models** (保存模型). While Relay is connected, Codex adds the entries the next time it loads the official catalog. If the list stays unchanged, fully quit and reopen Codex.
-4. Select a model with a provider label in Codex and send a message. Verify the destination under **Latest inference** in Relay. Choose a regular model to resume the panel rules. Leave the default provider set to OpenAI.
+4. Select a model with a provider label in Codex. Choose a regular model to resume the panel rules. Leave the default provider set to OpenAI.
+
+**Latest inference** shows the endpoint, transport, and selection method for the most recent request across all chats and subtasks. When several chats are active, check the model label in each chat to confirm its selection.
+
+CLI and IDE clients sharing the same Codex home may also show provider labels. Choose regular models in those clients. Only the desktop app and Codex IM with routing enabled can use fallback keys.
 
 ### ChatGPT subscription
 
@@ -429,7 +433,7 @@ The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PA
 
 - [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
 - [Automatic mode tests](../tests/codex-auto.mjs) check WebSocket failover, quota recovery, HTTP fallback, history across providers and submission counts after a disconnect. [Measurements on a ChatGPT subscription](transport-check.md) include cache usage and time to first token.
-- The [model catalog](../src/catalog.mjs) appends explicit subscription and endpoint choices after the original models. The [picker tests](../tests/codex-models.mjs) cover duplicate IDs across providers, per-turn changes, the default model and list refreshes.
+- The [model catalog](../src/catalog.mjs) appends explicit subscription and endpoint choices after the original models. The [picker tests](../tests/codex-models.mjs) cover shared caches across processes, isolated quota checks, duplicate IDs across providers, per-turn changes, the default model and list refreshes.
 - [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.
 - The [local endpoint](../windows/Entry.cs), [startup helper](../windows/Follow.cs), [tray application](../windows/Host.cs), and [installer](../windows/Deployment.cs) manage connecting and disconnecting, checking configuration ownership, and restoring connections.
 - The [in-app updater](../windows/Updates.cs) reads the stable release marked Latest in `dawn2766/codex-relay`. Use a `vMAJOR.MINOR.PATCH` tag, upload `CodexRelay-Setup-x64.exe`, and confirm that GitHub returns a SHA-256 digest before publishing. Include the separate `.sha256` file for manual verification.

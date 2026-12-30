@@ -75,7 +75,11 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 1. 在「ChatGPT 订阅额度」卡片点击 **官方模型**，或在已添加的站点右侧点击 **模型**。
 2. 点击 **获取列表**，输入关键词筛选并勾选。也可以直接输入完整模型 ID 并按 Enter 添加，例如 `vendor/code-large`。ID 区分大小写。
 3. 用 **只看已选** 核对，取消勾选即可移除。点击 **保存模型**。接入 Relay 后，新选项会随 Codex 下次加载官方模型列表一同出现。若列表未刷新，请完全退出并重开 Codex。
-4. 在 Codex 对话中选用带来源的模型，发送后在面板底部核对「最近推理」。切回不带来源的普通模型即可恢复面板规则，无需更改默认服务商。
+4. 在 Codex 对话中选用带来源的模型。切回不带来源的普通模型即可恢复面板规则，无需更改默认服务商。
+
+「最近推理」显示所有对话和子任务中最近一次请求的站点、协议和选择方式。多段对话同时进行时，这行会随请求更新。要确认某段对话指定的站点，请看该对话的模型名称。
+
+共用同一 Codex 目录的 CLI、IDE 等客户端可能也会显示带来源的选项。请在这些客户端选择普通模型。只有桌面端和已开启切站的 Codex IM 可以使用备用密钥。
 
 ### 官方订阅
 
@@ -428,7 +432,7 @@ npm.cmd run test:client
 客户端测试会调用 `CODEX_APP_RUNTIME_CLI_PATH` 指向的 Codex，未设置时使用 PATH 中的 `codex`。[直连对照](../tests/native-parity.mjs)使用临时的 `CODEX_HOME`、虚构凭据和本机模拟服务，比较直连和转发的请求头、正文和客户端元数据字段。测试会核对历史前缀、含账号 ID 的工具结果和客户端收到的模拟缓存读写量，检查工具调用后能否带回本轮路由状态、新一轮能否清空状态，并覆盖限流、模型错误和三种断线时机。[连续对话测试](../tests/codex-session.mjs)检查六轮历史、切站、原始缓存键、标题生成、输入框推荐和额度刷新后的重试。[服务商切换测试](../tests/config-lifecycle.mjs)检查更换默认服务商前后新旧对话的去向。测试不测量真实上游的缓存率或账单。
 
 - [额度判断](../src/quota.mjs) 合并 [Codex App Server](https://developers.openai.com/codex/app-server/) 的账号用量和官方响应中的实时读数。
-- [模型列表](../src/catalog.mjs) 在原有选项后追加指定官方和站点的模型。[客户端测试](../tests/codex-models.mjs)验证同名模型、对话内切换、默认模型和列表刷新。
+- [模型列表](../src/catalog.mjs) 在原有选项后追加指定官方和站点的模型。[客户端测试](../tests/codex-models.mjs)验证多进程共用目录、额度查询隔离、同名模型、对话内切换、默认模型和列表刷新。
 - [自动模式测试](../tests/codex-auto.mjs)验证 WebSocket 连续切站、额度恢复、HTTP 回退、跨站历史和中断后的提交次数。[实测记录](transport-check.md)列出了官方订阅的缓存用量和首字时间。
 - [请求路由](../src/relay.mjs)、[传输](../src/transport.mjs) 与 [站点状态](../src/availability.mjs) 负责请求隔离、流式输出和故障恢复。
 - [本机入口](../windows/Entry.cs)、[启动助手](../windows/Follow.cs)、[托盘](../windows/Host.cs) 与 [安装器](../windows/Deployment.cs) 负责关联启停、配置归属检查和恢复。

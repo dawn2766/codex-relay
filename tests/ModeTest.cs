@@ -84,6 +84,15 @@ namespace CodexRelay {
         check("走官方");
         cfg.strictReserve=true;
         check("暂停推理");
+        var recent=Field<TextBlock>(panel,"recent");
+        snapshot.last=new Activity{at=Local.Now,site="manual",kind="ws",route="model"};
+        panel.Render(cfg,snapshot);
+        if(!recent.Text.Contains("manual") || !recent.Text.Contains("WebSocket") || !recent.Text.Contains("对话指定") ||
+           !recent.ToolTip.ToString().Contains("子任务"))throw new Exception("Missing WebSocket route or scope");
+        snapshot.last=new Activity{at=Local.Now,site="local",kind="model"};
+        panel.Render(cfg,snapshot);
+        if(!recent.Text.Contains("指定模型不可用") || recent.Text.Contains("对话指定"))
+          throw new Exception("Unlabelled failure inherited a route");
         Console.WriteLine("OK  panel matches auto routes with excluded, cooling and missing sites");
       } finally {panel.Close();}
     }
@@ -133,19 +142,25 @@ namespace CodexRelay {
           throw new Exception("Missing worker models");
         Func<int,Task<string>> select=i=>client.UploadStringTaskAsync(new Uri(Entry.Endpoint(cfg)+"/responses"),
           Local.Serialize(new {model=list[i]["slug"],input="test"}));
+        var recent=Field<TextBlock>(panel,"recent");
         var reply=await select(2);
         if(!reply.Contains("north.example.com"))throw new Exception("Failed site selection");
+        await Wait(()=>recent.Text.Contains("north") && recent.Text.Contains("对话指定"));
         await VerifyRoute("official");
+        await Wait(()=>recent.Text.Contains("仅官方"));
         Local.SelectMode("auto");
         await Wait(()=>Field<TextBlock>(panel,"status").Text.Contains("无站点可切换"));
         await VerifyRoute("auto","chatgpt.com");
+        await Wait(()=>recent.Text.Contains("自动选择"));
         reply=await select(2);
         if(!reply.Contains("north.example.com"))throw new Exception("Auto exclusion hid the selected model");
         Local.SelectMode("north");
         await Wait(()=>Local.Read<State>(Local.Status).mode=="north");
         reply=await select(1);
         if(!reply.Contains("chatgpt.com"))throw new Exception("Failed subscription selection");
+        await Wait(()=>recent.Text.Contains("官方") && recent.Text.Contains("对话指定"));
         await VerifyRoute("north");
+        await Wait(()=>recent.Text.Contains("固定站点"));
       }
       Local.Change(c=>{
         c.officialModels=new string[0];

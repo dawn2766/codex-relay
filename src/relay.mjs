@@ -5,7 +5,7 @@ import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses} from './responses-ws.mjs'
-import {OFFICIAL,readBody,decode,parseJSON,isAlias,officialHeaders,relayHeaders,relayBody,
+import {OFFICIAL,readBody,decode,parseJSON,isAlias,aliasHint,chatAuth,officialHeaders,relayHeaders,relayBody,
   publicHeaders,hasOutput,openingEvent,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
 
 const LIMIT=64*1024
@@ -19,6 +19,7 @@ const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
 const independent=(site,token)=>!site.disabled && site.key && site.key!==token
 const backup=(site,token)=>!site.excludeFromAuto && independent(site,token)
+const routeLabel=(mode,alias)=>alias?'model':(mode==='auto' || mode==='official')?mode:'fixed'
 const localError=(res,status,message)=>{
   if(res.destroyed)return
   if(res.headersSent){res.destroy();return}
@@ -139,6 +140,12 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   let host=''
   const catalog=new ModelCatalog()
 
+  function officialHint(headers) {
+    if(!headers['x-models-etag'])return
+    catalog.sync(settings())
+    catalog.hint(headers,true)
+  }
+
   function autoRoute(cfg,account,model,hasSite) {
     if(!cfg.strictReserve && !hasSite)return 'official'
     if(!quota.canRoute(account,model))return 'pending'
@@ -195,11 +202,11 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
 
   // All routing modes share the same passive quota readings. Only an
   // automatic turn with an eligible backup may wait for an opening refusal.
-  async function checkOfficial(remote,account,model,canSwitch=false) {
+  async function checkOfficial(remote,account,model,route,canSwitch=false) {
     const {headers,status}=remote
     catalog.hint(headers,true)
     quota.observeHeaders(account,model,headers)
-    report('official','http',status)
+    report('official','http',status,route)
     if(![200,402,403,429].includes(status))return false
     const refused=data=>quotaRefusal(data,account,model,headers['x-codex-active-limit'])
     if(!isSSE(headers)) {
@@ -240,13 +247,23 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
       (!s.unavailable || (!meta && s.login==='chatgpt' && !!account))
     if(!canUseOfficial(cfg))return localError(res,400,'Cannot read the Codex configuration. Check config.toml and retry.')
-    const listing=path==='/models' && req.method==='GET' && !cfg.unavailable && switchableTurn(headers,false,cfg.codexIm)
+    // App-servers share models_cache.json. Even Desktop can prefetch under
+    // codex_cli_rs before initialize. Sharing a catalog never grants routing.
+    const listing=path==='/models' && req.method==='GET' && !cfg.unavailable &&
+      (switchableTurn(headers,false,cfg.codexIm) ||
+       (headers.originator && chatAuth(headers) && /[?&]client_version=\d+\./.test(suffix)))
     const official=(body,allowed=()=>canUseOfficial(settings()),alias,model)=>{
       const fields=officialHeaders(headers,alias,model)
       if(listing)catalog.requestHeaders(fields)
       return sendTurn(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed})
     }
-    if(!meta && !listing)return forward(res,await official(req),true)
+    if(!meta && !listing) {
+      if(modelRequest && aliasHint(headers))
+        return localError(res,400,'Relay models are unavailable for this request. Select a regular model.')
+      const remote=await official(req)
+      if(modelRequest)officialHint(remote.headers)
+      return forward(res,remote,true)
+    }
     catalog.sync(cfg)
     if(listing) {
       const remote=await official(req)
@@ -254,7 +271,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         const data=catalog.revision && parseJSON(await smallReply(remote,4*1024*1024))
         const latest=settings()
         catalog.sync(latest)
-        if(canUseOfficial(latest) && (headers.originator!=='codex-im' || latest.codexIm))
+        if(canUseOfficial(latest) && !latest.unavailable)
           catalog.merge(remote,data,headers.authorization.slice(7))
       }
       return forward(res,remote,true)
@@ -272,13 +289,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         if(alias)return s.officialModels?.includes(model) && (headers.originator!=='codex-im' || s.codexIm)
         return s.mode===mode && (mode==='official' || (!s.strictReserve && !s.providers.some(eligible)))
       },alias,model)
-      await checkOfficial(remote,account,model)
+      await checkOfficial(remote,account,model,routeLabel(mode,alias))
       return forward(res,remote,true)
     }
     // Matching native labels let ordinary official uploads keep streaming.
     // Hints never authorize a paid request. Route it only by the JSON model.
     const hint=headers['x-codex-routing-hint']
-    const siteHint=isAlias(meta.model) || hint?.startsWith('model=relay-')
+    const siteHint=aliasHint(headers,meta)
     if(direct && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
       return directOfficial(req)
 
@@ -326,7 +343,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         const s=settings()
         return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
       })
-      if(!await checkOfficial(remote,account,model,selected.length>0))return forward(res,remote,true)
+      if(!await checkOfficial(remote,account,model,'auto',selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
       report('official','quota',remote.status)
@@ -387,7 +404,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       // when deciding whether another approved site may take the request.
       if(status<300) {
         catalog.hint(remote.headers,false)
-        report(site.id,'http',status)
+        report(site.id,'http',status,routeLabel(mode,alias))
         return forward(res,remote,false)
       }
       if(status<400) {
@@ -546,7 +563,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
       authorize:()=>authorize(account),active:prepare,auto,refused,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
-      report:(kind,code)=>report(site?.id??'official',kind,code)})
+      report:(kind,code)=>report(site?.id??'official',kind,code,kind==='ws'?routeLabel(mode,alias):undefined)})
   }
   server.on('upgrade',(req,socket,head)=>{
     socket.on('error',()=>socket.destroy())
@@ -564,7 +581,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       const s=settings()
       return !s.external && !s.unavailable && !signedOut(s)
     }
-    if(!allowed() || !req.headers['chatgpt-account-id'] || !/^Bearer \S+$/i.test(req.headers.authorization||''))return reject(403)
+    if(!allowed() || !chatAuth(req.headers))return reject(403)
+    if(url.path==='/responses' && aliasHint(req.headers))return reject(426)
     const abort=new AbortController()
     socket.once('close',()=>abort.abort())
     const headers={...officialHeaders(req.headers),connection:'Upgrade',upgrade:'websocket'}
@@ -572,6 +590,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       if(!r.socket){r.stream.destroy();return reject(r.status)}
       const peer=r.socket
       if(socket.destroyed || !allowed()){peer.destroy();socket.destroy();return}
+      if(url.path==='/responses')officialHint(r.headers)
       peer.on('error',()=>peer.destroy())
       peer.once('close',()=>socket.destroy())
       socket.once('close',()=>peer.destroy())
