@@ -51,11 +51,17 @@ try {
       $one=if($data.official){'安装并接入（导入 1 个站点）'}else{'安装并导入 1 个站点'}
       $two=if($data.official){'安装并接入（导入 2 个站点）'}else{'安装并导入 2 个站点'}
       Assert-SetupAction $button $none
+      $manual=$choices[0].Item2.Parent.Parent.Children | Where-Object {$_ -is [Windows.Controls.CheckBox]}
+      if(!$manual -or $manual.IsEnabled -or $manual.IsChecked){throw 'Unexpected manual-only default'}
       $choices[0].Item2.IsChecked=$true
+      if(!$manual.IsEnabled){throw 'Missing manual-only choice during setup'}
+      $manual.IsChecked=$true
+      if(!$choices[0].Item1.excludeFromAuto -or $choices[1].Item1.excludeFromAuto){throw 'Manual-only selection is not scoped to one site'}
       Assert-SetupAction $button $one
       $choices[1].Item2.IsChecked=$true
       Assert-SetupAction $button $two
       $choices[0].Item2.IsChecked=$false
+      if($manual.IsEnabled){throw 'Manual-only choice should follow the import checkbox'}
       Assert-SetupAction $button $one
       $choices[1].Item2.IsChecked=$false
       Assert-SetupAction $button $none

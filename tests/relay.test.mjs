@@ -1021,7 +1021,17 @@ const linkedInputs=[
   {input:[{type:'function_call_output',call_id:'c',output:[{type:'input_file',file_id:'file_saved'}]}]},
   {input:[{type:'message',role:'user',content:[{type:'input_text',text:'listen'},savedAudio]}]},
   {input:[{type:'function_call_output',call_id:'c',output:[savedAudio]}]},
-  {input:[{type:'custom_tool_call_output',call_id:'c',output:[savedAudio]}]}
+  {input:[{type:'custom_tool_call_output',call_id:'c',output:[savedAudio]}]},
+  {input:[{type:'computer_call_output',call_id:'c',output:{type:'computer_screenshot',file_id:'file_saved'}}]},
+  {input:'continue',tools:[{type:'file_search',vector_store_ids:['vs_saved']}]},
+  {input:[],tools:[{type:'image_generation',input_image_mask:{file_id:'file_saved'}}]},
+  {input:[],tools:[{type:'code_interpreter',container:'cntr_saved'}]},
+  {input:[{type:'additional_tools',tools:[{type:'code_interpreter',container:{type:'auto',file_ids:['file_saved']}}]}]},
+  {input:[{type:'tool_search_output',tools:[{type:'shell',environment:{type:'container_reference',container_id:'cntr_saved'}}]}]},
+  {input:[{type:'configuration_update',tools:{add:[{type:'shell',environment:{type:'container_auto',file_ids:['file_saved']}}]}}]},
+  {input:[],tools:[{type:'shell',environment:{type:'container_auto',skills:[{type:'skill_reference',skill_id:'skill_saved'}]}}]},
+  {input:[{type:'code_interpreter_call',container_id:'cntr_saved'}]},
+  {input:[{type:'shell_call',environment:{type:'container_reference',container_id:'cntr_saved'}}]}
 ]
 
 test('a pinned endpoint resolves its own references on responses and compaction',async t=>{
@@ -1105,12 +1115,18 @@ test('an official quota refusal survives intact when the request cannot move',as
 test('inline attachments, cache markers and reference examples remain portable',async t=>{
   const r=await setup(t)
   r.quota.update(rate(100,40))
-  const body={model:prompt.model,metadata:{previous_response_id:'example'},input:[
+  const body={model:prompt.model,metadata:{previous_response_id:'example'},tools:[
+    {type:'function',name:'example',parameters:{examples:linkedInputs}},
+    {type:'code_interpreter',container:{type:'auto',file_ids:[]}},
+    {type:'shell',environment:{type:'local'}},
+    {type:'image_generation',input_image_mask:{image_url:'data:image/png;base64,QQ=='}}
+  ],input:[
     {id:'msg_1',role:'user',content:[{type:'input_file',file_data:'data:text/plain;base64,QQ=='},
       {type:'input_image',image_url:'https://images.test/item.png'},
       {type:'input_audio',audio_url:'https://media.test/item.wav'},
       {type:'input_text',text:JSON.stringify(linkedInputs)}]},
     {type:'function_call_output',call_id:'c',output:JSON.stringify(linkedInputs)},
+    {type:'computer_call_output',call_id:'shot',output:{type:'computer_screenshot',image_url:'data:image/png;base64,QQ=='}},
     {type:'prompt_cache_breakpoint'}]}
   assert.equal((await r.request('/responses',body)).status,200)
   assert.deepEqual(r.targets(),['a.test'])
@@ -1157,6 +1173,34 @@ test('direct official streams update the next automatic turn even without a key'
   }
 })
 
+test('a direct stream records a scoped reserve only for the named model',async t=>{
+  const data=frame('codex.rate_limits',{metered_limit_name:'codex_special',
+    rate_limits:{primary:{window_minutes:300,used_percent:96}}})
+  const r=await setup(t,(_,n)=>n===1?response(200,[data],true):success())
+  r.quota.configure()
+  r.quota.update(rate(30,40,true))
+  r.config.mode='official'
+  await (await r.request('/responses',prompt,{'x-codex-turn-metadata':JSON.stringify({model:prompt.model})})).text()
+  r.config.mode='auto'
+  await r.request()
+  await r.request('/responses',{...prompt,model:'gpt-5'})
+  assert.deepEqual(r.targets(),['chatgpt.com','a.test','chatgpt.com'])
+})
+
+test('strict reserve records an official refusal even when no site permits automatic selection',async t=>{
+  for(const sse of [true,false]) {
+    const error={code:'usage_limit_reached'}
+    const r=await setup(t,()=>sse?response(200,[frame('response.failed',{response:{error}})],true):response(429,{error}))
+    r.config.strictReserve=true
+    r.config.providers=[{...sites[0],excludeFromAuto:true}]
+    r.quota.update(rate(20,40,true))
+    const first=await r.request()
+    assert.match(await first.text(),/usage_limit_reached/)
+    assert.equal((await r.request()).status,400)
+    assert.deepEqual(r.targets(),['chatgpt.com'])
+  }
+})
+
 test('third-party frames pass through without changing official windows',async t=>{
   const data=frame('codex.rate_limits',{rate_limits:{primary:{window_minutes:300,used_percent:99}}})+
     frame('response.output_item.added')+frame('response.completed',{response:{usage:{input_tokens:34,output_tokens:12}}})
@@ -1192,6 +1236,40 @@ test('compaction failure cooldown skips only that endpoint and model, successful
   await compact()
   assert.equal(r.targets().at(-1),'a.test')
 })
+test('manual-only sites never enter automatic reserve or failover, including IM and compaction',async t=>{
+  const r=await setup(t,req=>req.url.startsWith('https://chatgpt.com')?noQuota():success())
+  r.config.codexIm=true
+  r.config.providers=[{...sites[0],excludeFromAuto:true},sites[2]]
+  await r.request()
+  await r.request('/responses/compact',prompt,{originator:'codex-im'})
+  assert.deepEqual(r.targets(),['chatgpt.com','c.test','c.test'])
+  const rejected=await setup(t,()=>response(401,{}))
+  rejected.quota.update(rate(100,20))
+  rejected.config.providers=[sites[0],{...sites[2],excludeFromAuto:true}]
+  assert.equal((await rejected.request()).status,403)
+  assert.deepEqual(rejected.targets(),['a.test'])
+})
+
+test('excluding every site respects strict reserve and keeps pinned and picker routes available',async t=>{
+  const r=await setup(t,withList(success))
+  r.config.providers=[{...modelSites()[0],excludeFromAuto:true}]
+  r.quota.configure()
+  r.quota.update(rate(96,20,true))
+  const {models}=await (await r.models()).json()
+  const model=models.find(m=>m.display_name==='north · '+prompt.model).slug
+  assert.equal((await r.request()).status,200)
+  r.config.strictReserve=true
+  assert.equal((await r.request()).status,400)
+  assert.equal(r.events.at(-1)[1],'reserve')
+  await r.request('/responses/compact',{...prompt,model})
+  r.config.mode='north'
+  await r.request()
+  r.config.mode='auto'
+  r.config.providers=[{...r.config.providers[0],excludeFromAuto:false}]
+  await r.request()
+  assert.deepEqual(r.targets(),['chatgpt.com','chatgpt.com','a.test','a.test','a.test'])
+})
+
 test('a delayed refusal from a replaced site never pauses the new binding',async t=>{
   const r=await setup(t,(_req,n)=>{
     if(n!==1)return success()
@@ -1605,6 +1683,7 @@ test('mode, credentials, account or quota changes cancel a not-yet-dispatched pa
   for(const change of [
     r=>r.config.mode='official',
     r=>r.config.providers=[],
+    r=>r.config.providers=[{...sites[0],excludeFromAuto:true},sites[2]],
     r=>r.quota.update(rate(100,20,false,'another')),
     r=>r.quota.update({login:'chatgpt'}),
     r=>r.quota.update(rate(10,20,true)),

@@ -216,6 +216,11 @@ namespace CodexRelay {
       System.Windows.Automation.AutomationProperties.SetName(check,label);
       return check;
     }
+    protected static CheckBox AutoOption(CheckBox enabled,bool excluded) {
+      var option=Check("不参与自动选择",excluded);
+      option.SetBinding(IsEnabledProperty,new System.Windows.Data.Binding("IsChecked"){Source=enabled});
+      return option;
+    }
     protected static class Inputs {
       public static readonly ControlTemplate Check=(ControlTemplate)XamlReader.Parse(@"
         <ControlTemplate TargetType='CheckBox' xmlns='http://schemas.microsoft.com/winfx/2006/xaml/presentation'

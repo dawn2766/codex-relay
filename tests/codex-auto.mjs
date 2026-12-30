@@ -90,21 +90,29 @@ await once(relay,'listening')
 const endpoint='http://127.0.0.1:'+relay.address().port+prefix
 const options={native:true,websockets:true}
 try {
-  const results=await runClient(endpoint,7,(n,id)=>{
+  const results=await runClient(endpoint,9,(n,id)=>{
     thread=id
     turn=n
     if(n===4){now+=65;balance(30)}
-    if(n===6){now+=310;balance(99);cfg.providers[0].webSocket=false}
-    if(n===7){now+=70;balance(10)}
+    // A higher priority station recovers, but it is now manual-only.
+    // Keep the existing continuation until its own station is excluded.
+    if(n===6){now+=310;balance(99);cfg.providers[0].excludeFromAuto=true}
+    if(n===7){
+      cfg.providers[0].excludeFromAuto=false
+      cfg.providers[0].webSocket=false
+      cfg.providers[1].excludeFromAuto=true
+    }
+    if(n===8){now+=70;balance(10)}
+    if(n===9){balance(99);cfg.providers[0].excludeFromAuto=true}
   },{...options,tool})
   assert.ok(results.every(r=>r.status==='completed'))
   assert.deepEqual(calls.map(c=>c.host),[official,official,official,'first.test','other.test','other.test',
-    'other.test',official,'other.test','first.test',official])
-  assert.deepEqual(calls.map(c=>c.protocol),[...Array(9).fill('ws'),'http','http'])
-  assert.deepEqual(results.map(r=>r.usage.cachedInputTokens),[512,1024,1536,2048,2560,3072,3584])
+    'other.test',official,'other.test','other.test','first.test',official,official])
+  assert.deepEqual(calls.map(c=>c.protocol),[...Array(10).fill('ws'),'http','http','http'])
+  assert.deepEqual(results.map(r=>r.usage.cachedInputTokens),[512,1024,1536,2048,2560,3072,3584,4096,4608])
   for(const [i,{data,turn}] of calls.entries()) {
     assert.equal(data.prompt_cache_key,thread)
-    assert.equal(data.previous_response_id,[1,2,5].includes(i)?'resp_'+i:i===0?warmed:undefined)
+    assert.equal(data.previous_response_id,[1,2,5,9].includes(i)?'resp_'+i:i===0?warmed:undefined)
     if(!i || data.previous_response_id)continue
     const history=JSON.stringify(data.input)
     for(let n=1;n<=turn;n++){
@@ -114,7 +122,7 @@ try {
     assert.equal(data.input.filter(p=>p.type==='function_call' && p.call_id==='call_auto').length,1)
     assert.equal(data.input.filter(p=>p.type==='function_call_output' && p.output==='result-auto').length,1)
   }
-  console.log('OK  automatic WS quota refusal, ordered failover, reserve, recovery, HTTP fallback and full history')
+  console.log('OK  automatic WS refusal, ordered failover, manual-only edits, reserve, recovery and HTTP history')
   console.log('OK  native retry on the same provider retains messages, tool result and cache key')
 } finally {
   relay.closeTunnels()

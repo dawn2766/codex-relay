@@ -16,13 +16,13 @@ using Microsoft.Win32;
 namespace CodexRelay {
   public class Site {
     public string id,baseUrl,envKey,secret;
-    public bool inline,imported,disabled,webSocket;
+    public bool inline,imported,disabled,excludeFromAuto,webSocket;
     public string[] models=new string[0];
     public static bool ValidModel(string model) {
       return Regex.IsMatch(model??"", @"^(?!relay-[a-f0-9]{24}\z)[\p{L}\p{N}_~\[][\p{L}\p{N}._:/@+~\[\]-]{0,159}\z");
     }
     public object Worker(bool waiting=false) {
-      return new {id,baseUrl,envKey,imported,inline,disabled,models,webSocket,key=waiting?"":ReadKey()};
+      return new {id,baseUrl,envKey,imported,inline,disabled,excludeFromAuto,models,webSocket,key=waiting?"":ReadKey()};
     }
     public static bool AllowedVariable(string name) {
       return Regex.IsMatch(name??"",@"^[A-Za-z_][A-Za-z0-9_]{0,100}(?:KEY|TOKEN)\z",RegexOptions.IgnoreCase) &&
@@ -52,13 +52,15 @@ namespace CodexRelay {
     public bool Matches(Site s) {
       return s!=null && id==s.id && baseUrl==s.baseUrl && envKey==s.envKey && inline==s.inline;
     }
-    public bool Valid() {
+    public static bool ValidId(string id) {
+      return Regex.IsMatch(id??"", @"^[a-zA-Z0-9_-]{1,32}\z") &&
+        !new[]{"auto","official","local","openai","chatgpt"}.Contains(id.ToLowerInvariant());
+    }
+    public static bool ValidEndpoint(string url) {
       Uri uri;
-      return Regex.IsMatch(id??"", @"^[a-zA-Z0-9_-]{1,32}$") &&
-        !new[]{"auto","official","local","openai","chatgpt"}.Contains(id.ToLowerInvariant()) &&
-        Uri.TryCreate(baseUrl,UriKind.Absolute,out uri) &&
-        Regex.IsMatch(baseUrl,@"^https://[a-z0-9.-]+\.[a-z]{2,}(:[0-9]+)?(/[a-z0-9/_.~-]*)?$",RegexOptions.IgnoreCase)
-        && !baseUrl.EndsWith("/responses",StringComparison.OrdinalIgnoreCase) && !baseUrl.Contains("..");
+      return Uri.TryCreate(url,UriKind.Absolute,out uri) &&
+        Regex.IsMatch(url,@"^https://[a-z0-9.-]+\.[a-z]{2,}(:[0-9]+)?(/[a-z0-9/_.~-]*)?\z",RegexOptions.IgnoreCase)
+        && !url.TrimEnd('/').EndsWith("/responses",StringComparison.OrdinalIgnoreCase) && !url.Contains("..");
     }
     public string Source(bool? available=null) {
       if(disabled)return "已停用";
@@ -89,7 +91,7 @@ namespace CodexRelay {
       ValidateEntry();
       if(providers==null || fiveHourReserve<0 || fiveHourReserve>99 || weekReserve<0 || weekReserve>99 ||
         officialModels==null || !officialModels.All(Site.ValidModel) ||
-        providers.Any(x=>x==null || !x.Valid() || x.models==null || !x.models.All(Site.ValidModel)) ||
+        providers.Any(x=>x==null || !Site.ValidId(x.id) || !Site.ValidEndpoint(x.baseUrl) || x.models==null || !x.models.All(Site.ValidModel)) ||
         providers.Select(x=>x.id).Distinct(StringComparer.OrdinalIgnoreCase).Count()!=providers.Count)
         throw new InvalidDataException("站点或预留额度配置无效。");
       if(mode!="auto" && mode!="official" && !providers.Any(s=>s.id==mode && !s.disabled))mode="official";
@@ -117,6 +119,9 @@ namespace CodexRelay {
     public QuotaCheck quotaCheck;
     public string[] usable,unlinked;
     public Pause[] paused;
+    public IEnumerable<string> AutoSites(Settings cfg) {
+      return cfg.providers.Where(p=>!p.disabled && !p.excludeFromAuto && usable!=null && usable.Contains(p.id)).Select(p=>p.id);
+    }
     public bool CanSelect() {return ready && !detached && !external && !unavailable && login=="chatgpt";}
     public RefreshStatus QuotaStatus(long now) {
       if(quotaCheck==null || !ready || unavailable || detached)return RefreshStatus.Idle;
@@ -175,8 +180,8 @@ namespace CodexRelay {
       }
       if(state.mode=="official")return message+(cfg.HasModels()?"普通模型仅使用官方订阅。":"当前仅使用官方订阅。");
       if(state.mode!="auto")return message+"当前已固定备用站点。";
-      if(state.usable!=null && state.usable.Length>0)return message+"自动模式将尝试备用 API，按站点计费。";
-      return message+(cfg.strictReserve?"缺少备用密钥，已暂停推理。":"缺少备用密钥，仍使用官方订阅。");
+      if(state.AutoSites(cfg).Any())return message+"自动模式将尝试备用 API，按站点计费。";
+      return message+"无可自动选择的站点，"+(cfg.strictReserve?"已暂停推理。":"仍使用官方订阅。");
     }
   }
   public class Discovery {
@@ -201,7 +206,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.19.1";
+    public const string Version="1.20.0";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
         (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");

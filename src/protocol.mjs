@@ -39,7 +39,7 @@ export function modelIds(models=[]) {
 
 export function parseProviders(entries) {
   const seen = new Set(['auto','official','openai','local','chatgpt'])
-  return entries.map(({id,baseUrl,key,models,webSocket}) => {
+  return entries.map(({id,baseUrl,key,models,webSocket,excludeFromAuto}) => {
     const u = new URL(baseUrl)
     if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
@@ -47,7 +47,8 @@ export function parseProviders(entries) {
         !/^[a-z0-9/_.~-]*$/i.test(u.pathname) || /\/responses\/*$/i.test(u.pathname) || baseUrl.includes('..') ||
         (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
     seen.add(id.toLowerCase())
-    return {id, baseUrl:u.href.replace(/\/+$/, ''), key:key||'',models:modelIds(models),webSocket:webSocket===true}
+    return {id,baseUrl:u.href.replace(/\/+$/, ''),key:key||'',models:modelIds(models),
+      webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true}
   })
 }
 
@@ -119,17 +120,40 @@ const messageMetadata='internal_chat_message_metadata_passthrough'
 const usesUpload=parts=>Array.isArray(parts) && parts.some(part=>
   part?.file_id && (part.type==='input_file' || part.type==='input_image' || part.type==='input_audio'))
 
+// Check hosted resources only on the built-in tools that resolve those IDs.
+function usesRemoteTools(tools) {
+  return Array.isArray(tools) && tools.some(tool=>{
+    switch(tool?.type) {
+      case 'file_search':return tool.vector_store_ids?.length
+      case 'image_generation':return tool.input_image_mask?.file_id
+      case 'code_interpreter':return typeof tool.container==='string'?tool.container:tool.container?.file_ids?.length
+      case 'shell': {
+        const env=tool.environment
+        return env?.container_id || env?.file_ids?.length || (env?.type==='container_auto' &&
+          Array.isArray(env.skills) && env.skills.some(skill=>skill?.type==='skill_reference' && skill.skill_id))
+      }
+    }
+  })
+}
+
 // Only automatic failover needs portable input. A pinned provider can resolve
 // its own IDs. Inspect protocol fields, never text, schemas or JSON examples.
 export function canReplay(body,portablePreviousId) {
   if((body.previous_response_id && body.previous_response_id!==portablePreviousId) || body.conversation || body.prompt)return false
+  if(usesRemoteTools(body.tools))return false
   const {input}=body
   if(typeof input==='string')return true
   if(!Array.isArray(input))return false
   for(const item of input) {
+    const type=item?.type
     // ItemReference may omit its type and contain only an ID.
-    if(item?.type==='item_reference')return false
-    if(item?.id && !item.type && Object.keys(item).every(k=>k==='id' || k===messageMetadata))return false
+    if(type==='item_reference')return false
+    if(!type && item?.id && Object.keys(item).every(k=>k==='id' || k===messageMetadata))return false
+    if(type==='computer_call_output' && item.output?.file_id)return false
+    if(type==='code_interpreter_call' && item.container_id)return false
+    if(type==='shell_call' && item.environment?.container_id)return false
+    if((type==='additional_tools' || type==='tool_search_output') && usesRemoteTools(item.tools))return false
+    if(type==='configuration_update' && usesRemoteTools(item.tools?.replace??item.tools?.add))return false
     if(usesUpload(item?.content) || usesUpload(item?.output))return false
   }
   return true

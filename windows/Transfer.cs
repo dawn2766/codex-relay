@@ -13,9 +13,9 @@ namespace CodexRelay {
     readonly Button action,restore;
     readonly TextBlock status=Txt("正在检查本机环境…",12,Gray);
     readonly StackPanel sites=new StackPanel();
-    readonly CheckBox automatic=Check("初始模式使用「自动选择」，取消勾选则使用「仅官方」",true);
+    readonly CheckBox automatic=Check("使用「自动选择」（取消勾选则仅使用官方）",true);
     readonly TextBlock note=Paragraph("");
-    readonly CheckBox follow=Check("跟随 Codex 启停，退出后释放端口，只保留启动助手",true);
+    readonly CheckBox follow=Check("跟随 Codex 启停，退出后只保留启动助手",true);
     Payload payload;
     Settings config;
     string previous;
@@ -24,11 +24,11 @@ namespace CodexRelay {
       Tools.Children[0].Visibility=Visibility.Collapsed;
       var hero=new StackPanel();
       hero.Children.Add(Txt("优先使用 ChatGPT 订阅",20,White,true));
-      hero.Children.Add(Gap(Paragraph("自动模式默认在 5 小时剩余 "+Settings.DefaultFiveHour+"% 或每周剩余 "+Settings.DefaultWeek+"% 时切换。\n在面板中可调整预留值，额度恢复后自动回到官方。","#C1D4E5"),0,8));
+      hero.Children.Add(Gap(Paragraph("自动选择默认在 5 小时额度剩 "+Settings.DefaultFiveHour+"% 或每周额度剩 "+Settings.DefaultWeek+"% 时切到备用站点。\n额度恢复后切回官方。可在面板调整预留值。","#C1D4E5"),0,8));
       Body.Children.Add(Box(hero,Ink,20,14,Ink));
       Body.Children.Add(Gap(Txt("关联 Codex 中的备用站点",16,Ink,true),0,19,0,3));
       Body.Children.Add(sites);
-      Body.Children.Add(Gap(Paragraph("只勾选可信站点。站点会收到推理所需的对话、代码和工具结果，并按该站费率计费。内容未经脱敏，可能含账号标识或密钥。"),0,12));
+      Body.Children.Add(Gap(Paragraph("请只关联可信站点。站点单独计费，可能收到完整对话、代码和工具结果，包括其中的敏感信息。"),0,12));
       Body.Children.Add(Gap(automatic,0,15,0,0));
       Body.Children.Add(Gap(follow,0,12,0,14));
       Body.Children.Add(Separator());
@@ -77,7 +77,7 @@ namespace CodexRelay {
       automatic.Visibility=!direct && previous==""?Visibility.Visible:Visibility.Collapsed;
       follow.Visibility=direct?Visibility.Collapsed:Visibility.Visible;
       note.Text=direct?"保留 Codex 当前连接和跟随设置。可在 Relay 面板开启跟随，切回 OpenAI 并使用 ChatGPT 登录后自动接入。":
-        "三种模式共用本机网关，随时可在原对话切换。网关将处理模型请求及认证头。";
+        "本机网关会处理模型请求和认证头。可在托盘切换推理方式。";
       if(!data.official)sites.Children.Add(Gap(Paragraph(Discovery.ProviderHelp),0,9));
       else if(!owned && data.custom)sites.Children.Add(Gap(Paragraph("检测到其他模型入口，将保留现有配置。"),0,9));
       foreach(var entry in data.sites) {
@@ -90,6 +90,7 @@ namespace CodexRelay {
         panel.Children.Add(Pair(check,source=="缺少密钥"?Pill(source,Red,"#FFF1E6"):Pill(source)));
         panel.Children.Add(Gap(Txt(entry.baseUrl,13,Gray),24,5));
         if(!entry.inline)panel.Children.Add(Gap(Txt(entry.envKey,12,Gray),24,2));
+        panel.Children.Add(ImportDialog.Exclusion(entry,check));
         var card=Box(panel,White,12);
         sites.Children.Add(Gap(card,0,8));
         choices.Add(Tuple.Create(entry,check));

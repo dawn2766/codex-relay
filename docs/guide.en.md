@@ -136,6 +136,24 @@ A successful handshake confirms the connection. A successful warmup also shows t
 
 ## Automatic switching
 
+### Manual-only endpoints
+
+To reserve an API for specific tasks, click the pencil next to it. Leave **Enable this endpoint** checked, check **Exclude from automatic selection** (不参与自动选择), and save. You can also set this during setup, import, or manual entry. Existing endpoints keep their settings when you upgrade.
+
+In the example below, Orbit is marked **Manual only** (仅手动). When quota reaches a reserve, Relay sends a regular model request to North. Even if North rejects the request, Relay skips Orbit.
+
+<p align="center"><img src="../assets/dashboard.png" width="565" alt="North is eligible for automatic selection, Orbit is manual-only, and Studio is disabled"></p>
+
+| Endpoint setting | Automatic switching | Fixed endpoint or labeled model |
+| --- | --- | --- |
+| Enabled with a usable key | Follows priority order | Available |
+| Enabled with a usable key and marked **Manual only** | Always skipped | Available |
+| Disabled or missing a key | Skipped | Unavailable |
+
+The setting covers HTTP, WebSocket, context compaction, and Codex IM when connected. Changes apply to the next request. Replies in progress can finish. Clear the checkbox to restore the endpoint to its original position in the automatic order.
+
+### Reserves and quota recovery
+
 By default, **Automatic** switches to a third-party API when **5% of five-hour quota** or **2% of weekly quota** remains. Once both windows are above their respective reserve thresholds and the subscription is available again, the next inference request goes back to OpenAI.
 
 | Five-hour quota remaining | Weekly quota remaining | Next inference request in Automatic mode |
@@ -148,12 +166,12 @@ By default, **Automatic** switches to a third-party API when **5% of five-hour q
 To use more of your subscription quota before switching, open **Reserves and alerts** (预留与提醒). Each threshold can be set to **0–99%**. Setting a window to **0** disables early switching for that window. Even with both thresholds at zero, Relay still tries a fallback API if OpenAI explicitly reports that quota is exhausted. **An ordinary rate limit or network failure does not trigger a switch from the subscription to a paid API.**
 
 <details>
-<summary>What if a quota reading is stale, a reply has started, or no fallback key is available?</summary>
+<summary>What if a quota reading is stale, a reply has started, or no fallback endpoint is eligible?</summary>
 
-- **Stale reading.** In Automatic mode with a reserve enabled and a usable fallback key, the next inference request waits up to 10 seconds for a quota refresh. Relay routes the request as soon as it confirms the quota. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
+- **Stale reading.** With a reserve enabled, Automatic mode waits up to 10 seconds for a quota refresh if there is an eligible endpoint or you chose to pause when none is available. Relay routes the request as soon as it confirms the quota. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
 - **Reply already underway.** Relay reads quota from official response headers and streaming events. It switches the current request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. Once output starts, Relay never initiates failover or replay. If Codex retries a dropped connection, current quota and endpoint settings apply to the new request.
 - **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
-- **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
+- **No eligible endpoint.** When every endpoint is manual-only, disabled, or missing a key, Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
 - **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
 - **Background checks.** Relay checks less often in pinned and official-only modes and after a minute of inactivity in Automatic mode. After 10 minutes without inference requests, background checks pause. You can still open the panel to check your quota.
 
@@ -182,7 +200,7 @@ This option covers local inference and context compaction requests identified by
 | Keep project data away from third parties | **Official only** (仅官方) | Uses only the ChatGPT subscription; never calls a third-party API, even when quota runs out |
 | Use one API directly or save subscription quota for another task | **Fixed endpoint** (固定站点) | Uses the selected endpoint until you switch manually; reports failure if the endpoint is unavailable |
 
-The upper-right corner of the panel shows the active mode. **Latest inference** at the bottom shows the time, endpoint, and result of the last request. **Switching endpoints does not change the model name.** Make sure your fallback supports the original model. Automatic mode skips disabled endpoints and those without a usable key, and prefers endpoints that support the original model.
+The upper-right corner of the panel shows the active mode. **Latest inference** at the bottom shows the time, endpoint, and result of the last request. **Switching endpoints does not change the model name.** Make sure your fallback supports the original model. Automatic mode follows priority order and skips endpoints cooling down for the current model and API path. If all eligible endpoints are cooling down, Relay tries them in their original order.
 
 <details>
 <summary>Refreshing quota, reordering endpoints, choosing a fixed endpoint, and managing notifications</summary>
@@ -309,7 +327,7 @@ It depends on the endpoint's context window, tool support, and compaction endpoi
 - **Official only** sends the request to OpenAI. **Fixed endpoint** passes the references to your selected provider for resolution. Choose the provider that holds the original data.
 - **Automatic** checks input and remote references when it needs to switch providers. If switching is impossible, Relay passes through any quota refusal already received from OpenAI. If the reserve or a confirmed limit applies before dispatch, Relay keeps the request local and prompts you to select the original provider.
 
-The check only examines request structure. A file, image, or audio clip referenced by `file_id` in a message or tool result prevents automatic switching. Inline images and audio can travel with the request if the destination model supports them. Account IDs in tool results, JSON examples in text, and cache breakpoints do not trigger this check.
+The check only examines request structure. Files, images, audio, screenshots and image masks that reference a `file_id` prevent automatic switching. The same applies to file search, code interpreter and shell tools that depend on remote vector store, file, container or skill IDs. Inline images and audio can travel with the request if the destination model supports them. Account IDs in tool results, JSON examples in text, and cache breakpoints do not trigger this check.
 
 </details>
 

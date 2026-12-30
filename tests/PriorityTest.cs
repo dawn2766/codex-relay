@@ -148,11 +148,14 @@ namespace CodexRelay {
         Check(!Find<Button>(disabled).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="测试连接").IsEnabled,
           "a disabled endpoint cannot be probed");
       } finally {disabled.Close();}
+      site.excludeFromAuto=true;
       var sites=new List<Site>{site};
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl=site.baseUrl}});
-      Check(sites[0].webSocket && sites[0].models.SequenceEqual(site.models),"relinking the same endpoint preserves models and WebSocket preference");
+      Check(sites[0].excludeFromAuto && sites[0].webSocket && sites[0].models.SequenceEqual(site.models),
+        "relinking the same endpoint preserves manual-only, models and WebSocket preferences");
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl="https://other.example.org/v1"}});
-      Check(!sites[0].webSocket && sites[0].models.Length==0,"a replacement endpoint cannot inherit models or WebSocket preference");
+      Check(sites[0].excludeFromAuto && !sites[0].webSocket && sites[0].models.Length==0,
+        "a replacement endpoint remains manual-only without inheriting models or WebSocket preference");
     }
     static void CheckForms() {
       foreach(bool enabled in new[]{false,true}) {
@@ -160,9 +163,17 @@ namespace CodexRelay {
         try {
           var im=Find<CheckBox>(reserve).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c).Contains("Codex IM"));
           Check(im.IsChecked==enabled,"IM routing preference in reserve dialog: "+enabled);
+          var input=Find<TextBox>(reserve).First();
+          var save=Find<Button>(reserve).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="保存");
+          input.Text="100";
+          Check(input.MaxLength!=2 && !save.IsEnabled,"out-of-range reserve stays invalid instead of being truncated");
+          input.Text="-1";
+          Check(!save.IsEnabled,"negative reserve cannot be saved");
+          input.Text="0";
+          Check(save.IsEnabled && reserve.FiveHour==0,"zero switches off one reserve window");
           var reset=Find<Button>(reserve).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="恢复默认");
           reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-          Check(im.IsChecked==false,"restore defaults disables IM fallback");
+          Check(im.IsChecked==false && reserve.FiveHour==Settings.DefaultFiveHour,"restore defaults resets reserve and disables IM fallback");
         } finally {reserve.Close();}
       }
       var site=new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true};
@@ -174,6 +185,14 @@ namespace CodexRelay {
           var size=new Size(editor.Width,330);
           root.Measure(size);root.Arrange(new Rect(size));root.UpdateLayout();
           var buttons=Find<Button>(root).ToList();
+          var exclude=Find<CheckBox>(root).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="不参与自动选择");
+          var on=Find<CheckBox>(root).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="启用此站点");
+          Check(exclude.IsChecked==false && exclude.IsEnabled,"automatic selection remains enabled by default");
+          exclude.IsChecked=true;
+          on.IsChecked=false;
+          Check(!exclude.IsEnabled && exclude.IsChecked==true && !site.excludeFromAuto,
+            "disabling a site keeps its manual choice local until saved");
+          on.IsChecked=true;
           Func<string,Button> button=name=>buttons.SingleOrDefault(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
           var save=button("保存站点");
           var remove=button("移除站点");
@@ -195,12 +214,16 @@ namespace CodexRelay {
       }
       var dialog=new ImportDialog(new Discovery{sites=sites},new List<Site>());
       try {
-        var option=Find<CheckBox>(dialog).Single();
+        var option=Find<CheckBox>(dialog).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)==site.id);
+        var manual=Find<CheckBox>(dialog).Single(c=>c!=option);
         var apply=Find<Button>(dialog).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="关联所选站点");
         foreach(bool on in new[]{false,true,false}) {
           option.IsChecked=on;
-          Check(apply.IsEnabled==on,"import action follows selection: "+on);
+          Check(apply.IsEnabled==on && manual.IsEnabled==on,"import action and exclusion follow selection: "+on);
+          if(on)manual.IsChecked=true;
         }
+        Check(site.excludeFromAuto && Local.Parse<Site>(Local.Serialize(site.Worker())).excludeFromAuto,
+          "a new import can be excluded from the first worker configuration");
       } finally {dialog.Close();}
     }
     [STAThread] static int Main() {
@@ -209,6 +232,9 @@ namespace CodexRelay {
         CheckCaption(true);
         CheckForms();
         CheckModels();
+        Check(Site.ValidId("site-A_1") && !Site.ValidId("Official") && !Site.ValidId(new string('a',33)) &&
+          !Site.ValidEndpoint("https://north.example.com/v1/responses/") &&
+          !Site.ValidEndpoint("https://north.example.com/v1?token=example"),"station IDs and root addresses validate independently");
         const string endpoint="https://north.example.org/v1";
         var original=new Site{baseUrl=endpoint};
         original.Protect("fixture");

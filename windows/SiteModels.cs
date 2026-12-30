@@ -61,8 +61,8 @@ namespace CodexRelay {
       fetch.IsEnabled=official || !site.disabled;
       Body.Children.Add(Box(Pair(Gap(identity,0,0,12),fetch),White,14,12));
       Body.Children.Add(Gap(Paragraph(official?
-        "在 Codex 选中「官方 · 模型 ID」后，这段对话只使用官方订阅。达到预留线或额度用尽时，也不会切换到备用站点。":
-        "在 Codex 选中「"+site.id+" · 模型 ID」后，对话只发往该站点，按站点计费。「仅官方」等面板设置只适用于普通模型。"),1,10));
+        "选择「官方 · 模型 ID」后，本对话只用订阅。额度耗尽也不切站。":
+        "选择「"+site.id+" · 模型 ID」后，本对话只发往该站并单独计费，即使面板选了「仅官方」。"),1,10));
 
       var entry=new Grid();
       var placeholder=Gap(Txt("筛选列表或输入完整模型 ID",13,Gray),11);
@@ -100,16 +100,16 @@ namespace CodexRelay {
       results.Children.Add(empty);
       Body.Children.Add(Box(results,White,5,12));
       preferSocket=Check("优先使用 WebSocket",official?cfg.officialWebSocket:site.webSocket);
-      preferSocket.ToolTip=official?"适用于所有发往官方订阅的推理请求。":
-        "适用于自动选择、固定站点和站点模型。若关联的 Codex 服务商已禁用 WebSocket，仍使用 HTTP。";
+      preferSocket.ToolTip=official?"适用于发往官方订阅的推理请求。":
+        "适用于发往该站的推理请求。若关联的 Codex 服务商已禁用 WebSocket，仍使用 HTTP。";
       test=Btn("测试连接",TestConnection,Mint,Teal,"pulse");
       test.IsEnabled=fetch.IsEnabled;
       var transport=new StackPanel();
       transport.Children.Add(preferSocket);
-      transport.Children.Add(Gap(Txt("默认使用 HTTP，WebSocket 握手失败时自动回退。",12,Gray),24,4));
+      transport.Children.Add(Gap(Txt("默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
       Body.Children.Add(Gap(Pair(transport,test),1,14));
       Body.Children.Add(Gap(socketHint,25,4));
-      Body.Children.Add(Gap(Paragraph("接入 Relay 后，Codex 刷新列表时生效。若列表未更新，请重启 Codex。"),1,10));
+      Body.Children.Add(Gap(Paragraph("可单独保存 WebSocket 设置。模型在 Codex 刷新列表后显示。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();
       FormActions(Btn("保存模型",()=>DialogResult=true,Teal,White),selectedOnly);
       Filter();
@@ -156,7 +156,7 @@ namespace CodexRelay {
       var existing=new HashSet<string>(Result);
       foreach(var id in ids)if(existing.Add(id))choices.Add(new Choice{Id=id});
       hint.Text=ids.Length==0?"未获取到可用的模型 ID，可手动添加。":
-        "已获取 "+ids.Length+" 个模型。勾选后保存，手动添加的模型会保留。";
+        "已获取 "+ids.Length+" 个模型，保留已勾选项。";
       hint.Foreground=B(Gray);
       Filter();
     }
@@ -171,7 +171,7 @@ namespace CodexRelay {
       return System.IO.File.Exists(settings.executable)?settings.executable:Local.FindCodex();
     }
     void DescribeTest() {
-      TestHint(testModel==""?"暂无模型，仅测试握手。":"不发送对话记录，测试可能计费");
+      TestHint(testModel==""?"未指定模型，仅测试握手。":"测试不发送对话，可能计费");
     }
     void TestHint(string message,string color=Gray) {
       socketHint.Text=message+(testModel==""?"":" · "+testModel);

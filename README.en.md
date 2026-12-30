@@ -82,6 +82,8 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 ## Automatic switching
 
+To keep an API for specific tasks, check **Exclude from automatic selection** (不参与自动选择) when adding, importing, or editing the endpoint. Relay skips endpoints marked **Manual only** (仅手动) during automatic switching. You can still pick a fixed endpoint or choose its labeled model in Codex. [Settings and example](docs/guide.en.md#manual-only-endpoints)
+
 In this example, the five-hour quota drops from **8%** to **5%**. Relay sends the next request to the fallback endpoint North. Check **Latest inference** at the bottom of the dashboard to see which provider handled the request.
 
 ![Two Relay dashboards in Automatic mode. The first request went to the subscription and the second to the fallback endpoint North. Both returned HTTP 200.](assets/switching.en.png)
@@ -122,7 +124,7 @@ Dot, voice, and remote connections still use OpenAI services and remain subject 
 
 Check the timestamp under **Latest inference**. A chat opened before Relay connected may still be using a direct connection. Try a new local chat once Relay is ready. If a request relies on a file or conversation ID held by the original provider, Relay cannot switch automatically. Select the provider that holds the data.
 
-Without a usable key, Relay stays on the subscription by default. You can choose to pause inference instead under **Reserves and alerts**. [Troubleshoot connections and quota](docs/guide.en.md#limitations-and-troubleshooting)
+If no endpoint is eligible for automatic switching, Relay stays on the subscription by default. You can choose to pause inference instead under **Reserves and alerts**. [Troubleshoot connections and quota](docs/guide.en.md#limitations-and-troubleshooting)
 
 </details>
 

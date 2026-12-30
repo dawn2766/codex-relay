@@ -355,7 +355,7 @@ namespace CodexRelay {
       item("official","仅官方",true);
       foreach(var p in host.Config.providers) {
         bool ok=host.Current.usable!=null && host.Current.usable.Contains(p.id);
-        item(p.id,"固定使用 "+p.id,ok);
+        item(p.id,"固定使用 "+p.id+(p.excludeFromAuto?"（仅手动）":""),ok);
       }
       menu.Items.Add(new ToolStripSeparator());
       var follow=new ToolStripMenuItem("跟随 Codex"){Checked=!host.Config.alwaysOn};

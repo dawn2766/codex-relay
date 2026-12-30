@@ -72,16 +72,14 @@ export async function probeWebSocket(site,model,executable,agent) {
       peer.once('close',()=>finish('handshake'))
       peer.once('error',()=>finish('handshake'))
       peer.on('message',bytes=>{
-        const event=parseJSON(bytes)
-        if(event?.type==='response.output_text.delta' || event?.type==='response.output_item.done')
+        const event=parseJSON(bytes),r=event?.response
+        if(event?.delta || event?.type==='response.output_item.added' || event?.type==='response.output_item.done' ||
+          r?.output?.length || r?.usage?.output_tokens>0)
           return finish('generated')
-        if(event?.type==='response.completed') {
-          const r=event.response
-          if(r?.output?.length || r?.usage?.output_tokens)return finish('generated')
+        if(event?.type==='response.completed')
           return finish(r?.id && !r.error && (!r.status || r.status==='completed')?'supported':'handshake')
-        }
-        if(event?.type!=='error' && event?.type!=='response.failed')return
-        const error=event.response?.error??event.error
+        if(event?.type!=='error' && event?.type!=='response.failed' && event?.type!=='response.incomplete')return
+        const error=r?.error??event.error
         if(limitError(event) || error?.code==='insufficient_quota')return finish('quota')
         if(['model_not_found','unsupported_model','model_not_supported'].includes(error?.code))return finish('model')
         const code=Number(event.status??event.status_code??error?.status)
@@ -108,7 +106,7 @@ export async function probeWebSocket(site,model,executable,agent) {
 // Close before forwarding a mismatched frame so Codex can reconnect with
 // its full history. Relay itself never resends an inference.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
-  observe,report,active,connections,refused}) {
+  observe,report,active,connections,auto,refused}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
@@ -124,7 +122,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     let seen
     const stale=(now=Date.now())=>now-opened>=MAX_AGE || now-seen>=2*HEARTBEAT
     connections.set(socket,drain=>{
-      if(!busy)stop()
+      if(!busy && !checking)stop()
       else if(drain)draining=true
     })
     function resting() {
@@ -171,13 +169,14 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       thread=meta?.thread_id??body.client_metadata?.thread_id
       if(body.previous_response_id && (body.previous_response_id!==last?.id ||
         last.cacheKey!==cacheKey || last.thread!==thread))return stop()
-      busy=checking=true
+      // Keep reading cancellations while quota or account checks are pending.
+      // No generation is in flight until we hand this frame to the upstream.
+      checking=true
       clearTimeout(timer)
-      client.pause()
       try {
-        await active(body,meta)
+        await active(meta)
         if(!allowed() || client.readyState!==WebSocket.OPEN)return stop()
-        if(refused) {
+        if(auto) {
           portable=canReplay(body,last?.portable?last.id:undefined)
           if(site && !portable) {
             report('context',0)
@@ -190,9 +189,11 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         if(stale() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
         const payload=!site && slug===model?bytes:relayBody(body,bytes,model,!site)
         if(body.generate!==false)report('ws',101)
+        checking=false
+        busy=true
+        client.pause()
         peer.send(payload,{binary:false},err=>{
           if(err)return stop()
-          checking=false
           client.resume()
         })
       } catch {stop()}
@@ -210,12 +211,14 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
           if(site)return
           observe(event)
         }
-        if(busy && ['response.completed','response.failed','response.incomplete','error'].includes(event?.type)) {
+        if(failure || event?.type==='response.completed' || event?.type==='response.incomplete') {
+          // A late terminal event cannot complete a future request.
+          if(!busy)return stop()
           last=event.type==='response.completed'?{id:event.response?.id,portable,cacheKey,thread}:undefined
           if(failure) {
             const error=event.response?.error??event.error
             const status=Number(event.status??event.status_code??error?.status)||0
-            if(refused?.(event,status,opening && portable && !draining))return stop()
+            if(refused(event,status,auto && opening && portable && !draining))return stop()
             report('wsError',0)
             // As with HTTP, a site's billing or key error must not affect
             // the ChatGPT login or signal that the subscription is empty.

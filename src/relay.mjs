@@ -18,6 +18,7 @@ const siteBinding=site=>site.id+'@'+site.baseUrl+'#'+hash('sha256',site.key)
 const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
 const independent=(site,token)=>!site.disabled && site.key && site.key!==token
+const backup=(site,token)=>!site.excludeFromAuto && independent(site,token)
 const localError=(res,status,message)=>{
   if(res.destroyed)return
   if(res.headersSent){res.destroy();return}
@@ -202,13 +203,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(![200,402,403,429].includes(status))return false
     const refused=data=>quotaRefusal(data,account,model,headers['x-codex-active-limit'])
     if(!isSSE(headers)) {
-      if(!canSwitch)return false
+      if(!canSwitch && status===200)return false
       const data=parseJSON(await smallReply(remote))
-      return !hasOutput(data) && refused(data)
+      return !hasOutput(data) && refused(data) && canSwitch
     }
     const observe=event=>{
       if(quota.observeEvent(account,model,event))changed()
-      return canSwitch && (event?.type==='response.failed' || event?.type==='error') && refused(event)
+      return (event?.type==='response.failed' || event?.type==='error') && refused(event)
     }
     if(canSwitch)return officialOpening(remote,observe)
     remote.stream=observeFrames(remote.stream,observe,headers['content-encoding'])
@@ -260,10 +261,10 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     const routes=catalog.routes
     const token=headers.authorization.slice(7)
-    const eligible=p=>independent(p,token) && (mode==='auto' || p.id===mode)
+    const eligible=p=>mode==='auto'?backup(p,token):p.id===mode && independent(p,token)
     let selected=mode==='official'?[]:providers.filter(eligible)
     const direct=mode==='official' || (mode==='auto' && !strictReserve && !selected.length)
-    async function directOfficial(payload,alias,model) {
+    async function directOfficial(payload,alias,model=meta.model) {
       active(account,false,model,path)
       const remote=await official(payload,()=>{
         const s=settings()
@@ -333,7 +334,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     if(!selected.length) {
       if(auto)report('local','reserve',0)
-      return localError(res,400,auto?'Reserve protected. Add a working site or select official mode.':'No independent API key available.')
+      return localError(res,400,auto?'Reserve protected. Enable a site for automatic selection or select official mode.':'No independent API key available.')
     }
     // Keep the original status, stream and retry hints when failover is impossible.
     if(auto && !canReplay(body)) {
@@ -364,7 +365,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return (!im || s.codexIm===true) && !s.external && !s.unavailable &&
           (!s.login || (s.login==='chatgpt' && quota.verified(account))) &&
           s.mode===mode && (!auto || !!quota.decision(account,model)) &&
-          s.providers.some(p=>p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key &&
+          s.providers.some(p=>p.id===site.id && !p.disabled && (!auto || !p.excludeFromAuto) &&
+            p.baseUrl===site.baseUrl && p.key===site.key &&
             (!alias || p.models?.includes(model)))
       }
       if(!allowed())return changedRoute(res)
@@ -438,17 +440,22 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     let cfg=settings()
     const meta=switchableTurn(source,false,cfg.codexIm)
     const slug=meta?.model
-    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg) ||
-       (!cfg.officialWebSocket && !cfg.providers.some(p=>p.webSocket && p.key)))
+    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg))
       return reject(426)
-    catalog.sync(cfg)
     const alias=isAlias(slug)?slug:undefined
+    const mode=cfg.mode,auto=!alias && mode==='auto',path='/responses'
+    const token=source.authorization.slice(7)
+    const eligible=p=>backup(p,token)
+    // Manual-only WebSockets must not make an HTTP-only automatic route
+    // wait for quota twice (once here, then again on the HTTP request).
+    if(!cfg.officialWebSocket && !cfg.providers.some(p=>p.webSocket && (auto?eligible(p):p.key)))
+      return reject(426)
     if(classify({model:slug})!=='inference')return reject(426)
+    catalog.sync(cfg)
     const route=alias && catalog.routes.get(slug)
     if(alias && !route)return reject(426)
-    const model=route?.model??slug,token=source.authorization.slice(7)
-    const mode=cfg.mode,auto=!alias && mode==='auto',path='/responses'
-    const backups=s=>s.providers.filter(p=>independent(p,token))
+    const model=route?.model??slug
+    const backups=s=>s.providers.filter(eligible)
     // null selects the subscription, undefined defers to HTTP for the
     // existing pending/reserve response. Never skip an HTTP-only site.
     function destination(s) {
@@ -461,17 +468,19 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         case 'paid':return readySites(sites,model,path)[0]
       }
     }
-    const prepare=(body,first)=>{
-      if(body && body.generate!==false && handshakeState) {
-        // A prewarmed socket can lack a turn ID until generation starts.
-        // Scope any state Codex later echoes over HTTP to its owner.
-        remember(turnKey(account,first?.turn_id?first:meta,source),site?siteBinding(site):OFFICIAL,handshakeState)
-        handshakeState=null
-      }
-      const s=auto?settings():cfg
-      return active(account,auto && s.mode==='auto' && (s.strictReserve || s.providers.some(p=>independent(p,token))),model,path)
-    }
+    // Bind the handshake before Codex can fall back to HTTP. A speculative
+    // connection may not supply a turn ID until the first generation.
     let handshakeState
+    function bindHandshake(turn) {
+      if(!handshakeState || !turn?.turn_id)return
+      remember(turnKey(account,turn,source),site?siteBinding(site):OFFICIAL,handshakeState)
+      handshakeState=null
+    }
+    const prepare=turn=>{
+      bindHandshake(turn)
+      const s=auto?settings():cfg
+      return active(account,auto && s.mode==='auto' && (s.strictReserve || s.providers.some(eligible)),model,path)
+    }
     if(auto) {
       await prepare()
       cfg=settings()
@@ -509,6 +518,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     if(!allowed()){upstream.peer.terminate();return reject(426)}
     handshakeState=upstream.headers[TURN_STATE]
+    bindHandshake(meta)
     catalog.hint(upstream.headers,!site)
     if(!site && quota.observeHeaders(account,model,upstream.headers))changed()
 
@@ -517,13 +527,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     // reconnect. A route change alone never authorizes replay.
     function refused(event,status,canMove) {
       const s=settings()
-      if(s.external || s.unavailable || s.mode!=='auto' || signedOut(s))return false
+      if(s.external || s.unavailable || signedOut(s))return false
       if(!site) {
         if(status && ![200,402,403,429].includes(status))return false
         const meter=event.headers?.['x-codex-active-limit']??upstream.headers['x-codex-active-limit']
         if(!quotaRefusal(event,account,model,meter))return false
         report('official','quota',status||429)
-        return canMove && !!destination(s)
+        return canMove && s.mode==='auto' && !!destination(s)
       }
       if(!canMove || !allowed() || readySites(backups(s),model,path).length<2)return false
       const hold=rejection(status,event,false)
@@ -534,7 +544,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return next && next.id!==site.id
     }
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
-      authorize:()=>authorize(account),active:prepare,refused:auto?refused:null,
+      authorize:()=>authorize(account),active:prepare,auto,refused,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
       report:(kind,code)=>report(site?.id??'official',kind,code)})
   }

@@ -50,10 +50,10 @@ async function fixture(t,autoPong=true) {
   await once(server,'listening')
   t.after(()=>{server.closeTunnels();server.close();upstream.close()})
   f.url='http://127.0.0.1:'+server.address().port+prefix+'/responses'
-  f.open=()=>new Promise((resolve,reject)=>{
+  f.open=(meta={})=>new Promise((resolve,reject)=>{
     const client=new WebSocket('ws://127.0.0.1:'+server.address().port+prefix+'/responses',{headers:{
       originator:'Codex Desktop',authorization:'Bearer subscription-key','chatgpt-account-id':account,
-      'x-codex-turn-metadata':JSON.stringify({model})}})
+      'x-codex-turn-metadata':JSON.stringify({model,...meta})}})
     client.on('error',reject)
     client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
     client.once('open',()=>{f.peer=f.peers.at(-1);resolve(client)})
@@ -70,10 +70,15 @@ test('HTTP is the default and opting in affects only the chosen destination',{ti
   const f=await fixture(t)
   delete f.cfg.officialWebSocket
   for(const p of f.cfg.providers)delete p.webSocket
-  f.prepare=()=>assert.fail('HTTP default should skip WS quota preparation')
+  let checks=0
+  f.prepare=()=>{checks++}
   assert.equal(await f.open(),426)
-  f.prepare=null
   f.cfg.providers[0].webSocket=true
+  f.cfg.providers[0].excludeFromAuto=true
+  assert.equal(await f.open(),426,'only a manual site supports WebSocket')
+  assert.equal(checks,0,'HTTP-only routing skips WebSocket quota preparation')
+  f.cfg.providers[0].excludeFromAuto=false
+  f.prepare=null
   assert.equal(await f.open(),426,'subscription is still HTTP')
   f.balance(98)
   const ws=await f.open()
@@ -140,6 +145,49 @@ test('automatic strict reserve without a valid independent key never opens a pai
   assert.equal(f.calls.length,1)
 })
 
+test('excluding the active site leaves its reply intact and follows the next eligible transport',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  assert.equal(f.target,'north.test')
+  await f.submit(ws)
+  const [north,south]=f.cfg.providers
+  north.excludeFromAuto=true
+  south.webSocket=false
+  send(f.peer,done)
+  assert.deepEqual(await receive(ws),done)
+  const closed=once(ws,'close')
+  send(ws,{...user,previous_response_id:'resp_1'})
+  await closed
+  assert.equal(await f.open(),426,'the next eligible site is HTTP-only')
+  assert.equal(f.peers.length,1)
+  south.webSocket=true
+  const next=await f.open()
+  assert.equal(f.target,'south.test')
+  await f.submit(next)
+  assert.deepEqual(f.calls,[user,user])
+})
+
+test('manual-only sites respect strict reserve and remain selectable in fixed mode',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  for(const site of f.cfg.providers)site.excludeFromAuto=true
+  f.cfg.strictReserve=true
+  assert.equal(await f.open(),426)
+  assert.equal(f.peers.length,0)
+  f.cfg.strictReserve=false
+  const official=await f.open()
+  assert.equal(f.target,'chatgpt.com')
+  await f.submit(official)
+  send(f.peer,limit)
+  assert.deepEqual(await receive(official),limit)
+  f.cfg.mode='north'
+  const pinned=await f.open()
+  assert.equal(f.target,'north.test')
+  await f.submit(pinned)
+  assert.deepEqual(f.calls,[user,user])
+})
+
 test('a parallel quota change between handshake and dispatch blocks the old route in both directions',async t=>{
   const f=await fixture(t)
   const first=await f.open()
@@ -159,6 +207,37 @@ test('a parallel quota change between handshake and dispatch blocks the old rout
   assert.equal(f.calls.length,0)
 })
 
+test('cancellation during quota preparation prevents a paid submission',{timeout:3000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  const checking=Promise.withResolvers(),gate=Promise.withResolvers()
+  f.prepare=()=>{checking.resolve();return gate.promise}
+  const closed=once(ws,'close')
+  send(ws,user)
+  await checking.promise
+  send(ws,{type:'response.cancel'})
+  await closed
+  gate.resolve()
+  assert.deepEqual(f.calls,[])
+})
+
+test('a paid socket cannot forward a late error or accept input after it',{timeout:3000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  await f.submit(ws)
+  await f.submit(ws,{type:'response.cancel'})
+  const incomplete={type:'response.incomplete',response:{status:'cancelled'}}
+  send(f.peer,incomplete)
+  assert.deepEqual(await receive(ws),incomplete)
+  const closed=once(ws,'close')
+  ws.on('message',()=>assert.fail('unsolicited provider error reached the client'))
+  send(f.peer,{type:'error',status:401,error:{message:'fixture-north'}})
+  await closed
+  assert.deepEqual(f.calls,[user,{type:'response.cancel'}])
+})
+
 test('remote IDs may stay on OpenAI but are never automatically handed to a paid site',async t=>{
   const f=await fixture(t)
   const first=await f.open()
@@ -168,11 +247,14 @@ test('remote IDs may stay on OpenAI but are never automatically handed to a paid
   await f.submit(first,{...user,previous_response_id:'resp_1'})
   send(f.peer,limit)
   assert.deepEqual(await receive(first),limit)
-  const next=await f.open()
-  assert.equal(f.target,'north.test')
-  send(next,{...user,input:remoteInput})
-  assert.equal((await receive(next)).status,400)
-  assert.deepEqual(f.reports.at(-1),['north','context'])
+  const screenshot={type:'computer_call_output',call_id:'c',output:{type:'computer_screenshot',file_id:'file_saved'}}
+  for(const input of [remoteInput,[screenshot]]) {
+    const next=await f.open()
+    assert.equal(f.target,'north.test')
+    send(next,{...user,input})
+    assert.equal((await receive(next)).status,400)
+    assert.deepEqual(f.reports.at(-1),['north','context'])
+  }
   assert.equal(f.calls.length,2)
 })
 
@@ -209,6 +291,20 @@ test('changing mode during automatic output finishes that response and reroutes 
   assert.equal(f.target,'south.test')
   await f.submit(next)
   assert.deepEqual(f.calls,[user,user])
+})
+
+test('official-only WS records a quota refusal for later automatic turns without replaying it',async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='official'
+  const ws=await f.open()
+  await f.submit(ws)
+  send(f.peer,limit)
+  assert.deepEqual(await receive(ws),limit)
+  assert.equal(f.calls.length,1)
+  f.cfg.mode='auto'
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  next.close()
 })
 
 test('only an explicit refusal before output can cause automatic failover',async t=>{
@@ -348,6 +444,27 @@ test('a paid provider never receives speculative warmup, only the real turn',{ti
   await f.submit(real)
   assert.equal(f.target,'north.test')
   assert.deepEqual(f.calls,[user])
+})
+
+test('a handshake state stays with its source even if Codex falls back before the first frame',async t=>{
+  const f=await fixture(t)
+  const turn={model,thread_id:'session',turn_id:'turn'}
+  f.headers={'x-codex-turn-state':'official-route'}
+  const ws=await f.open(turn)
+  ws.close()
+  await once(ws,'close')
+  f.balance(96)
+  let received
+  f.http=req=>{
+    received=req.headers
+    return {status:200,headers:{},stream:Readable.from(['{}'])}
+  }
+  const res=await fetch(f.url,{method:'POST',headers:{originator:'Codex Desktop',authorization:'Bearer fixture',
+    'chatgpt-account-id':account,'x-codex-turn-state':'official-route','x-codex-turn-metadata':JSON.stringify(turn)},
+    body:JSON.stringify({model,input:'first',prompt_cache_key:'session'})})
+  assert.equal(res.status,200)
+  await res.text()
+  assert.equal(received['x-codex-turn-state'],undefined)
 })
 
 test('a prewarmed WebSocket turn state cannot follow a tool result to a different HTTP provider',async t=>{

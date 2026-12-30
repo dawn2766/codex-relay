@@ -15,6 +15,7 @@ namespace CodexRelay {
   static class ModeTest {
     static void CheckQuotaAlerts() {
       var cfg=Local.Parse<Settings>("{\"mode\":\"auto\"}");
+      cfg.providers=new List<Site>{new Site{id="private-site"}};
       if(!cfg.quotaAlerts)throw new Exception("Old settings did not enable quota alerts");
       var alerts=new QuotaAlerts();
       const long now=2500;
@@ -41,7 +42,7 @@ namespace CodexRelay {
       five.used=10;q.triggered=new[]{10080};check(null);
       five.used=95;check(null);
       q.triggered=new[]{300,10080};check("仅使用官方");check(null);
-      cfg.mode=state.mode="auto";state.usable=new string[0];cfg.strictReserve=true;
+      cfg.mode=state.mode="auto";cfg.providers[0].excludeFromAuto=true;cfg.strictReserve=true;
       week.used=2;check(null);
       week.used=98;check("暂停推理");check(null);
       cfg.fiveHourReserve=cfg.weekReserve=0;check(null);
@@ -61,6 +62,31 @@ namespace CodexRelay {
     static T Field<T>(Dashboard panel,string name) {
       return (T)typeof(Dashboard).GetField(name,BindingFlags.Instance|BindingFlags.NonPublic).GetValue(panel);
     }
+    static void CheckAutoStatus() {
+      var cfg=new Settings{mode="auto",providers=new List<Site>{
+        new Site{id="manual",baseUrl="https://a.example.org",excludeFromAuto=true},
+        new Site{id="north",baseUrl="https://n.example.org"},
+        new Site{id="south",baseUrl="https://s.example.org"}}};
+      var until=Local.Now+120;
+      var snapshot=new State{ready=true,mode="auto",login="chatgpt",usable=new[]{"manual","north","south"},
+        quota=new Quota{reason="reserve",until=until},paused=new[]{new Pause{id="north",until=until}}};
+      var panel=new Dashboard(false);
+      Action<string> check=expected=>{
+        panel.Render(cfg,snapshot);
+        var status=Field<TextBlock>(panel,"status").Text;
+        if(!status.Contains(expected))throw new Exception("Unexpected automatic route: "+status);
+      };
+      try {
+        check("优先 south");
+        snapshot.usable=new[]{"manual","north"};
+        check("重试 north");
+        snapshot.usable=new[]{"manual"};
+        check("走官方");
+        cfg.strictReserve=true;
+        check("暂停推理");
+        Console.WriteLine("OK  panel matches auto routes with excluded, cooling and missing sites");
+      } finally {panel.Close();}
+    }
     internal static async Task Wait(Func<bool> condition,int timeout=3000) {
       var time=Stopwatch.StartNew();
       while(!condition()) {
@@ -72,7 +98,7 @@ namespace CodexRelay {
       button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
       if(!button.Background.Equals(Ui.B(Ui.Teal)))throw new Exception("No synchronous selection feedback");
     }
-    static async Task VerifyRoute(string mode) {
+    static async Task VerifyRoute(string mode,string expected=null) {
       var cfg=Local.Load();
       if(cfg.mode!=mode || Local.Read<State>(Local.Status).mode!=mode)
         throw new Exception("Mode, saved preference and worker disagree");
@@ -83,15 +109,16 @@ namespace CodexRelay {
         client.Headers.Add("Content-Type","application/json");
         var reply=await client.UploadStringTaskAsync(new Uri(Entry.Endpoint(cfg)+"/responses"),
           "{\"model\":\"gpt-6\",\"input\":\"test\"}");
-        if(reply!="{\"output\":[\""+(mode=="official"?"chatgpt.com":"north.example.com")+"\"]}")
+        if(reply!="{\"output\":[\""+(expected??(mode=="official"?"chatgpt.com":"north.example.com"))+"\"]}")
           throw new Exception("Incorrect route for "+mode);
       }
     }
-    static async Task CheckModelRoute() {
+    static async Task CheckModelRoute(Dashboard panel) {
       var before=Local.Read<State>(Local.Status);
       Local.Change(c=>{
         c.officialModels=new[]{"gpt-6"};
         c.providers[0].models=new[]{"org/new:free"};
+        c.providers[0].excludeFromAuto=true;
       });
       await Wait(()=>Local.Read<State>(Local.Status).revision>before.revision);
       var cfg=Local.Load();
@@ -109,6 +136,11 @@ namespace CodexRelay {
         var reply=await select(2);
         if(!reply.Contains("north.example.com"))throw new Exception("Failed site selection");
         await VerifyRoute("official");
+        Local.SelectMode("auto");
+        await Wait(()=>Field<TextBlock>(panel,"status").Text.Contains("无站点可切换"));
+        await VerifyRoute("auto","chatgpt.com");
+        reply=await select(2);
+        if(!reply.Contains("north.example.com"))throw new Exception("Auto exclusion hid the selected model");
         Local.SelectMode("north");
         await Wait(()=>Local.Read<State>(Local.Status).mode=="north");
         reply=await select(1);
@@ -118,8 +150,10 @@ namespace CodexRelay {
       Local.Change(c=>{
         c.officialModels=new string[0];
         c.providers[0].models=new string[0];
+        c.providers[0].excludeFromAuto=false;
       });
-      Console.WriteLine("OK  explicit subscription and site choices override the live worker mode only for that turn");
+      await Wait(()=>!Field<Settings>(panel,"cfg").providers[0].excludeFromAuto);
+      Console.WriteLine("OK  live worker skips manual-only sites in auto and allows pinned and explicit model routes");
     }
     static async Task CheckPanelQuota(Dashboard panel) {
       var refresh=Field<Button>(panel,"refresh");
@@ -202,7 +236,7 @@ namespace CodexRelay {
       for(int i=0;i<51;i++)Click(buttons[(i+1)%2]);
       await Wait(()=>status.Text.Contains("仅使用官方"));
       await VerifyRoute("official");
-      await CheckModelRoute();
+      await CheckModelRoute(panel);
       await Wait(()=>status.Text.Contains("已固定 north"));
       await VerifyRoute("north");
       var pin=buttons[2];
@@ -307,7 +341,7 @@ namespace CodexRelay {
       Console.WriteLine("OK  a single panel follows two live provider round trips with no extra click or prompt");
     }
     public static void Run(bool direct=false,bool follow=false) {
-      if(!direct)CheckQuotaAlerts();
+      if(!direct){CheckQuotaAlerts();CheckAutoStatus();}
       var panel=new Dashboard(true,true){ShowInTaskbar=false,ShowActivated=false,Opacity=0,
         WindowStartupLocation=WindowStartupLocation.Manual,Left=-10000,Top=-10000};
       var frame=new DispatcherFrame();

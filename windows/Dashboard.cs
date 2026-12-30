@@ -44,7 +44,7 @@ namespace CodexRelay {
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
     readonly TextBlock routingTitle=Txt("推理方式",16,Ink,true);
-    readonly TextBlock modelNote=Paragraph("在 Codex 选择带「官方」或站点名前缀的模型时，只使用指定来源。",Teal);
+    readonly TextBlock modelNote=Paragraph("带「官方」或站点名前缀的模型只走指定来源。",Teal);
     readonly TextBlock officialLabel=Txt("官方模型",13,"#B5F8E9",true);
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
     readonly Button import;
@@ -178,6 +178,7 @@ namespace CodexRelay {
       routes.Children.Add(Btn("自动选择",()=>ChangeMode("auto")));
       routes.Children.Add(Btn("仅官方",()=>ChangeMode("official")));
       pin=Btn("固定站点",Choose);
+      ToolTipService.SetShowOnDisabled(pin,true);
       routes.Children.Add(pin);
       SetupPicker();
       routing.Children.Add(Gap(Box(routes,"#EFF3F7",4,11,"#EFF3F7"),0,12));
@@ -429,22 +430,25 @@ namespace CodexRelay {
       string next=cfg.mode=="auto"?"自动 · 官方优先":cfg.mode=="official"?"仅使用官方":"已固定 "+cfg.mode;
       bool switched=q!=null && q.until>Local.Now && !String.IsNullOrEmpty(q.reason);
       bool exhausted=switched && q.reason=="exhausted";
-      var available=(state.usable??new string[0]).FirstOrDefault(id=>!paused.Any(p=>p.id==id));
       bool issue=state.unavailable;
-      if(cfg.mode=="auto" && switched) {
-        issue|=available==null;
-        string reason=q.scoped?"当前模型受限":exhausted?"额度已用尽":"已到预留线";
-        next=reason+(available!=null?" · 优先 "+available:paused.Length>0?" · 站点冷却中":
-          cfg.strictReserve?" · 暂停推理":" · 无密钥，走官方");
-      } else if(cfg.mode!="official" && cfg.mode!="auto" && state.usable!=null && !state.usable.Contains(cfg.mode)) {
+      if(cfg.mode=="auto") {
+        var sites=state.AutoSites(cfg);
+        var first=sites.FirstOrDefault();
+        if(q!=null && q.pending && (cfg.strictReserve || first!=null))next="等待确认额度";
+        else if(switched) {
+          issue|=first==null;
+          string reason=q.scoped?"当前模型受限":exhausted?"额度已用尽":"已到预留线";
+          var ready=sites.FirstOrDefault(id=>!paused.Any(p=>p.id==id));
+          next=reason+(ready!=null?" · 优先 "+ready:first!=null?" · 重试 "+first:
+            cfg.strictReserve?" · 无站点可切换，暂停推理":" · 无站点可切换，走官方");
+        } else if(first==null && state.usable!=null && state.usable.Length>0)next="自动 · 无站点可切换";
+      } else if(cfg.mode!="official" && state.usable!=null && !state.usable.Contains(cfg.mode)) {
         issue=true;
         next="固定站点不可用 · 请检查密钥";
       }
       reserveSummary.Text="自动预留    5 小时 "+ShowReserve(cfg.fiveHourReserve)+"    ·    每周 "+ShowReserve(cfg.weekReserve)+
         (cfg.codexIm?"    ·    含 Codex IM":"");
       warning.Text=exhausted && !q.scoped?"官方额度已用尽。若客户端已禁止发送新消息，Relay 无法接收请求。":"";
-      if(cfg.mode=="auto" && q!=null && q.pending && (cfg.strictReserve || available!=null))
-        next="等待确认额度";
       if(state.ready && state.login!="chatgpt")next="等待确认登录";
       if(state.unavailable) {
         next="等待配置恢复";
@@ -475,6 +479,7 @@ namespace CodexRelay {
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+(a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg;
+      recent.ToolTip=recent.Text;
     }
     void RenderSites(bool direct,Pause[] paused) {
       var controls=((StackPanel)import.Content).Children;
@@ -483,30 +488,41 @@ namespace CodexRelay {
       if(u==uiStamp || priority.Active)return;
       ResetPicker();
       count.Text=cfg.providers.Count.ToString();
+      pin.IsEnabled=cfg.providers.Count!=0;
+      if(cfg.providers.Count==0)pin.ToolTip="请先添加或导入站点";
+      else if(cfg.mode=="auto" || cfg.mode=="official")pin.ToolTip="选择固定使用的站点";
       uiStamp=u;
       bool enabled=direct || !cfg.alwaysOn;
       var toggle=new Border{Background=B(enabled?Teal:"#BAC5D0"),Padding=new Thickness(3),
         Width=32,Height=19,CornerRadius=new CornerRadius(11)};
       toggle.Child=new Ellipse{Width=13,Height=13,Fill=B(White),HorizontalAlignment=enabled?HorizontalAlignment.Right:HorizontalAlignment.Left};
-      follow.Content=Row(Txt(direct && cfg.alwaysOn?"登录时接入":"跟随 Codex",13,Gray,true),Gap(toggle,8));
+      string label=direct && cfg.alwaysOn?"登录时接入":"跟随 Codex";
+      follow.Content=Row(Txt(label,13,Gray,true),Gap(toggle,8));
+      System.Windows.Automation.AutomationProperties.SetName(follow,label+(enabled?"，已开启":"，已关闭"));
       priority.Clear();
       for(int i=0;i<cfg.providers.Count;i++){
         Site p=cfg.providers[i];
         string source=Badge(p,direct);
         bool ok=source=="环境变量" || source=="配置文件" || source=="本机加密";
-        var pause=cfg.mode=="auto" && ok?paused.FirstOrDefault(x=>x.id==p.id):null;
+        var pause=cfg.mode=="auto" && ok && !p.excludeFromAuto?paused.FirstOrDefault(x=>x.id==p.id):null;
         var badge=pause!=null?Pill("冷却至 "+Clock(pause.until,"HH:mm:ss"),"#994900","#FFF1DF"):
           Pill(source,ok?Teal:p.disabled?Gray:Red,ok?Mint:p.disabled?Soft:"#FFF1E6");
-        badge.ToolTip=pause!=null?"上次请求的模型和接口暂时不可用，到时按优先级重试。":
+        badge.ToolTip=pause!=null?"当前模型或接口暂时不可用。若所有候选站点均在冷却，将按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
         var models=Btn(p.models.Length==0?"模型":"模型 · "+p.models.Length,()=>EditModels(p),
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置站点模型，测试或开启该站点的 WebSocket";
+        models.ToolTip="配置模型或测试 WebSocket。当前"+(p.webSocket?"优先使用 WebSocket":"使用 HTTP");
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
-        priority.Add(p.id,SiteLabel(p,false),Row(Gap(badge,0,0,4),models,edit),cfg.providers.Count>1);
+        var actions=Row(Gap(badge,0,0,4),models,edit);
+        if(p.excludeFromAuto && !p.disabled) {
+          var manual=Pill("仅手动","#365DAB","#E7EEFC");
+          manual.ToolTip="不参与自动选择。可固定此站点或选择该站模型。";
+          actions.Children.Insert(0,Gap(manual,0,0,6));
+        }
+        priority.Add(p.id,SiteLabel(p,false),actions,cfg.providers.Count>1);
       }
       if(cfg.providers.Count==0) {
         list.Children.Add(Gap(Paragraph("还没有备用站点。导入 Codex 的服务商，或添加支持 Responses API 的 HTTPS 地址。"),20,19,20,19));
@@ -624,11 +640,12 @@ namespace CodexRelay {
       var dialog=new ReserveDialog(cfg);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
+      if(dialog.FiveHour==cfg.fiveHourReserve && dialog.Week==cfg.weekReserve &&
+        dialog.Strict==cfg.strictReserve && dialog.Alerts==cfg.quotaAlerts && dialog.CodexIm==cfg.codexIm)return;
       Save(c=>{
         c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;
         c.strictReserve=dialog.Strict;c.quotaAlerts=dialog.Alerts;c.codexIm=dialog.CodexIm;
       });
-      Local.Signal(".refresh");
     }
     // This single writer serializes clicks. While a save is pending, replace
     // the queued choice rather than racing two independent checks or writes.
@@ -708,7 +725,7 @@ namespace CodexRelay {
     }
     void Choose() {
       if(picker.IsOpen){DismissPicker();return;}
-      if(cfg.providers.Count==0){Import();return;}
+      if(cfg.providers.Count==0)return;
       if(choices.Children.Count==0)BuildChoices();
       picker.HorizontalOffset=pin.ActualWidth-((Border)picker.Child).Width;
       picker.IsOpen=true;
@@ -722,14 +739,17 @@ namespace CodexRelay {
       var dialog=new SiteModels(site,cfg);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
+      var picked=dialog.Result;
+      if(dialog.WebSocket==(site==null?cfg.officialWebSocket:site.webSocket) &&
+        picked.SequenceEqual(site==null?cfg.officialModels:site.models))return;
       Save(c=>{
         if(site==null) {
-          c.officialModels=dialog.Result;
+          c.officialModels=picked;
           c.officialWebSocket=dialog.WebSocket;
         }
         else {
           var saved=c.providers.Single(site.Matches);
-          saved.models=dialog.Result;
+          saved.models=picked;
           saved.webSocket=dialog.WebSocket;
         }
       });

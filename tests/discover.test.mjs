@@ -77,6 +77,15 @@ test('a removed, redirected or re-keyed site is suspended without transferring i
   assert.equal(bind([{...s,disabled:true}],raw)[0].key,'')
 })
 
+test('manual-only applies to imported and local sites without losing keys, models or transport',()=>{
+  const site={...discover(raw).sites[0],key:'first-key',models:['gpt-6'],webSocket:true}
+  for(const imported of [true,false]) {
+    const [legacy]=bind([{...site,imported}],raw)
+    assert.equal(legacy.excludeFromAuto,false)
+    assert.deepEqual(bind([{...site,imported,excludeFromAuto:true}],raw),[{...legacy,excludeFromAuto:true}])
+  }
+})
+
 test('WebSockets require explicit Relay opt-in even for old sites and enabled Codex providers',()=>{
   const site={...discover(raw).sites[0],key:'first-key'}
   const linked=supports_websockets=>doc({...entry,supports_websockets})

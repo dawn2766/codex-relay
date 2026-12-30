@@ -155,8 +155,11 @@ test('WSS probe separates upgrades, Responses warmup, unexpected generation and 
   assert.equal(requests,0)
   reply={type:'response.completed',response:{id:'resp_warm',output:[],usage:{input_tokens:1}}}
   assert.equal((await probe()).status,'supported')
-  reply={type:'response.output_text.delta',delta:'unexpected'}
-  assert.equal((await probe()).status,'generated')
+  for(reply of [
+    {type:'response.output_text.delta',delta:'unexpected'},
+    {type:'response.incomplete',response:{usage:{output_tokens:1}}},
+    {type:'response.output_item.added',item:{type:'reasoning'}}
+  ])assert.equal((await probe()).status,'generated')
   reply={type:'error',status:403,error:{code:'model_not_found',message:site.key}}
   const result=await probe()
   assert.equal(result.status,'model')
@@ -169,8 +172,8 @@ test('WSS probe separates upgrades, Responses warmup, unexpected generation and 
   assert.deepEqual(await probe(),{status:'auth',code:403})
   reject=426
   assert.deepEqual(await probe(),{status:'unsupported',code:426})
-  assert.equal(opens,6)
-  assert.equal(requests,5)
+  assert.equal(opens,8)
+  assert.equal(requests,7)
 })
 
 test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale sockets before dispatch',
@@ -233,6 +236,8 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
     return JSON.parse((await next)[0])
   }
   assert.equal(await open(model),426,'missing quota cannot open an automatic socket')
+  // Explicit model aliases remain available when a site opts out of auto.
+  cfg.providers=[{...site,excludeFromAuto:true}]
   const first=await open(north)
   assert.equal(handshakes[0].authorization,'Bearer north-private')
   assert.equal(handshakes[0].cookie,undefined)
