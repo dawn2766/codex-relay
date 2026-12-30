@@ -6,6 +6,9 @@ import {limitError} from './quota.mjs'
 // The installer carries the pinned JS implementation. HTTP-only sessions
 // never load the frame parser or allocate a WebSocket server.
 const require=createRequire(import.meta.url)
+const HEARTBEAT=20000
+// Leave headroom before the one-hour Responses connection limit.
+const MAX_AGE=55*60*1000
 let WS
 function sockets() {
   return WS??=require(existsSync(new URL('./ws/index.js',import.meta.url))?'./ws/index.js':'ws')
@@ -54,41 +57,37 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
   server.handleUpgrade(req,socket,head,client=>{
     const stop=()=>{client.terminate();peer.terminate()}
     let busy=false,checking=false,draining=false,paused=false,last,timer
-    let sent=false,closing=false,portable,opening,cacheKey,thread
-    // Codex can retry a bare disconnect even after text has been displayed.
-    // Finish an ambiguous submission with an explicit non-retryable error.
-    function fail(kind,message) {
-      if(closing || client.readyState!==WebSocket.OPEN)return
-      closing=true
-      report(kind,0)
-      client.send(JSON.stringify({type:'error',status:400,error:{type:'invalid_request_error',
-        code:'codex_relay_error',message:'CodexRelay: '+message}}),stop)
-    }
-    function interrupted() {
-      if(closing)return
-      if(refused && sent)return fail('uncertain','Upstream interrupted after submission. This request may have been billed. Check before retrying.')
-      if(!busy && client.readyState===WebSocket.OPEN)return client.close()
-      stop()
-    }
+    let portable,opening,cacheKey,thread
+    const opened=Date.now()
+    let seen
+    const stale=(now=Date.now())=>now-opened>=MAX_AGE || now-seen>=2*HEARTBEAT
     connections.set(socket,drain=>{
       if(!busy)stop()
       else if(drain)draining=true
     })
     function resting() {
       busy=false
+      seen=Date.now()
       clearTimeout(timer)
       timer=setTimeout(stop,idleMs)
       timer.unref()
     }
-    // Keep intermediary idle timers from cutting off a long tool or
-    // reasoning step. Do not extend the lifetime of an unused connection.
+    // Test the upstream while idle, without increasing the idle timeout.
+    // Never retire a connection while a generation is in progress.
+    peer.on('pong',()=>{seen=Date.now()})
     const ping=setInterval(()=>{
-      if(busy && peer.readyState===WebSocket.OPEN)peer.ping()
-    },25000)
+      if(!busy && stale())return stop()
+      if(peer.readyState===WebSocket.OPEN)peer.ping()
+    },HEARTBEAT)
     ping.unref()
     client.on('error',stop)
-    peer.on('error',interrupted)
-    peer.once('close',interrupted)
+    peer.on('error',()=>peer.terminate())
+    peer.once('close',()=>{
+      if(client.readyState!==WebSocket.OPEN)return
+      // A transport failure belongs to Codex's native retry policy.
+      if(busy)report('connection',0)
+      client.close(busy?1011:1000)
+    })
     client.once('close',()=>{
       connections.delete(socket)
       clearInterval(ping)
@@ -97,7 +96,6 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     })
     resting()
     client.on('message',async (bytes,binary)=>{
-      if(closing)return
       if(checking || binary || draining)return stop()
       const body=parseJSON(bytes)
       if(body?.type==='response.cancel' && busy)return peer.send(bytes,{binary:false})
@@ -115,23 +113,26 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         if(!allowed() || client.readyState!==WebSocket.OPEN)return stop()
         if(refused) {
           portable=canReplay(body,last?.portable?last.id:undefined)
-          if(site && !portable)return fail('context','This input references remote data. Select the original provider.')
+          if(site && !portable) {
+            report('context',0)
+            return client.send(JSON.stringify({type:'error',status:400,error:{type:'invalid_request_error',
+              code:'codex_relay_error',message:'CodexRelay: This input references remote data. Select the original provider.'}}),stop)
+          }
           opening=true
         }
-        if(site && !await authorize())return stop()
-        if(!allowed() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
+        if(site && (!await authorize() || !allowed()))return stop()
+        if(stale() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
         const payload=!site && slug===model?bytes:relayBody(body,bytes,model,!site)
         if(body.generate!==false)report('ws',101)
-        sent=true
         peer.send(payload,{binary:false},err=>{
-          if(err)return interrupted()
+          if(err)return stop()
           checking=false
           client.resume()
         })
-      } catch {interrupted()}
+      } catch {stop()}
     })
     peer.on('message',(bytes,binary)=>{
-      if(closing || client.readyState!==WebSocket.OPEN)return
+      if(client.readyState!==WebSocket.OPEN)return
       // Forward deltas without JSON parsing. Only inspect protocol events
       // that change quota, history ownership or in-flight status.
       if(opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
@@ -148,11 +149,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
           if(failure) {
             const error=event.response?.error??event.error
             const status=Number(event.status??event.status_code??error?.status)||0
-            if(refused) {
-              if(refused(event,status,opening && portable && !draining))return stop()
-              if(!opening || status>=500 || status===408 || error?.type==='server_error' ||
-                error?.code==='server_error' || !error)return interrupted()
-            }
+            if(refused?.(event,status,opening && portable && !draining))return stop()
             report('wsError',0)
             // As with HTTP, a site's billing or key error must not affect
             // the ChatGPT login or signal that the subscription is empty.
@@ -161,14 +158,9 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
               bytes=JSON.stringify({type:'error',status:403,error:{type:'invalid_request_error',
                 code:'provider_error',message:'Check the selected provider’s key and balance.'}})
               binary=false
-            } else if(refused && (event.type==='response.failed' || !status)) {
-              // Unknown response.failed events are retried as disconnects.
-              // Preserve the rejection details in a terminal client error.
-              bytes=JSON.stringify({type:'error',status:status||400,error})
-              binary=false
             }
           }
-          sent=opening=false
+          opening=false
           if(draining)return client.send(bytes,{binary},stop)
           resting()
         }

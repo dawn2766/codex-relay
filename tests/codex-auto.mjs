@@ -48,10 +48,15 @@ ws.on('connection',(peer,req)=>{
   peer.on('message',bytes=>{
     const data=JSON.parse(bytes),host=req.url.slice(1)
     if(prewarm(peer,data)){warmed='resp_warm';return}
-    if(turn==='reset'){
+    // Drop the first continuation on the second backup. Codex should
+    // retry it once with full history, including the tool result.
+    if(turn===3 && calls.at(-1)?.turn!==turn){
       calls.push({host,data,turn,protocol:'ws'})
       peer.send(JSON.stringify({type:'response.created',response:{id:'ambiguous'}}))
-      peer.send(JSON.stringify({type:'response.output_text.delta',delta:'partial'}),()=>peer.terminate())
+      peer.send(JSON.stringify({type:'response.output_item.added',output_index:0,
+        item:{type:'message',role:'assistant',id:'partial',content:[]}}))
+      peer.send(JSON.stringify({type:'response.output_text.delta',output_index:0,content_index:0,
+        item_id:'partial',delta:'partial'}),()=>peer.terminate())
       return
     }
     for(const event of answer(host,data,'ws'))peer.send(JSON.stringify(event))
@@ -94,8 +99,8 @@ try {
   },{...options,tool})
   assert.ok(results.every(r=>r.status==='completed'))
   assert.deepEqual(calls.map(c=>c.host),[official,official,official,'first.test','other.test','other.test',
-    official,'other.test','first.test',official])
-  assert.deepEqual(calls.map(c=>c.protocol),[...Array(8).fill('ws'),'http','http'])
+    'other.test',official,'other.test','first.test',official])
+  assert.deepEqual(calls.map(c=>c.protocol),[...Array(9).fill('ws'),'http','http'])
   assert.deepEqual(results.map(r=>r.usage.cachedInputTokens),[512,1024,1536,2048,2560,3072,3584])
   for(const [i,{data,turn}] of calls.entries()) {
     assert.equal(data.prompt_cache_key,thread)
@@ -110,14 +115,7 @@ try {
     assert.equal(data.input.filter(p=>p.type==='function_call_output' && p.output==='result-auto').length,1)
   }
   console.log('OK  automatic WS quota refusal, ordered failover, reserve, recovery, HTTP fallback and full history')
-  const count=calls.length
-  now+=70;balance(99)
-  cfg.providers[0].httpOnly=false
-  const [reset]=await runClient(endpoint,1,()=>{turn='reset'},options)
-  assert.equal(reset.status,'failed')
-  assert.equal(calls.length,count+1)
-  assert.equal(calls.at(-1).host,'first.test')
-  console.log('OK  ambiguous upstream disconnect stops native retries after a single submission')
+  console.log('OK  native retry on the same provider retains messages, tool result and cache key')
 } finally {
   relay.closeTunnels()
   relay.close()

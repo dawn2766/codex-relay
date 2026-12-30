@@ -16,8 +16,8 @@ const receive=async socket=>JSON.parse((await once(socket,'message'))[0])
 
 // A real local WS pair lets us count messages on both sides of the bridge.
 // No credentials, timers or network requests outside the fixture.
-async function fixture(t) {
-  const upstream=new WebSocketServer({host:'127.0.0.1',port:0})
+async function fixture(t,autoPong=true) {
+  const upstream=new WebSocketServer({host:'127.0.0.1',port:0,autoPong})
   await once(upstream,'listening')
   let now=1000
   const quota=new Quota(()=>now)
@@ -217,17 +217,14 @@ for(const [label,opening] of Object.entries({
   tool:{type:'response.output_item.added',item:{type:'function_call'}},
   usage:{type:'response.in_progress',response:{usage:{input_tokens_details:{cache_write_tokens:1}}}},
   unknown:{type:'new_vendor_event'}
-}))test('no automatic replay after '+label,async t=>{
+}))test('forward the original refusal without Relay failover after '+label,async t=>{
   const f=await fixture(t)
   const ws=await f.open()
   await f.submit(ws)
   send(f.peer,opening)
   assert.deepEqual(await receive(ws),opening)
   send(f.peer,limit)
-  const response=await receive(ws)
-  assert.equal(response.status,400)
-  assert.equal(response.error.code,'codex_relay_error')
-  assert.equal(f.reports.at(-1)[1],'uncertain')
+  assert.deepEqual(await receive(ws),limit)
   assert.ok(f.quota.decision(account,model))
   assert.equal(f.calls.length,1)
 })
@@ -238,11 +235,74 @@ test('a paid response with cached token usage cannot advance to a second provide
   const ws=await f.open()
   await f.submit(ws)
   send(f.peer,{...limit,response:{usage:{input_tokens_details:{cached_tokens:1}}}})
-  assert.equal((await receive(ws)).status,400)
-  assert.equal(f.reports.at(-1)[1],'uncertain')
+  assert.equal((await receive(ws)).error.code,'provider_error')
+  assert.equal(f.calls.length,1)
   const again=await f.open()
   assert.equal(f.target,'north.test')
   again.close()
+})
+
+test('a dropped stream never triggers a Relay retry or changes the next provider',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  await f.submit(ws)
+  const closed=once(ws,'close')
+  ws.on('message',()=>assert.fail('unexpected synthetic response'))
+  f.peer.terminate()
+  assert.equal((await closed)[0],1011)
+  assert.equal(f.calls.length,1)
+  assert.equal(f.peers.length,1)
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  for(const failure of [
+    {type:'error',status:503,error:{code:'server_error'},headers:{'retry-after':'5'}},
+    {type:'response.failed',response:{error:{code:'server_error',message:'Transient'}}}
+  ]){
+    await f.submit(next)
+    send(f.peer,failure)
+    assert.deepEqual(await receive(next),failure)
+  }
+  assert.equal(f.calls.length,3)
+})
+
+test('a silent idle socket expires without sending a model request',{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval']})
+  const f=await fixture(t,false)
+  const ws=await f.open()
+  const ping=once(f.peer,'ping')
+  t.mock.timers.tick(20000)
+  await ping
+  const closed=once(ws,'close')
+  t.mock.timers.tick(20000)
+  await closed
+  assert.equal(f.calls.length,0)
+})
+
+test('an aging socket finishes its current generation but cannot accept the next delta',{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:['Date','setInterval']})
+  const f=await fixture(t,false)
+  const ws=await f.open()
+  await f.submit(ws)
+  t.mock.timers.tick(40000)
+  t.mock.timers.setTime(55*60*1000)
+  send(f.peer,done)
+  assert.deepEqual(await receive(ws),done)
+  const closed=once(ws,'close')
+  send(ws,{...user,previous_response_id:'resp_1'})
+  await closed
+  assert.equal(f.calls.length,1)
+})
+
+test('an idle socket cannot forward the next request after sleep before the heartbeat runs',{timeout:5000},async t=>{
+  t.mock.timers.enable({apis:['Date']})
+  const f=await fixture(t)
+  const ws=await f.open()
+  t.mock.timers.tick(45000)
+  const closed=once(ws,'close')
+  send(ws,user)
+  await closed
+  assert.equal(f.calls.length,0)
 })
 
 test('a prewarmed WebSocket turn state cannot follow a tool result to a different HTTP provider',async t=>{

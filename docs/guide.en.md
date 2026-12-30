@@ -129,7 +129,9 @@ When Codex initiates a WebSocket connection and identifies the model during the 
 
 **HTTP fallback** — If the handshake fails or lacks a model identifier, Relay returns 426. Codex can then send an HTTP request under the same routing rules. The current worker skips WebSocket attempts for that third-party endpoint for 60 seconds after a failed handshake. An existing chat may stay on HTTP. New chats can try WebSocket again. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
 
-**Duplicate charges** — After submission in Automatic mode over WebSocket, failover requires an explicit rejection with no sign of output, tool calls or billable usage. If the upstream connection breaks and the result is uncertain, Relay sends Codex a terminal error. Check the provider's usage before retrying when **Latest inference** warns that the request may have been billed. Relay cannot verify actual charges or prevent client retries after a local disconnect.
+**Connection reuse** — Relay pings the upstream WebSocket every 20 seconds. If an idle connection has been silent for 40 seconds or reaches 55 minutes of age, Relay retires it before the next request to leave room for the [connection limit](https://developers.openai.com/api/docs/guides/websocket-mode/#connection-behavior-and-limits). Heartbeats leave the idle timeout unchanged. These checks never interrupt a response in progress.
+
+**Disconnects and billing** — Codex decides whether to retry both WebSocket and HTTP requests. A disconnect alone never causes Relay to replay a request or switch endpoints. While Codex is reconnecting, wait before sending another message. A native retry may regenerate an unfinished reply and lose partial text. If the provider processed the original request, both attempts may be billed.
 
 ## Automatic switching
 
@@ -148,7 +150,7 @@ To use more of your subscription quota before switching, open **Reserves and ale
 <summary>What if a quota reading is stale, a reply has started, or no fallback key is available?</summary>
 
 - **Stale reading.** In Automatic mode with a reserve enabled and a usable fallback key, the next inference request waits up to 10 seconds for a quota refresh. Relay routes the request as soon as it confirms the quota. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
-- **Reply already underway.** Relay reads quota from official response headers and streaming events. It forwards that same request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. It does not switch providers or resend a reply that has already started streaming.
+- **Reply already underway.** Relay reads quota from official response headers and streaming events. It switches the current request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. Once output starts, Relay never initiates failover or replay. If Codex retries a dropped connection, current quota and endpoint settings apply to the new request.
 - **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
 - **No usable key.** Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
 - **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
@@ -328,8 +330,6 @@ Requests marked `composer_predictions` go only to OpenAI, even in Fixed endpoint
 <summary>What if the fallback returns HTTP 429 or the connection drops?</summary>
 
 Codex handles ordinary rate limits with its own retry policy. In Automatic mode, Relay tries the next authorized endpoint for exhausted balance or quota only if the provider explicitly reports exhaustion and the response shows no output or sign of billing. Fixed endpoint mode does not switch automatically.
-
-[Codex manages HTTP retries](https://developers.openai.com/codex/config-reference). If an Automatic WebSocket request breaks after submission, check the [billing guidance](#websocket-and-http).
 
 - **Ordinary errors.** Relay preserves the original status, error code, and retry hints where possible for rate limits, server failures, and context length limits. If the connection drops before response headers arrive, the gateway returns HTTP 502. If it drops mid-stream, the client receives an interrupted stream.
 - **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. A compaction 404 that reports a permissions issue or a missing input file goes back to Codex without a second submission. Fixed endpoint mode stays with the selected endpoint.

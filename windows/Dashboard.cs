@@ -491,7 +491,6 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="ws"?"WebSocket":a.kind=="wsError"?"WebSocket 请求失败":
-        a.kind=="uncertain"?"响应中断，可能已计费，未重试":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="model"?"指定模型不可用，请检查配置或切换模型":
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
