@@ -15,6 +15,16 @@ export function fixtureEnv(dir) {
   return env
 }
 
+// A fast handshake lets Codex prewarm the socket before the first turn.
+// Complete that request without consuming a scripted answer or tool call.
+export function prewarm(peer,body) {
+  if(body.generate!==false)return false
+  // Some models include their base instructions during warmup.
+  assert.ok(body.input.every(item=>item.role==='developer' || item.role==='system'))
+  peer.send(JSON.stringify({type:'response.completed',response:{id:'resp_warm',status:'completed',output:[]}}))
+  return true
+}
+
 // The fixture has no ChatGPT login. Emulate only the desktop envelope on
 // both the WebSocket handshake and the HTTP requests that follow it.
 export function emulateDesktop(server) {

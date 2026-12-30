@@ -146,6 +146,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   const [official,north]=catalog.routes.keys()
   const quota=new Quota(()=>now)
   quota.identify('acct')
+  quota.configure({fiveHour:5})
   const server=createRelay({prefix,quota,settings:()=>cfg,connect:req=>{
     attempts++
     assert.ok(['https://north.test/v1/responses','https://chatgpt.com/backend-api/codex/responses'].includes(req.url))
@@ -174,7 +175,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
     send(client,slug,fields)
     return JSON.parse((await next)[0])
   }
-  assert.equal(await open(model),426)
+  assert.equal(await open(model),426,'missing quota cannot open an automatic socket')
   const first=await open(north)
   assert.equal(handshakes[0].authorization,'Bearer north-private')
   assert.equal(handshakes[0].cookie,undefined)
@@ -269,6 +270,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   const unpinned=once(pinned,'close')
   send(pinned,model)
   await unpinned
+  cfg.providers=[{...site,httpOnly:true}]
   assert.equal(await open(model),426)
   assert.equal(calls.length,5)
 })

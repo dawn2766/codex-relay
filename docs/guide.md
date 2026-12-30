@@ -120,12 +120,16 @@ Codex 发起连接且握手信息能识别模型时，以下规则适用于本�
 | --- | --- |
 | 官方模型，或「仅官方」和「保留模型」下的普通模型 | 优先使用官方 WebSocket |
 | 站点模型，或「固定站点」下的普通模型 | 优先使用所选站点的 WebSocket。取消勾选「本站优先使用 WebSocket」或关联的 Codex 服务商明确设置 `supports_websockets = false` 时使用 HTTP |
-| 「自动选择」下的普通模型 | 使用 HTTP 流式请求，保留完整上下文，便于检查额度、保护预留值和切换站点 |
+| 「自动选择」下的普通模型 | 先按订阅额度、预留值和站点顺序选定来源，再优先使用 WebSocket。首选站点只支持 HTTP 时，仍使用该站 |
 | 上下文压缩 | 使用 HTTP，遵循当前模型的来源选择 |
 
-[WebSocket 续传](https://developers.openai.com/api/docs/guides/websocket-mode/)可以只发送新增内容和上一条回复的 ID，减少多轮对话和工具调用的重复上传。首字时间与断流情况也受站点实现和网络影响。Codex 连接本机入口，助手用对应凭据连接上游，每次发送前都核对模型和站点。换模型时会断开不匹配的连接，由 Codex 带上历史重新连接。
+[WebSocket 续传](https://developers.openai.com/api/docs/guides/websocket-mode/)只需发送新增内容和上一条回复的 ID，能减少多轮对话和工具调用的重复上传。首字时间和断流情况也受站点实现与网络影响。
 
-若握手失败，Relay 返回 426，让 Codex 通过 HTTP 向同一来源发送请求。当前转发进程会为握手失败的第三方站点暂停尝试 60 秒。已进入 HTTP 模式的会话可能继续使用 HTTP，之后可用目标模型新建对话再试。请求已发出后，Relay 不会因断流自行重发。如果站点握手成功却不兼容 Responses 协议，请关闭该站的 WebSocket 选项。
+**自动切站**　每次发送前都重新检查路由，包括提交工具结果时。额度信息不足时沿用原有的等待和预留规则。切换模式或额度变化不会打断正在生成的回复。下一次请求若需换站，Relay 会在发送前关闭旧连接，由 Codex 带完整历史重连。界面可能短暂显示正在重连。旧站的回复 ID 不会传给新站，依赖原站文件 ID 的输入也不能自动转站。不同站点的提示缓存可能需要重新建立。
+
+**回退 HTTP**　握手失败或握手时无法判断模型，Relay 返回 426，让 Codex 改用 HTTP，按相同的规则选站。当前转发进程会为握手失败的第三方站点暂停尝试 WebSocket 60 秒。已有对话可能继续使用 HTTP，新对话可重新尝试 WebSocket。若站点握手成功却不兼容 Responses 消息，请关闭该站的 WebSocket 选项。
+
+**避免重复计费**　自动模式的 WebSocket 请求已提交后，只有上游明确拒绝且没有输出、工具调用或计费用量等迹象，才会触发自动切站。若中途断流、结果不明，Relay 会向 Codex 返回终止错误。「最近推理」显示「响应中断，可能已计费，未重试」时，请先查看上游用量再决定是否重试。Relay 无法确认上游实际扣费，也无法阻止客户端在本机连接丢失后自行重试。
 
 ## 自动切换规则
 
@@ -325,7 +329,7 @@ Relay 只切换可识别的 **Windows 版 Codex 本地对话推理和上下文�
 
 普通限流由 Codex 按自身策略重试。自动模式下，如果站点明确表示余额或额度已耗尽，且响应中没有输出或计费迹象，Relay 才会尝试下一个已授权站点。固定站点不会自动换站。
 
-先留在原对话，等待 [Codex 自行重试](https://developers.openai.com/codex/config-reference)。Relay 不在同一站额外重发，也不设置重试次数。
+HTTP 请求由 [Codex 管理重试](https://developers.openai.com/codex/config-reference)。自动模式的 WebSocket 请求若在提交后意外中断，请按[计费提示](#websocket-与-http)核对用量。
 
 - **普通错误**　限流、服务器故障、上下文超限等尽量保留原有状态、错误码和重试提示。响应头前断线时，网关返回 HTTP 502。传输中途断线时，客户端会收到流中断。
 - **自动换站**　仅在确定请求尚未发出，或站点明确拒绝密钥、余额不足、不支持原模型或压缩接口等情况下，才按顺序尝试下一站。若上下文压缩接口返回 404 并明确说明权限不足或输入文件不存在，Relay 会把错误交给 Codex，保留原站。固定模式始终保留原站。
@@ -408,6 +412,7 @@ npm.cmd run test:client
 
 - [额度判断](../src/quota.mjs) 合并 [Codex App Server](https://developers.openai.com/codex/app-server/) 的账号用量和官方响应中的实时读数。
 - [模型列表](../src/catalog.mjs) 在原有选项后追加指定官方和站点的模型。[客户端测试](../tests/codex-models.mjs)验证同名模型、对话内切换、默认模型和列表刷新。
+- [自动模式测试](../tests/codex-auto.mjs)验证 WebSocket 连续切站、额度恢复、HTTP 回退、跨站历史和中断后的提交次数。[实测记录](transport-check.md)列出了官方订阅的缓存用量和首字时间。
 - [请求路由](../src/relay.mjs)、[传输](../src/transport.mjs) 与 [站点状态](../src/availability.mjs) 负责请求隔离、流式输出和故障恢复。
 - [本机入口](../windows/Entry.cs)、[启动助手](../windows/Follow.cs)、[托盘](../windows/Host.cs) 与 [安装器](../windows/Deployment.cs) 负责关联启停、配置归属检查和恢复。
 - [应用内更新](../windows/Updates.cs) 读取 `dawn2766/codex-relay` 标为 Latest 的正式发布。使用 `v主版本.次版本.修订号` 标签，上传 `CodexRelay-Setup-x64.exe` 并确认 GitHub 返回 SHA-256 后再发布。另附的 `.sha256` 文件供手动校验。

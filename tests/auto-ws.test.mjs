@@ -1,0 +1,277 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {once} from 'node:events'
+import {Readable} from 'node:stream'
+import {WebSocket,WebSocketServer} from 'ws'
+import {createRelay} from '../src/relay.mjs'
+import {Quota} from '../src/quota.mjs'
+
+const prefix='/12345678123456781234567812345678/codex',account='account',model='gpt-6'
+const user={type:'response.create',model,prompt_cache_key:'thread',input:'input'}
+const limit={type:'error',status:429,error:{code:'usage_limit_reached',resets_in_seconds:900}}
+const done={type:'response.completed',response:{id:'resp_1'}}
+const remoteInput=[{type:'message',content:[{type:'input_file',file_id:'file_remote'}]}]
+const send=(socket,event)=>socket.send(JSON.stringify(event))
+const receive=async socket=>JSON.parse((await once(socket,'message'))[0])
+
+// A real local WS pair lets us count messages on both sides of the bridge.
+// No credentials, timers or network requests outside the fixture.
+async function fixture(t) {
+  const upstream=new WebSocketServer({host:'127.0.0.1',port:0})
+  await once(upstream,'listening')
+  let now=1000
+  const quota=new Quota(()=>now)
+  quota.configure({fiveHour:5,week:2})
+  const cfg={mode:'auto',login:'chatgpt',providers:['north','south'].map(id=>({
+    id,baseUrl:'https://'+id+'.test',key:'fixture-'+id}))}
+  const f={cfg,quota,peers:[],calls:[],reports:[],headers:{},auth:true,
+    advance:seconds=>{now+=seconds},
+    balance:(used,week=15)=>quota.update({accountId:account,ordinaryUsageAllowed:true,rateLimits:{limitId:'codex',
+      primary:{windowDurationMins:300,usedPercent:used,resetsAt:now+1800},
+      secondary:{windowDurationMins:10080,usedPercent:week,resetsAt:now+86400}}})}
+  f.balance(10)
+  upstream.on('connection',peer=>{
+    peer.on('error',()=>{})
+    peer.on('message',bytes=>f.calls.push(JSON.parse(bytes)))
+    f.peers.push(peer)
+  })
+  const server=createRelay({prefix,quota,settings:()=>cfg,send:req=>f.http(req),
+    report:(site,kind)=>f.reports.push([site,kind]),
+    active:(...args)=>f.prepare?.(...args),authorize:async()=>f.auth,
+    connect:async({url,headers,allowed})=>{
+      assert.ok(allowed())
+      f.target=new URL(url).hostname
+      f.request=headers
+      const peer=new WebSocket('ws://127.0.0.1:'+upstream.address().port)
+      await once(peer,'open')
+      return {peer,headers:f.headers}
+    }})
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  t.after(()=>{server.closeTunnels();server.close();upstream.close()})
+  f.url='http://127.0.0.1:'+server.address().port+prefix+'/responses'
+  f.open=()=>new Promise((resolve,reject)=>{
+    const client=new WebSocket('ws://127.0.0.1:'+server.address().port+prefix+'/responses',{headers:{
+      originator:'Codex Desktop',authorization:'Bearer subscription-key','chatgpt-account-id':account,
+      'x-codex-turn-metadata':JSON.stringify({model})}})
+    client.on('error',reject)
+    client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
+    client.once('open',()=>{f.peer=f.peers.at(-1);resolve(client)})
+  })
+  f.submit=async(client,body=user)=>{
+    const received=once(f.peer,'message')
+    send(client,body)
+    await received
+  }
+  return f
+}
+
+test('automatic handshake protects both reserves, waits for fresh usage and respects site order',async t=>{
+  const f=await fixture(t)
+  f.advance(181)
+  assert.equal(await f.open(),426)
+  f.prepare=(_account,automatic)=>{assert.ok(automatic);f.balance(10,98)}
+  f.auth=false
+  assert.equal(await f.open(),426)
+  f.auth=true
+  f.cfg.providers[0].httpOnly=true
+  assert.equal(await f.open(),426)
+  assert.equal(f.peers.length,0)
+  f.cfg.providers[0].httpOnly=false
+  const ws=await f.open()
+  assert.equal(f.target,'north.test')
+  assert.equal(f.request.authorization,'Bearer fixture-north')
+  assert.equal(f.request['chatgpt-account-id'],undefined)
+  f.cfg.providers.reverse()
+  const closed=once(ws,'close')
+  send(ws,user)
+  await closed
+  assert.equal(f.calls.length,0)
+  const next=await f.open()
+  assert.equal(f.target,'south.test')
+  f.auth=false
+  const revoked=once(next,'close')
+  send(next,user)
+  await revoked
+  assert.equal(f.calls.length,0)
+})
+
+test('automatic strict reserve without a valid independent key never opens a paid or official socket',async t=>{
+  const f=await fixture(t)
+  f.balance(95)
+  f.cfg.providers[0].key='subscription-key'
+  f.cfg.providers[1].disabled=true
+  f.cfg.strictReserve=true
+  assert.equal(await f.open(),426)
+  assert.equal(f.peers.length,0)
+  f.cfg.strictReserve=false
+  const ws=await f.open()
+  assert.equal(f.target,'chatgpt.com')
+  await f.submit(ws)
+  assert.equal(f.calls.length,1)
+})
+
+test('a parallel quota change between handshake and dispatch blocks the old route in both directions',async t=>{
+  const f=await fixture(t)
+  const first=await f.open()
+  assert.equal(f.target,'chatgpt.com')
+  f.prepare=()=>f.balance(97)
+  const stopped=once(first,'close')
+  send(first,user)
+  await stopped
+  f.prepare=null
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  f.advance(65)
+  f.balance(10)
+  const closed=once(next,'close')
+  send(next,user)
+  await closed
+  assert.equal(f.calls.length,0)
+})
+
+test('remote IDs may stay on OpenAI but are never automatically handed to a paid site',async t=>{
+  const f=await fixture(t)
+  const first=await f.open()
+  await f.submit(first,{...user,input:remoteInput})
+  send(f.peer,done)
+  await receive(first)
+  await f.submit(first,{...user,previous_response_id:'resp_1'})
+  send(f.peer,limit)
+  assert.deepEqual(await receive(first),limit)
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  send(next,{...user,input:remoteInput})
+  assert.equal((await receive(next)).status,400)
+  assert.deepEqual(f.reports.at(-1),['north','context'])
+  assert.equal(f.calls.length,2)
+})
+
+test('a valid previous ID cannot bridge a different cache key or thread',async t=>{
+  const f=await fixture(t)
+  for(const patch of [{prompt_cache_key:'other'},{client_metadata:{thread_id:'other'}},
+    {client_metadata:{'x-codex-turn-metadata':JSON.stringify({thread_id:'other'})}}]){
+    const first=await f.open()
+    await f.submit(first,user)
+    send(f.peer,done)
+    await receive(first)
+    const closed=once(first,'close')
+    send(first,{...user,...patch,previous_response_id:'resp_1'})
+    await closed
+  }
+  assert.equal(f.calls.length,3)
+})
+
+test('changing mode during automatic output finishes that response and reroutes only the next request',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  const ws=await f.open()
+  await f.submit(ws)
+  const delta={type:'response.output_text.delta',delta:'first'}
+  send(f.peer,delta)
+  assert.deepEqual(await receive(ws),delta)
+  f.cfg.mode='south'
+  send(f.peer,done)
+  assert.deepEqual(await receive(ws),done)
+  const closed=once(ws,'close')
+  send(ws,{...user,previous_response_id:'resp_1'})
+  await closed
+  assert.equal(f.calls.length,1)
+  const next=await f.open()
+  assert.equal(f.target,'south.test')
+  await f.submit(next)
+  assert.deepEqual(f.calls,[user,user])
+})
+
+test('only an explicit refusal before output can cause automatic failover',async t=>{
+  const f=await fixture(t)
+  const ws=await f.open()
+  await f.submit(ws)
+  const generic={type:'error',status:429,error:{code:'rate_limit_exceeded'}}
+  send(f.peer,generic)
+  assert.deepEqual(await receive(ws),generic)
+  assert.equal(f.quota.decision(account,model),null)
+  await f.submit(ws)
+  const closed=once(ws,'close')
+  send(f.peer,{...limit,headers:{'x-codex-active-limit':'special'}})
+  await closed
+  assert.equal(f.quota.decision(account,'gpt-other'),null)
+  assert.equal(f.quota.decision(account,model).scoped,true)
+  const paid=await f.open()
+  assert.equal(f.target,'north.test')
+  await f.submit(paid)
+  const switched=once(paid,'close')
+  send(f.peer,{type:'response.failed',response:{error:{code:'insufficient_quota'}}})
+  await switched
+  const last=await f.open()
+  assert.equal(f.target,'south.test')
+  await f.submit(last)
+  send(f.peer,{type:'error',status:401,error:{message:'fixture-south'}})
+  const result=await receive(last)
+  assert.equal(result.status,403)
+  assert.ok(!JSON.stringify(result).includes('fixture-south'))
+  assert.equal(f.calls.length,4)
+})
+
+for(const [label,opening] of Object.entries({
+  text:{type:'response.output_text.delta',delta:'part'},
+  tool:{type:'response.output_item.added',item:{type:'function_call'}},
+  usage:{type:'response.in_progress',response:{usage:{input_tokens_details:{cache_write_tokens:1}}}},
+  unknown:{type:'new_vendor_event'}
+}))test('no automatic replay after '+label,async t=>{
+  const f=await fixture(t)
+  const ws=await f.open()
+  await f.submit(ws)
+  send(f.peer,opening)
+  assert.deepEqual(await receive(ws),opening)
+  send(f.peer,limit)
+  const response=await receive(ws)
+  assert.equal(response.status,400)
+  assert.equal(response.error.code,'codex_relay_error')
+  assert.equal(f.reports.at(-1)[1],'uncertain')
+  assert.ok(f.quota.decision(account,model))
+  assert.equal(f.calls.length,1)
+})
+
+test('a paid response with cached token usage cannot advance to a second provider',async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  await f.submit(ws)
+  send(f.peer,{...limit,response:{usage:{input_tokens_details:{cached_tokens:1}}}})
+  assert.equal((await receive(ws)).status,400)
+  assert.equal(f.reports.at(-1)[1],'uncertain')
+  const again=await f.open()
+  assert.equal(f.target,'north.test')
+  again.close()
+})
+
+test('a prewarmed WebSocket turn state cannot follow a tool result to a different HTTP provider',async t=>{
+  const f=await fixture(t)
+  const state='x-codex-turn-state',meta='x-codex-turn-metadata'
+  const turn=JSON.stringify({model,thread_id:'session',turn_id:'turn'})
+  f.headers={[state]:'upstream-private'}
+  const ws=await f.open()
+  await f.submit(ws,{...user,generate:false,input:[]})
+  send(f.peer,{type:'response.completed',response:{id:'resp_warm',output:[]}})
+  await receive(ws)
+  assert.equal(f.reports.length,0)
+  await f.submit(ws,{...user,client_metadata:{[meta]:turn}})
+  send(f.peer,done)
+  await receive(ws)
+  f.balance(96)
+  f.cfg.providers[0].httpOnly=true
+  const requests=[]
+  f.http=req=>{
+    requests.push(req)
+    return {status:200,headers:{[state]:'new-state'},stream:Readable.from(['{}'])}
+  }
+  for(let i=0;i<2;i++) {
+    const result=await fetch(f.url,{method:'POST',headers:{originator:'Codex Desktop',authorization:'Bearer fixture',
+      'chatgpt-account-id':account,[state]:'upstream-private',[meta]:turn},
+      body:JSON.stringify({model,input:[{type:'function_call_output',call_id:'call',output:'result'}]})})
+    assert.equal(result.status,200)
+    await result.text()
+  }
+  assert.deepEqual(requests.map(req=>req.headers[state]),[undefined,'new-state'])
+  assert.ok(requests.every(req=>req.url==='https://north.test/responses'))
+})

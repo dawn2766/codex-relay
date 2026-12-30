@@ -1,6 +1,6 @@
 import {createRequire} from 'node:module'
 import {existsSync} from 'node:fs'
-import {MAX_BODY,classify,parseJSON,relayBody} from './protocol.mjs'
+import {MAX_BODY,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent} from './protocol.mjs'
 import {limitError} from './quota.mjs'
 
 // The installer carries the pinned JS implementation. HTTP-only sessions
@@ -43,7 +43,7 @@ export function connectWebSocket({url,headers,allowed,signal},agent) {
 // Close before forwarding a mismatched frame so Codex can reconnect with
 // its full history. Relay itself never resends an inference.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
-  observe,report,active,connections,idleMs}) {
+  observe,report,active,connections,idleMs,refused}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
@@ -51,10 +51,25 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(typeof headers[key]==='string')lines.push(key+': '+headers[key])
   })
   socket.once('close',()=>peer.terminate())
-  peer.once('close',()=>socket.destroy())
   server.handleUpgrade(req,socket,head,client=>{
     const stop=()=>{client.terminate();peer.terminate()}
-    let busy=false,checking=false,draining=false,paused=false,lastId,timer
+    let busy=false,checking=false,draining=false,paused=false,last,timer
+    let sent=false,closing=false,portable,opening,cacheKey,thread
+    // Codex can retry a bare disconnect even after text has been displayed.
+    // Finish an ambiguous submission with an explicit non-retryable error.
+    function fail(kind,message) {
+      if(closing || client.readyState!==WebSocket.OPEN)return
+      closing=true
+      report(kind,0)
+      client.send(JSON.stringify({type:'error',status:400,error:{type:'invalid_request_error',
+        code:'codex_relay_error',message:'CodexRelay: '+message}}),stop)
+    }
+    function interrupted() {
+      if(closing)return
+      if(refused && sent)return fail('uncertain','Upstream interrupted after submission. This request may have been billed. Check before retrying.')
+      if(!busy && client.readyState===WebSocket.OPEN)return client.close()
+      stop()
+    }
     connections.set(socket,drain=>{
       if(!busy)stop()
       else if(drain)draining=true
@@ -72,7 +87,8 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     },25000)
     ping.unref()
     client.on('error',stop)
-    peer.on('error',stop)
+    peer.on('error',interrupted)
+    peer.once('close',interrupted)
     client.once('close',()=>{
       connections.delete(socket)
       clearInterval(ping)
@@ -81,51 +97,78 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     })
     resting()
     client.on('message',async (bytes,binary)=>{
-      if(checking || binary || draining || !allowed())return stop()
+      if(closing)return
+      if(checking || binary || draining)return stop()
       const body=parseJSON(bytes)
       if(body?.type==='response.cancel' && busy)return peer.send(bytes,{binary:false})
-      if(busy || body?.type!=='response.create' || body.model!==slug || classify(body)!=='inference' ||
-         (body.previous_response_id && body.previous_response_id!==lastId))return stop()
+      const meta=turnMetadata(body)
+      if(busy || body?.type!=='response.create' || body.model!==slug || classify(body,meta)!=='inference')return stop()
+      cacheKey=body.prompt_cache_key
+      thread=meta?.thread_id??body.client_metadata?.thread_id
+      if(body.previous_response_id && (body.previous_response_id!==last?.id ||
+        last.cacheKey!==cacheKey || last.thread!==thread))return stop()
       busy=checking=true
       clearTimeout(timer)
       client.pause()
       try {
-        active()
+        await active(body,meta)
+        if(!allowed() || client.readyState!==WebSocket.OPEN)return stop()
+        if(refused) {
+          portable=canReplay(body,last?.portable?last.id:undefined)
+          if(site && !portable)return fail('context','This input references remote data. Select the original provider.')
+          opening=true
+        }
         if(site && !await authorize())return stop()
         if(!allowed() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
         const payload=!site && slug===model?bytes:relayBody(body,bytes,model,!site)
-        report('ws',101)
+        if(body.generate!==false)report('ws',101)
+        sent=true
         peer.send(payload,{binary:false},err=>{
-          if(err)return stop()
+          if(err)return interrupted()
           checking=false
           client.resume()
         })
-      } catch {stop()}
+      } catch {interrupted()}
     })
     peer.on('message',(bytes,binary)=>{
-      if(client.readyState!==WebSocket.OPEN)return
+      if(closing || client.readyState!==WebSocket.OPEN)return
       // Forward deltas without JSON parsing. Only inspect protocol events
       // that change quota, history ownership or in-flight status.
-      if(bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
+      if(opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
          bytes.includes('response.failed') || bytes.includes('response.incomplete') || bytes.includes('"error"')) {
         const event=parseJSON(bytes)
+        const failure=event?.type==='response.failed' || event?.type==='error'
+        if(opening && (bytes.length>65536 || (failure?hasOutput(event):!openingEvent(event))))opening=false
         if(event?.type==='codex.rate_limits') {
           if(site)return
           observe(event)
         }
         if(busy && ['response.completed','response.failed','response.incomplete','error'].includes(event?.type)) {
-          lastId=event.type==='response.completed'?event.response?.id:undefined
-          if(event.type==='response.failed' || event.type==='error') {
+          last=event.type==='response.completed'?{id:event.response?.id,portable,cacheKey,thread}:undefined
+          if(failure) {
+            const error=event.response?.error??event.error
+            const status=Number(event.status??event.status_code??error?.status)||0
+            if(refused) {
+              if(refused(event,status,opening && portable && !draining))return stop()
+              if(!opening || status>=500 || status===408 || error?.type==='server_error' ||
+                error?.code==='server_error' || !error)return interrupted()
+            }
             report('wsError',0)
             // As with HTTP, a site's billing or key error must not affect
             // the ChatGPT login or signal that the subscription is empty.
-            if(site && (limitError(event) || [401,407].includes(event.status) ||
+            if(site && (limitError(event) || [401,407].includes(status) ||
               bytes.includes(site.key) || bytes.includes('invalid_api_key'))) {
               bytes=JSON.stringify({type:'error',status:403,error:{type:'invalid_request_error',
                 code:'provider_error',message:'Check the selected provider’s key and balance.'}})
               binary=false
+            } else if(refused && (event.type==='response.failed' || !status)) {
+              // Unknown response.failed events are retried as disconnects.
+              // Preserve the rejection details in a terminal client error.
+              bytes=JSON.stringify({type:'error',status:status||400,error})
+              binary=false
             }
           }
+          sent=opening=false
           if(draining)return client.send(bytes,{binary},stop)
           resting()
         }

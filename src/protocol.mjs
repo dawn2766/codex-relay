@@ -75,11 +75,15 @@ export function switchableTurn(headers,upgrade=false,codexIm=false) {
   return turn && typeof turn==='object' ? turn : {}
 }
 
-export function classify(body) {
+export function turnMetadata(body) {
+  const turn=body?.client_metadata?.['x-codex-turn-metadata']
+  return typeof turn==='string'?parseJSON(turn):turn
+}
+
+export function classify(body,turn=turnMetadata(body)) {
   const meta=body?.client_metadata
-  const turn=meta?.['x-codex-turn-metadata']
   if (auxiliary.test(body?.model) || auxiliaryLabel(meta?.originator) || auxiliaryLabel(meta?.source) ||
-    auxiliaryTurn(meta) || auxiliaryTurn(typeof turn==='string'?parseJSON(turn):turn) || body?.audio ||
+    auxiliaryTurn(meta) || auxiliaryTurn(turn) || body?.audio ||
     body?.modalities && (!Array.isArray(body.modalities) || body.modalities.includes('audio'))) return 'auxiliary'
   return isAlias(body?.model) || typeof body?.model==='string' && body.model.length<=160 && /^(?:gpt-[0-9]|o[0-9]|codex-)/i.test(body.model)
     ? 'inference':'unknown'
@@ -116,8 +120,8 @@ const usesUpload=parts=>Array.isArray(parts) && parts.some(part=>
 
 // Only automatic failover needs portable input. A pinned provider can resolve
 // its own IDs. Inspect protocol fields, never text, schemas or JSON examples.
-export function canReplay(body) {
-  if(body.previous_response_id || body.conversation || body.prompt)return false
+export function canReplay(body,portablePreviousId) {
+  if((body.previous_response_id && body.previous_response_id!==portablePreviousId) || body.conversation || body.prompt)return false
   const {input}=body
   if(typeof input==='string')return true
   if(!Array.isArray(input))return false
@@ -217,7 +221,13 @@ function hasResult(value) {
     cacheUsed(usage?.input_tokens_details) || cacheUsed(usage?.prompt_tokens_details)
 }
 export function hasOutput(value) {
-  return hasResult(value) || hasResult(value?.response)
+  return hasResult(value) || hasResult(value?.response) || hasResult(value?.error) || hasResult(value?.response?.error)
+}
+
+// An unrecognized event can represent model output, a tool or a charge.
+export function openingEvent(event) {
+  return ['response.created','response.in_progress','response.queued','response.metadata',
+    'response.model_info','codex.rate_limits','ping'].includes(event?.type) && !hasOutput(event)
 }
 
 // Discard oversized frames from this observer only.

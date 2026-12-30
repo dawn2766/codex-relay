@@ -6,17 +6,19 @@ import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses} from './responses-ws.mjs'
 import {readBody,decode,parseJSON,isAlias,officialHeaders,relayHeaders,relayBody,
-  publicHeaders,hasOutput,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
+  publicHeaders,hasOutput,openingEvent,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
 
 const OFFICIAL='https://chatgpt.com/backend-api/codex'
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
 const TURN_STATE='x-codex-turn-state'
+const turnKey=(account,meta,headers)=>meta?.turn_id && JSON.stringify([account,meta.thread_id??headers['thread-id'],meta.turn_id])
 // A new key can represent a different upstream account. Never keep the raw
 // key in turn history or use this local identifier as a prompt cache key.
 const siteBinding=site=>site.id+'@'+site.baseUrl+'#'+hash('sha256',site.key)
 const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
+const independent=(site,token)=>!site.disabled && site.key && site.key!==token
 const localError=(res,status,message)=>{
   if(res.destroyed)return
   if(res.headersSent){res.destroy();return}
@@ -81,8 +83,7 @@ async function officialOpening(remote,observe) {
     if(!open)return false
     // Examine the remainder of the same chunk before acting on a refusal.
     // A mixed chunk containing output or usage must never be replayed.
-    if(!event || hasOutput(event) || (!refusal && !['response.created','response.in_progress',
-      'response.queued','response.metadata','response.model_info','codex.rate_limits','ping'].includes(event.type))) {
+    if(refusal?hasOutput(event):!openingEvent(event)) {
       denied=false
       open=false
     } else if(refusal)denied=true
@@ -111,13 +112,15 @@ async function officialOpening(remote,observe) {
 // rate-limit and server errors belong to the client, including its retries.
 function rejection(status,json,compact,bytes) {
   if(hasOutput(json))return 0
-  const e=json?.error??json
-  if(status===401)return 60
+  const e=json?.response?.error??json?.error??json
   const code=e?.code??e?.type
-  if([402,429].includes(status) && ['insufficient_quota','billing_hard_limit_reached','quota_exhausted',
+  // Responses WebSocket failures may carry only the structured error code.
+  if(status===401 || (!status && code==='invalid_api_key'))return 60
+  if((!status || [402,429].includes(status)) && ['insufficient_quota','billing_hard_limit_reached','quota_exhausted',
     'usage_limit_reached','usage_limit_exceeded'].includes(code))return 60
-  if([400,404,422].includes(status)) {
-    if(['model_not_found','unsupported_model','model_not_supported'].includes(code))return 300
+  const modelError=[400,404,422].includes(status)
+  if((!status || modelError) && ['model_not_found','unsupported_model','model_not_supported'].includes(code))return 300
+  if(modelError) {
     if(!code && /^(?:(?:the )?model (?:['"\x60]?[\w.-]+['"\x60]? )?(?:is not supported|not found|does not exist)\b|模型不存在)/i.test(e?.message??''))return 300
   }
   if(!compact || ![404,405,501].includes(status))return 0
@@ -136,9 +139,39 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   let host=''
   const catalog=new ModelCatalog()
 
+  function autoRoute(cfg,account,model,hasSite) {
+    if(!cfg.strictReserve && !hasSite)return 'official'
+    if(!quota.canRoute(account,model))return 'pending'
+    if(!quota.decision(account,model))return 'official'
+    return hasSite?'paid':'reserve'
+  }
+  function readySites(selected,model,path) {
+    const paused=availability.paused(model,path)
+    if(!paused.length)return selected
+    const ready=selected.filter(s=>!paused.some(p=>p.id===s.id))
+    return ready.length?ready:selected
+  }
+  function quotaRefusal(data,account,model,activeLimit) {
+    const until=limitError(data,quota.now())
+    if(!until)return false
+    quota.denied(account,until,model,activeLimit)
+    changed()
+    return true
+  }
+
   // Codex echoes the first state of a turn even when we change destinations
   // mid-turn. Only in that case use the new destination's own first state.
   const turns=new Map()
+  function remember(turn,site,state) {
+    if(!turn || !state)return
+    let current=turns.get(turn)
+    if(!current) {
+      if(turns.size>=MAX_RECENT_TURNS)turns.delete(turns.keys().next().value)
+      current=new Map()
+      turns.set(turn,current)
+    }
+    if(!current.has(site))current.set(site,state)
+  }
   async function sendTurn(turn,site,request) {
     if(!turn)return send(request)
     const states=turns.get(turn)
@@ -148,15 +181,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       else delete request.headers[TURN_STATE]
     }
     const remote=await send(request)
-    const state=remote.headers[TURN_STATE]
-    if(!state || remote.status!==200)return remote
-    let current=turns.get(turn)
-    if(!current) {
-      if(turns.size>=MAX_RECENT_TURNS)turns.delete(turns.keys().next().value)
-      current=new Map()
-      turns.set(turn,current)
-    }
-    if(!current.has(site))current.set(site,state)
+    if(remote.status===200)remember(turn,site,remote.headers[TURN_STATE])
     return remote
   }
 
@@ -176,13 +201,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     quota.observeHeaders(account,model,headers)
     report('official','http',status)
     if(![200,402,403,429].includes(status))return false
-    const refused=data=>{
-      const until=limitError(data,quota.now())
-      if(!until)return false
-      quota.denied(account,until,model,headers['x-codex-active-limit'])
-      changed()
-      return true
-    }
+    const refused=data=>quotaRefusal(data,account,model,headers['x-codex-active-limit'])
     if(!isSSE(headers)) {
       if(!canSwitch)return false
       const data=parseJSON(await smallReply(remote))
@@ -215,7 +234,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
     const meta=modelRequest && switchableTurn(headers,false,cfg.codexIm)
-    const turn=meta?.turn_id && JSON.stringify([account,meta.thread_id ?? headers['thread-id'],meta.turn_id])
+    const turn=turnKey(account,meta,headers)
     // A transient TOML edit disables paid routing. Never silently redirect
     // a pinned turn to the subscription while settings are unreadable.
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
@@ -241,8 +260,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return forward(res,remote,true)
     }
     const routes=catalog.routes
-    const independent=p=>p.key && p.key!==headers.authorization.slice(7)
-    const eligible=p=>independent(p) && (mode==='auto' || p.id===mode)
+    const token=headers.authorization.slice(7)
+    const eligible=p=>independent(p,token) && (mode==='auto' || p.id===mode)
     let selected=mode==='official'?[]:providers.filter(eligible)
     const direct=mode==='official' || (mode==='auto' && !strictReserve && !selected.length)
     async function directOfficial(payload,alias,model) {
@@ -281,7 +300,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     let {model}=body
     if(alias) {
       const route=routes.get(alias)
-      if(!route || (route.site && !independent(route.site))) {
+      if(!route || (route.site && !independent(route.site,token))) {
         report('local','model',0)
         return localError(res,400,'This model is unavailable. Check Relay settings or select another model in Codex.')
       }
@@ -295,12 +314,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const current=settings()
     if(!canUseOfficial(current))return disconnected(res)
     if(current.mode!==mode)return changedRoute(res)
-    if(auto && !quota.canRoute(account,model)) {
+    const target=auto && autoRoute(current,account,model,selected.length)
+    if(target==='pending') {
       report('local','pending',0)
       return localError(res,503,'Waiting for current subscription limits. No inference was sent.')
     }
     let refusal
-    if(auto && !quota.decision(account,model)) {
+    if(target==='official') {
       // A parallel response may reach the reserve during DNS/TLS setup.
       const remote=await official(raw,()=>{
         const s=settings()
@@ -337,11 +357,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   // Every attempt uses the same native payload with its own site authorization.
   async function paid(res,{account,mode,auto,selected,turn,model,path,signal,im,headers,body,alias}) {
     const compact=path==='/responses/compact'
-    if(auto) {
-      const paused=availability.paused(model,path)
-      const ready=selected.filter(s=>!paused.some(p=>p.id===s.id))
-      if(ready.length)selected=ready
-    }
+    if(auto)selected=readySites(selected,model,path)
     for(const [index,site] of selected.entries()) {
       if(signal.aborted)return
       const allowed=()=>{
@@ -419,36 +435,69 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   server.closeIdleModels=()=>{for(const close of connections.values())close(false)}
 
   async function upgradeModel(req,socket,head,reject) {
-    const source=req.headers,account=source['chatgpt-account-id'],cfg=settings()
-    const slug=switchableTurn(source,false,cfg.codexIm)?.model
+    const source=req.headers,account=source['chatgpt-account-id']
+    let cfg=settings()
+    const meta=switchableTurn(source,false,cfg.codexIm)
+    const slug=meta?.model
     if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg))
       return reject(426)
     catalog.sync(cfg)
     const alias=isAlias(slug)?slug:undefined
-    // Only a single destination can own an incremental conversation.
-    // Ordinary auto turns must retain full HTTP input, even when the
-    // current quota would always choose the same site.
-    if(classify({model:slug})!=='inference' || (!alias && cfg.mode==='auto'))return reject(426)
+    if(classify({model:slug})!=='inference')return reject(426)
     const route=alias && catalog.routes.get(slug)
     if(alias && !route)return reject(426)
-    const model=route?.model??slug
-    const site=alias?route.site:cfg.providers.find(p=>p.id===cfg.mode)
-    if(!alias && !site && cfg.mode!=='official')return reject(426)
+    const model=route?.model??slug,token=source.authorization.slice(7)
+    const mode=cfg.mode,auto=!alias && mode==='auto',path='/responses'
+    const backups=s=>s.providers.filter(p=>independent(p,token))
+    // null selects the subscription, undefined defers to HTTP for the
+    // existing pending/reserve response. Never skip an HTTP-only site.
+    function destination(s) {
+      if(alias)return route.site??null
+      if(s.mode!==mode)return
+      if(!auto)return s.mode==='official'?null:s.providers.find(p=>p.id===s.mode)
+      const sites=backups(s)
+      switch(autoRoute(s,account,model,sites.length)) {
+        case 'official':return null
+        case 'paid':return readySites(sites,model,path)[0]
+      }
+    }
+    const prepare=(body,first)=>{
+      if(body && body.generate!==false && handshakeState) {
+        // A prewarmed socket can lack a turn ID until generation starts.
+        // Scope any state Codex later echoes over HTTP to its owner.
+        remember(turnKey(account,first?.turn_id?first:meta,source),site?siteBinding(site):OFFICIAL,handshakeState)
+        handshakeState=null
+      }
+      const s=auto?settings():cfg
+      return active(account,auto && s.mode==='auto' && (s.strictReserve || s.providers.some(p=>independent(p,token))),model,path)
+    }
+    let handshakeState
+    if(auto) {
+      await prepare()
+      cfg=settings()
+      if(cfg.mode!=='auto' || socket.destroyed)return reject(426)
+    }
+    const site=destination(cfg)
+    if(site===undefined)return reject(426)
     if(site && retrySocket.get(site)>quota.now())return reject(426)
     const allowed=()=>{
       const s=settings()
       if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
          (source.originator==='codex-im' && !s.codexIm))return false
-      if(!site)return alias?s.officialModels?.includes(model):s.mode==='official'
-      return (alias || s.mode===site.id) && site.key && site.key!==source.authorization.slice(7) && s.providers.some(p=>
-        !p.disabled && !p.httpOnly && p.id===site.id && p.key===site.key &&
-        p.baseUrl===site.baseUrl && (!alias || p.models?.includes(model)))
+      if(!site)return alias?s.officialModels?.includes(model):destination(s)===null
+      const p=alias?s.providers.find(p=>p.id===site.id):destination(s)
+      return p && p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key &&
+        independent(p,token) && !p.httpOnly && (!alias || p.models?.includes(model))
     }
     if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
     const headers=site?relayHeaders(source,cfg.providers,alias,model):officialHeaders(source,alias,model)
     if(site)headers.authorization='Bearer '+site.key
-    // The previous HTTP connection can belong to a different provider.
-    delete headers[TURN_STATE]
+    // Only carry a routing hint back to a known binding of this turn.
+    if(headers[TURN_STATE]) {
+      const saved=turns.get(turnKey(account,meta,source))?.get(site?siteBinding(site):OFFICIAL)
+      if(saved)headers[TURN_STATE]=saved
+      else delete headers[TURN_STATE]
+    }
     const abort=new AbortController()
     socket.once('close',()=>abort.abort())
     let upstream
@@ -459,11 +508,34 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return reject(426)
     }
     if(!allowed()){upstream.peer.terminate();return reject(426)}
+    handshakeState=upstream.headers[TURN_STATE]
     catalog.hint(upstream.headers,!site)
     if(!site && quota.observeHeaders(account,model,upstream.headers))changed()
+
+    // Only Codex can rebuild a delta as a full request. On a confirmed,
+    // unbilled refusal, change the routing decision before asking it to
+    // reconnect. A route change alone never authorizes replay.
+    function refused(event,status,canMove) {
+      const s=settings()
+      if(s.external || s.unavailable || s.mode!=='auto' || signedOut(s))return false
+      if(!site) {
+        if(status && ![200,402,403,429].includes(status))return false
+        const meter=event.headers?.['x-codex-active-limit']??upstream.headers['x-codex-active-limit']
+        if(!quotaRefusal(event,account,model,meter))return false
+        report('official','quota',status||429)
+        return canMove && !!destination(s)
+      }
+      if(!canMove || !allowed() || readySites(backups(s),model,path).length<2)return false
+      const hold=rejection(status,event,false)
+      if(!hold)return false
+      availability.mark(site,model,path,hold)
+      report(site.id,'rejected',status)
+      const next=destination(s)
+      return next && next.id!==site.id
+    }
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
       idleMs:cfg.modelsOnly?20000:120000,
-      authorize:()=>authorize(account),active:()=>active(account,false,model,'/responses'),
+      authorize:()=>authorize(account),active:prepare,refused:auto?refused:null,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
       report:(kind,code)=>report(site?.id??'official',kind,code)})
   }

@@ -8,7 +8,7 @@ import {Readable} from 'node:stream'
 import {mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
-import {fixtureEnv} from './codex-client.mjs'
+import {fixtureEnv,prewarm} from './codex-client.mjs'
 import {createRelay} from '../src/relay.mjs'
 import {Quota} from '../src/quota.mjs'
 import {readBody,decode} from '../src/protocol.mjs'
@@ -42,7 +42,7 @@ function checkHistory(thread) {
   for(const [i,body] of payloads.entries()) {
     assert.equal(body.prompt_cache_key,thread,'original cache key on request '+i)
     const delta=ws && i===1
-    assert.equal(body.previous_response_id,delta?'resp_'+i:undefined)
+    assert.equal(body.previous_response_id,delta?'resp_'+i:i===0?warmed:undefined)
     if(i===1)expected.push('call_picker',toolOutput)
     else {
       if(i>1)expected.push('reply-'+(i-1))
@@ -65,7 +65,7 @@ function checkHistory(thread) {
   }
 }
 const ws=process.argv.includes('--ws')?new WebSocketServer({host:'127.0.0.1',port:0}):null
-let connections=0,attempts=0,expired=false
+let connections=0,attempts=0,expired=false,warmed
 if(ws) {
   await once(ws,'listening')
   ws.on('connection',(peer,req)=>{
@@ -75,6 +75,7 @@ if(ws) {
     peer.on('message',bytes=>{
       const data=JSON.parse(bytes)
       assert.equal(data.type,'response.create')
+      if(prewarm(peer,data)){warmed='resp_warm';return}
       // The provider lost its in-memory continuation. Only Codex has the
       // full transcript. It must reconnect with user, assistant and tool
       // history in order, without issuing the tool call a second time.
@@ -93,7 +94,7 @@ if(ws) {
 }
 async function connect({url}) {
   attempts++
-  if(!ws)throw new Error('fixture: WebSocket not supported')
+  if(!ws || cfg.mode==='auto')throw new Error('fixture: WebSocket not supported')
   const peer=new WebSocket('ws://127.0.0.1:'+ws.address().port+'/'+new URL(url).hostname)
   await once(peer,'open')
   return {peer,headers:{}}
