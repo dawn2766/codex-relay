@@ -39,7 +39,7 @@ export function modelIds(models=[]) {
 
 export function parseProviders(entries) {
   const seen = new Set(['auto','official','openai','local','chatgpt'])
-  return entries.map(({id,baseUrl,key,models,webSocket,excludeFromAuto,compactEndpoint}) => {
+  return entries.map(({id,baseUrl,key,models,webSocket,excludeFromAuto,compactEndpoint,compactTarget}) => {
     const u = new URL(baseUrl)
     if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
@@ -48,7 +48,8 @@ export function parseProviders(entries) {
         (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
     seen.add(id.toLowerCase())
     return {id,baseUrl:u.href.replace(/\/+$/, ''),key:key||'',models:modelIds(models),
-      webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true,compactEndpoint:compactEndpoint===true}
+      webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true,compactEndpoint:compactEndpoint===true,
+      ...(compactTarget==='auto' && compactEndpoint!==true?{compactTarget}:{})}
   })
 }
 

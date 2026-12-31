@@ -76,7 +76,7 @@ function readAccount(executable,identity,probe) {
       }
       else if (msg.error)finish()
     })
-    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.21.0'}})
+    send('initialize', 1, {clientInfo:{name:'codex_relay',title:'CodexRelay',version:'1.22.0'}})
   })
 }
 
@@ -101,6 +101,7 @@ export const DEFAULT_RESERVE = Object.freeze({fiveHour:5,week:2})
 const percent = value => Number.isInteger(value) && value>=0 && value<=99 ? value : 0
 
 const FRESH = 180
+const recentlyDenied=(limit,now)=>limit?.until>now && limit.deniedAt<=now && limit.deniedAt>now-300
 const normalizeId = name => typeof name === 'string' && /^[\w-]{1,80}$/.test(name)
   ? name.toLowerCase().replaceAll('_','-') : ''
 function number(value) {
@@ -178,7 +179,7 @@ export class Quota {
     // A model-specific limit can only restrict its own requests. It cannot
     // waive an account-wide limit or authorize spending for other models.
     const scoped=this.models.get(model)
-    if(scoped?.until>this.now() && scoped.deniedAt<=this.now() && scoped.deniedAt>this.now()-300)
+    if(recentlyDenied(scoped,this.now()))
       return {reason:'exhausted',until:scoped.until,scoped:true}
     const low=rows=>rows.filter(w=>this.live(w) && this.cutoff(w)>0 && 100-w.used<=this.cutoff(w))
     const shared=low(this.windows)
@@ -281,7 +282,15 @@ export class Quota {
     const active=normalizeId(headers['x-codex-active-limit'])
     // A shared reading can accompany a model-specific reading. Only an
     // explicit active meter replaces the previous model association.
-    let changed=active==='codex' && account===this.account && this.models.delete(model)
+    let changed=false
+    if(active && account && account===this.account && model && model.length<=160) {
+      if(active==='codex')changed=this.models.delete(model)
+      else if(this.models.get(model)?.id!==active) {
+        // The new meter may be named before its percentages are available.
+        this.modelLimit(model,active)
+        changed=true
+      }
+    }
     for(const id of new Set(['codex',active].filter(Boolean))) {
       const rows=['primary','secondary'].map(slot=>{
         const get=field=>headers['x-'+id+'-'+slot+'-'+field]
@@ -308,13 +317,12 @@ export class Quota {
     const scoped=this.models.get(model)
     let target=this
     if(id && id!=='codex' && model)target=this.modelLimit(model,id)
-    else if(!id && scoped?.windows.some(w=>this.live(w)))target=scoped
+    else if(!id && (recentlyDenied(scoped,this.now()) || scoped?.windows.some(w=>this.live(w))))target=scoped
     target.deniedAt=this.now()
     target.until=until
   }
   blocked(account) {
-    return !!account && account === this.account && this.until > this.now()
-      && this.deniedAt<=this.now() && this.deniedAt > this.now() - 300
+    return !!account && account===this.account && recentlyDenied(this,this.now())
   }
   status(model) {
     return {windows:this.windows.filter(w=>this.live(w)).map(({used,mins,reset})=>({used,mins,reset})),

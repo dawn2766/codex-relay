@@ -424,6 +424,37 @@ test('only a specifically identified model limit affects that model',()=>{
   assert.equal(q.decision('acct','gpt-5').scoped,true)
   assert.equal(q.decision('acct'),null)
 })
+test('repeated refusal without percentages stays local to a recently denied model',()=>{
+  let now=1000
+  const q=new Quota(()=>now)
+  q.update(sample(80,40,now))
+  q.denied('acct',1900,'gpt-6','codex_special')
+  now+=10
+  q.denied('acct',1800,'gpt-6')
+  assert.equal(q.decision('acct','gpt-6')?.until,1800)
+  assert.equal(q.decision('acct','gpt-5'),null)
+  assert.equal(q.blocked('acct'),false)
+  now+=300
+  q.denied('acct',1700,'gpt-6')
+  assert.equal(q.blocked('acct'),true,'expired associations do not scope an unknown refusal')
+})
+test('a new active meter without percentages retires the previous model limit and permits a matching poll',()=>{
+  const q=new Quota(()=>1000)
+  q.configure()
+  q.update(sample(80,40,1000))
+  q.denied('acct',1900,'gpt-6','codex_old')
+  const headers={'x-codex-active-limit':'codex_new'}
+  assert.equal(q.observeHeaders('other','gpt-6',headers),false)
+  assert.equal(q.decision('acct','gpt-6')?.scoped,true)
+  assert.equal(q.observeHeaders('acct','gpt-6',headers),true)
+  assert.equal(q.decision('acct','gpt-6'),null)
+  q.update({...sample(80,40,1000),rateLimitsByLimitId:{codex_new:sample(1,60,1000).rateLimits}})
+  assert.equal(q.decision('acct','gpt-6'),null,'ignore a mismatched limit ID')
+  const limit={...sample(1,60,1000).rateLimits,limitId:'codex_new'}
+  q.update({...sample(80,40,1000),rateLimitsByLimitId:{codex_new:limit}})
+  assert.equal(q.decision('acct','gpt-6')?.scoped,true)
+  assert.equal(q.decision('acct','gpt-5'),null)
+})
 test('an explicit return to the shared meter supersedes an old model binding',()=>{
   const q=new Quota(()=>1000)
   q.configure()

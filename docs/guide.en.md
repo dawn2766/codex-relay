@@ -23,7 +23,7 @@ Bring your own third-party endpoint compatible with the **Responses API** and a 
 <details>
 <summary>How do I configure an endpoint and its API key?</summary>
 
-The provider must support HTTPS, the Responses API, your chosen model, and the features your task uses: streaming, tool calls, and the context compaction endpoint.
+Providers need HTTPS, the Responses API, the selected model, and the streaming and tool support your task requires. Long conversations also need a working [compaction route](#long-conversations-and-compaction).
 
 - **Import from Codex** finds providers that can be linked from your user-level `config.toml`. Nothing is added until you select and confirm it. Relay supports a separate `env_key` or an existing `experimental_bearer_token`. If the URL or key source changes, Relay pauses the link; review it and import it again.
 - **Add manually** takes an API base URL such as `https://north.example.com/v1`. Choose either an environment variable or a manually entered key. Windows encrypts manual keys with the current user's DPAPI. If you switch to an environment variable, saving removes the old key. Relay will not fall back to that key if the variable is missing.
@@ -95,7 +95,7 @@ Check the address before clicking **Fetch list**. Only that action calls the end
 
 <p align="center"><img src="../assets/models.png" width="490" alt="The North model picker with a fetch button, search field, manual entry, and selected-only filter"></p>
 
-**An explicit endpoint model takes precedence over all three panel modes, including Official only.** Relay sends inference and context compaction requests for that model only to the chosen endpoint, using its key and the original model ID. It never retries at another endpoint. The endpoint bills at its own rates even when subscription quota is available. Requests may include earlier conversation history.
+**An explicit endpoint model takes precedence over all three panel modes, including Official only.** Relay uses the endpoint's own key and the original model ID. By default, it stays on that endpoint even if the request fails. The endpoint may receive earlier conversation history and charge its own rates. When you enable [automatic continuation](#long-conversations-and-compaction), check the label beside the model name.
 
 The same model can appear under multiple endpoints. Reordering endpoints or rotating a key at the same address preserves the selection. Disabling a site, losing its key, or breaking its import link hides those entries after refresh. Switch affected conversations to an available model. Changing the address clears that endpoint's model list and resets its transport to HTTP so old conversations cannot silently move to the new address.
 
@@ -124,7 +124,7 @@ A successful handshake confirms the connection. A successful warmup also shows t
 | Explicit subscription model, or regular model in Official only mode | Uses the subscription setting |
 | Endpoint model, or regular model in Fixed endpoint mode | Uses that endpoint's setting. A linked Codex provider with `supports_websockets = false` still uses HTTP. |
 | Regular model in Automatic mode | Selects the destination by quota, reserves and endpoint order, then applies its setting. An HTTP-only endpoint keeps its priority. |
-| Context compaction | Uses HTTP with the selected model's routing rules |
+| Context compaction | Separate compaction requests and automatic continuation use HTTP. Native compaction may reuse an existing WebSocket. For a standalone endpoint, Relay asks Codex to fall back to HTTP when it sees the trigger. |
 
 [WebSocket continuation](https://developers.openai.com/api/docs/guides/websocket-mode/) can send only new input and the previous response ID. This reduces repeated uploads across turns and tool calls. Network and provider behavior still affect time to first token and reliability.
 
@@ -140,18 +140,28 @@ A successful handshake confirms the connection. A successful warmup also shows t
 
 ### Long conversations and compaction
 
-Relay uses native Codex compaction by default. Use the error to decide what to try next.
+Open the endpoint's **Models** dialog and choose a **Context compaction** (上下文压缩) option.
+
+- **Native compaction** (原生压缩) is the default. The provider handles the original Codex request.
+- **Standalone compaction** (独立压缩接口) uses the same endpoint's `/responses/compact`. Check that the selected model supports it.
+- **Automatic continuation** (压缩后自动接续) is an option when both methods fail. It also applies to existing conversations using that endpoint's original model entry. With a fixed endpoint or a model marked **压缩后自动**, ordinary requests start on that endpoint. Compaction and requests containing compacted history follow Automatic routing. Relay uses HTTP for full input, preserves the model ID and leaves the panel mode unchanged.
+
+**The receiving provider gets the conversation history.** Relay uses subscription quota above the reserve, then considers eligible paid providers in order, skipping endpoints that also use automatic continuation. It protects the reserve if no eligible provider is available. Remote references cannot move automatically. Relay skips the original endpoint for compaction, avoiding an extra generation there.
+
+**You can return in the same conversation.** Select the model marked **仅本站** to send every request, including compaction, to the original endpoint. If that endpoint cannot read the encrypted summary or needs another compaction, select the provider that made the summary. Automatic routing can change with quota and availability. Providers may use incompatible encryption. New conversations can use the original endpoint immediately.
+
+#### Common compaction errors
 
 | What you see | What to do |
 | --- | --- |
 | `input[…].id` must begin with `ctc` or `fc` | Retry the original conversation through Relay. When a tool item copies its `call_…` handle into `id`, Relay repairs the outbound item ID and keeps `call_id`, arguments and tool results intact. Histories with item references keep their original IDs. |
-| Compaction produces a regular answer or reports `expected exactly one compaction output item` | If the provider supports [standalone compaction](https://developers.openai.com/api/docs/guides/compaction/), open its **Models** dialog, check **Use standalone compaction** (使用独立压缩接口) and save. If it still fails, turn the option off and choose a provider that supports compaction. |
+| Compaction produces a regular answer or reports `expected exactly one compaction output item` | Try [standalone compaction](https://developers.openai.com/api/docs/guides/compaction/) on that endpoint. If both methods fail, select a compatible provider or enable automatic continuation. |
 | Standalone compaction returns 422 with `all candidates were removed by api_format` | No route at this endpoint currently supports that compaction format for the model. Automatic mode can try the next eligible endpoint after an explicit refusal without output or usage. Switch manually for pinned routes. Regular inference remains available. |
-| `invalid_encrypted_content` | Relay first sends the original history. An explicit rejection of encrypted reasoning can trigger one retry on the same provider. If the provider cannot read the compacted history, return to the provider that created it. |
+| `Item with id 'rs_…' not found` or `invalid_encrypted_content` | Relay tries to recover readable inline reasoning on the same provider. If the compaction item itself is unreadable, return to the provider that created it. |
 
 **Standalone compaction is specific to each endpoint.** For a self-contained streaming request ending in `compaction_trigger`, Relay sends the ordered history to that provider's `/responses/compact`, omitting the trigger and the unsupported `configuration_update` items. Relay converts the returned window to a stream only when it contains one valid compaction item and no additional content that Codex would lose. A regular answer cannot replace compacted history. An invalid success response does not trigger a second generation.
 
-**Encrypted history recovery** requires a structured HTTP 400 or 422 rejection or a matching first WebSocket frame, with no output, reported usage or remote dependencies. When possible Relay removes only the rejected reasoning item's ciphertext. Otherwise it keeps readable summaries and skips reasoning items that contain only ciphertext. User and assistant messages, tool results and compaction items remain intact. Relay keeps a bounded in-memory record of successfully handled item IDs per account, endpoint, model and thread. New reasoning still travels intact. Relay leaves local session files unchanged and cannot decrypt another provider's compaction.
+**History recovery** requires a structured encrypted reasoning refusal (400/422) or a missing ID (404) matching inline reasoning, without output, usage or remote dependencies. Only the first WebSocket frame can trigger recovery. Relay removes the rejected reasoning ID and ciphertext while retaining readable summaries. A second distinct refusal with `store: false` allows one batch recovery, for at most two retries. An encrypted reasoning refusal with no item specified allows a single recovery attempt. Rejected reasoning with only ciphertext has no readable fallback. User and assistant messages, tool results and compaction items stay intact. Relay keeps a bounded in-memory record of successfully handled IDs by account, endpoint, model and thread. It leaves local session files and server storage settings unchanged.
 
 ## Automatic switching
 
@@ -217,7 +227,7 @@ This option covers local inference and context compaction requests identified by
 | --- | --- | --- |
 | Use the subscription first and an API only when quota runs low | **Automatic** (自动选择) | Tries fallback endpoints in your preferred order when a reserve is reached or exhaustion is confirmed |
 | Keep project data away from third parties | **Official only** (仅官方) | Uses only the ChatGPT subscription; never calls a third-party API, even when quota runs out |
-| Use one API directly or save subscription quota for another task | **Fixed endpoint** (固定站点) | Uses the selected endpoint until you switch manually; reports failure if the endpoint is unavailable |
+| Use one API directly or save subscription quota for another task | **Fixed endpoint** (固定站点) | Stays on the selected endpoint unless you enable automatic continuation for compacted history. |
 
 The upper-right corner of the panel shows the active mode. **Latest inference** at the bottom shows the time, endpoint, and result of the last request. **Switching endpoints does not change the model name.** Make sure your fallback supports the original model. Automatic mode follows priority order and skips endpoints cooling down for the current model and API path. If all eligible endpoints are cooling down, Relay tries them in their original order.
 
@@ -284,9 +294,9 @@ Changing the default provider does not migrate conversations that are already lo
 | Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
 | Regular model, Official only | Checks recognized model history and preserves the original body bytes, compression and client identifier when no compatibility changes are needed. |
 | Relay connected, Automatic | Checks subscription quota. Only checks for provider-specific references when a fallback is needed. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
-| Relay connected, Fixed endpoint | Sends inference and compaction requests to the selected endpoint. That endpoint resolves history and file references. A failure never sends the request to another provider. |
+| Relay connected, Fixed endpoint | Uses the chosen endpoint by default. If you enable automatic continuation, compaction and requests carrying compacted history use Automatic routing. |
 | Subscription model | Restores the model ID and sends the request only to OpenAI with the original ChatGPT authentication and request fields. Quota readings still inform Automatic mode. |
-| Endpoint model | Sends inference and compaction to the selected endpoint only. Restores its original model ID in the request body and routing metadata. |
+| Endpoint model | Follows the endpoint and continuation label. Restores the original model ID in the request body and routing metadata. |
 | Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when no changes are needed. Streams regular responses as they arrive and leaves network retries to Codex. |
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
@@ -295,7 +305,7 @@ For official streams using gzip, zstd, br or deflate, Relay reads quota events a
 
 **Why might I see 426?** This handshake response asks Codex to fall back to HTTP. See [WebSocket and HTTP](#websocket-and-http).
 
-**How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. Quota readings never redirect pinned requests. Relay does not import provider-specific headers, query parameters, or retry policies. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
+**How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. With automatic continuation off, quota readings never redirect pinned requests. Relay does not import provider-specific headers, query parameters, or retry policies. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
 
 </details>
 
@@ -367,10 +377,10 @@ Requests marked `composer_predictions` go only to OpenAI, even in Fixed endpoint
 <details>
 <summary>What if the fallback returns HTTP 429 or the connection drops?</summary>
 
-Codex handles ordinary rate limits with its own retry policy. In Automatic mode, Relay tries the next authorized endpoint for exhausted balance or quota only if the provider explicitly reports exhaustion and the response shows no output or sign of billing. Fixed endpoint mode does not switch automatically.
+Codex handles ordinary rate limits with its own retry policy. In Automatic mode, Relay tries the next authorized endpoint for exhausted balance or quota only if the provider explicitly reports exhaustion and the response shows no output or sign of billing. Fixed endpoints stay fixed unless you enable automatic continuation.
 
 - **Ordinary errors.** Relay preserves the original status, error code, and retry hints where possible for rate limits, server failures, and context length limits. If the connection drops before response headers arrive, the gateway returns HTTP 502. If it drops mid-stream, the client receives an interrupted stream.
-- **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. A compaction 404 that reports a permissions issue or a missing input file goes back to Codex without a second submission. Fixed endpoint mode stays with the selected endpoint.
+- **Automatic failover.** Relay tries the next endpoint in order only if it knows the request was not sent, or if the endpoint explicitly rejects the key, has insufficient balance, or does not support the original model or compaction endpoint. A compaction 404 that reports a permissions issue or a missing input file goes back to Codex without a second submission. Models marked **仅本站** stay on the selected endpoint.
 - **Endpoint errors.** Fallback authentication and subscription limits do not override your official subscription status. The gateway blocks redirects, errors that contain the endpoint's key, and unusually large error bodies.
 - **Retries may be billed twice.** The upstream may already have processed a request when the connection dropped. If failures persist, check the provider's records before retrying.
 
@@ -449,6 +459,7 @@ The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PA
 - [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
 - [Automatic mode tests](../tests/codex-auto.mjs) check WebSocket failover, quota recovery, HTTP fallback, history across providers and submission counts after a disconnect. [Measurements on a ChatGPT subscription](transport-check.md) include cache usage and time to first token.
 - [History compatibility tests](../tests/codex-compat.mjs) run an isolated Codex client across two local endpoints to check tool IDs, rejected encrypted reasoning, standalone compaction and the next turn's user input and compaction item.
+- [Automatic continuation tests](../tests/codex-handoff.mjs) trigger two mid-turn compactions after tool calls in an isolated Codex client and check tool results, the model, the cache key and the next user message.
 - The [model catalog](../src/catalog.mjs) appends explicit subscription and endpoint choices after the original models. The [picker tests](../tests/codex-models.mjs) cover shared caches across processes, isolated quota checks, duplicate IDs across providers, per-turn changes, the default model and list refreshes.
 - [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.
 - The [local endpoint](../windows/Entry.cs), [startup helper](../windows/Follow.cs), [tray application](../windows/Host.cs), and [installer](../windows/Deployment.cs) manage connecting and disconnecting, checking configuration ownership, and restoring connections.

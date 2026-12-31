@@ -72,6 +72,8 @@ Click **Official models** (官方模型) on the ChatGPT quota card or **Models**
 | --- | --- |
 | **官方 · gpt-6.3-astra** | Uses your ChatGPT subscription only, even with a fixed endpoint. Running out of quota never sends this request to a paid API. |
 | **North · gpt-6.3-astra** | Uses North only, at its own rates, even in **Official only** mode. |
+| **North · gpt-6.3-astra（压缩后自动）** | Uses North until compaction. Compaction and requests containing compacted history follow Automatic routing and billing. |
+| **North · gpt-6.3-astra（仅本站）** | Returns to North for all requests, including compaction. Continuation depends on whether North can read the current summary. |
 | **gpt-6.3-astra** | A regular model follows the rules on the Relay panel. |
 
 Switching models leaves the panel settings and other conversations unchanged. [Setup and refresh instructions](docs/guide.en.md#choose-a-model-per-conversation)
@@ -80,7 +82,7 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **HTTP streaming is the default.** You can enable WebSocket separately for your subscription and each endpoint. Open **Official models** or an endpoint's **Models** dialog and click **Test connection** (测试连接). If supported, check **Prefer WebSocket** (优先使用 WebSocket) and save. **Latest inference** shows the actual transport. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
 
-**Switching providers in a long conversation** can expose incompatible tool IDs. Relay repairs copied call IDs while preserving tool results and compacted history. If a provider requires `/responses/compact`, enable **Use standalone compaction** (使用独立压缩接口) in its **Models** dialog. [Troubleshoot compaction and encrypted history](docs/guide.en.md#long-conversations-and-compaction)
+**Switching providers in a long conversation** can expose incompatible tool IDs. Relay repairs copied IDs and preserves tool results and compaction items. In the endpoint's **Models** dialog, select **Standalone compaction** (独立压缩接口) if needed. If both methods fail, you can opt into **Automatic continuation** (压缩后自动接续). Even with a fixed endpoint, this can send history and subsequent requests to the subscription or an eligible paid provider and incur charges. [Troubleshoot compaction and encrypted history](docs/guide.en.md#long-conversations-and-compaction)
 
 ## Automatic switching
 
@@ -108,7 +110,7 @@ These modes apply to regular models. Choose a mode from the system tray. It take
 | --- | --- | --- |
 | Use the API only when quota runs low | **Automatic**<br>自动选择 | Switches between the subscription and your fallback APIs |
 | Keep sensitive code away from third parties | **Official only**<br>仅官方 | Sends requests only to OpenAI, even if quota runs out |
-| Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses only the chosen API, even if it fails |
+| Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses the chosen API by default. Keep automatic continuation off to stay on that endpoint. |
 
 ## FAQ
 

@@ -128,9 +128,7 @@ namespace CodexRelay {
         if(i<0)sites.Add(p);
         else {
           p.excludeFromAuto|=sites[i].excludeFromAuto;
-          if(sites[i].baseUrl==p.baseUrl){
-            p.models=sites[i].models;p.webSocket=sites[i].webSocket;p.compactEndpoint=sites[i].compactEndpoint;
-          }
+          if(sites[i].baseUrl==p.baseUrl)p.CopyModelSettings(sites[i]);
           sites[i]=p;
         }
       }
@@ -212,10 +210,9 @@ namespace CodexRelay {
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true,excludeFromAuto=exclude.IsChecked==true};
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);if(variable!="")env.Focus();else key.Focus();return;}
-        if(site.baseUrl==original.baseUrl){
-          site.models=original.models;site.webSocket=original.webSocket;site.compactEndpoint=original.compactEndpoint;
-        }
-        else if((original.models.Length>0 || original.webSocket || original.compactEndpoint) && MessageBox.Show(this,"更换地址会清空该站模型列表，恢复 HTTP 和默认压缩方式。使用该站模型的旧对话需重新选模型。继续保存？",
+        if(site.baseUrl==original.baseUrl)site.CopyModelSettings(original);
+        else if((original.models.Length>0 || original.webSocket || original.compactEndpoint || original.compactTarget=="auto") &&
+          MessageBox.Show(this,"更换地址会清空该站模型列表，恢复 HTTP 和默认压缩方式。使用该站模型的旧对话需重新选模型。继续保存？",
           Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         Result=site;DialogResult=true;
       },Teal,White);

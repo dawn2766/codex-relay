@@ -106,7 +106,7 @@ export async function probeWebSocket(site,model,executable,agent) {
 // changes, including for a request that references an earlier response.
 // Close before forwarding a mismatched frame so Codex can reconnect with
 // its full history. Only an explicit validation rejection before any other
-// frame permits a single adapted submission on the same socket.
+// frame permits bounded recovery on the same socket.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
   observe,report,active,connections,auto,refused,prepareHistory}) {
   const WebSocket=sockets()
@@ -161,6 +161,8 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(checking || binary || draining)return stop()
       const body=parseJSON(bytes)
       if(body?.type==='response.cancel' && busy) {
+        // A late refusal must not trigger failover for a cancelled request.
+        opening=false
         plan=remember=undefined
         return peer.send(bytes,{binary:false})
       }
@@ -220,6 +222,8 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
            reasoningRefusal(event,Number(event.status??event.status_code??event.error?.status)) && allowed(true)) {
           const retry=pending.retry(event.error)
           if(retry) {
+            // Only a different, explicit rejection can advance recovery.
+            if(!remember)plan=pending
             remember=pending.remember
             return peer.send(JSON.stringify(retry),{binary:false},err=>{if(err)stop()})
           }
@@ -233,9 +237,11 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         if(failure || event?.type==='response.completed' || event?.type==='response.incomplete') {
           // A late terminal event cannot complete a future request.
           if(!busy)return stop()
-          if(event.type==='response.completed')remember?.()
+          const completed=event.type==='response.completed' && !event.response?.error &&
+            (!event.response?.status || event.response.status==='completed')
+          if(completed)remember?.()
           remember=undefined
-          last=event.type==='response.completed'?{id:event.response?.id,portable,cacheKey,thread}:undefined
+          last=completed?{id:event.response?.id,portable,cacheKey,thread}:undefined
           if(failure) {
             const error=event.response?.error??event.error
             const status=Number(event.status??event.status_code??error?.status)||0

@@ -82,10 +82,19 @@ namespace CodexRelay {
         CheckProbe(panel);
         ws.IsChecked=true;
         Check(panel.WebSocket && !site.webSocket,"WebSocket changes remain local until saved");
-        var compact=Find<CheckBox>(panel).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="使用独立压缩接口");
-        Check(!panel.CompactEndpoint && !site.compactEndpoint,"use native compaction by default");
-        compact.IsChecked=true;
-        Check(panel.CompactEndpoint && !site.compactEndpoint,"compaction preference stays local to the editor");
+        var compact=Find<ComboBox>(panel).Single();
+        Check(compact.SelectedIndex==0 && !panel.CompactEndpoint && panel.CompactTarget==null,
+          "use native compaction by default");
+        compact.SelectedItem="独立压缩接口";
+        Check(panel.CompactEndpoint && panel.CompactTarget==null && !site.compactEndpoint,
+          "compaction preference stays local to the editor");
+        compact.SelectedItem="压缩后自动接续";
+        Check(!panel.CompactEndpoint && panel.CompactTarget=="auto" && site.compactTarget==null && panel.WebSocket &&
+          Find<TextBlock>(panel).Any(t=>t.Text.Contains("HTTP") && t.Text.Contains("预留") &&
+            t.Text.Contains("计费") && t.Text.Contains("仅本站") && t.TextWrapping==TextWrapping.Wrap),
+          "automatic handoff explains billing and overrides standalone compaction without resetting WebSocket");
+        compact.SelectedItem="原生压缩";
+        Check(!panel.CompactEndpoint && panel.CompactTarget==null,"return to native compaction");
         var list=Find<ListBox>(panel).Single();
         var field=Find<TextBox>(panel).Single();
         Func<string,Button> action=name=>Find<Button>(panel).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
@@ -126,7 +135,8 @@ namespace CodexRelay {
       }}));
       var subscription=new SiteModels(null,cfg);
       try {
-        Check(!subscription.WebSocket && !subscription.CompactEndpoint,"official uses native compaction and defaults to HTTP");
+        Check(!subscription.WebSocket && !subscription.CompactEndpoint && subscription.CompactTarget==null &&
+          !Find<ComboBox>(subscription).Any(),"official uses native compaction and defaults to HTTP");
         CheckProbe(subscription);
         Check(subscription.Result.SequenceEqual(new[]{"gpt-6"}) && cfg.HasModels(),
           "subscription dialog keeps only unique native visible models and excludes Relay entries");
@@ -143,6 +153,7 @@ namespace CodexRelay {
       empty.models=new string[0];
       var handshake=new SiteModels(empty,restored);
       try {
+        Check(handshake.CompactEndpoint && handshake.CompactTarget==null,"old standalone settings restore correctly");
         InvokeAndWait(handshake,"测试连接");
         Check(handshake.WebSocket && Find<TextBlock>(handshake).Any(t=>t.Text.Contains("握手成功") && t.Text.Contains("尚未确认")),
           "without a model the test confirms the handshake only");
@@ -158,9 +169,19 @@ namespace CodexRelay {
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl=site.baseUrl}});
       Check(sites[0].excludeFromAuto && sites[0].webSocket && sites[0].compactEndpoint && sites[0].models.SequenceEqual(site.models),
         "relinking the same endpoint preserves manual-only, models and WebSocket preferences");
+      sites[0].compactEndpoint=false;
+      sites[0].compactTarget="auto";
+      ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl=site.baseUrl}});
+      var handed=Local.Parse<Site>(Local.Serialize(sites[0].Worker()));
+      var editor=new SiteModels(handed,restored);
+      try {
+        Check(editor.CompactTarget=="auto" && !editor.CompactEndpoint && handed.compactTarget=="auto" &&
+          handed.excludeFromAuto && handed.webSocket,"handoff survives same-address import, worker transfer and reopening");
+      } finally {editor.Close();}
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl="https://other.example.org/v1"}});
-      Check(sites[0].excludeFromAuto && !sites[0].webSocket && !sites[0].compactEndpoint && sites[0].models.Length==0,
-        "a replacement endpoint remains manual-only without inheriting models or WebSocket preference");
+      Check(sites[0].excludeFromAuto && !sites[0].webSocket && !sites[0].compactEndpoint &&
+        sites[0].compactTarget==null && sites[0].models.Length==0,
+        "a replacement endpoint remains manual-only without inheriting models, transport or handoff");
     }
     static void CheckForms() {
       foreach(bool enabled in new[]{false,true}) {

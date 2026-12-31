@@ -45,7 +45,7 @@ namespace CodexRelay {
     readonly TextBlock reserveSummary=Txt("",13,Gray);
     readonly TextBlock warning=Paragraph("",Red);
     readonly TextBlock routingTitle=Txt("推理方式",16,Ink,true);
-    readonly TextBlock modelNote=Paragraph("带「官方」或站点名前缀的模型只走指定来源。",Teal);
+    readonly TextBlock modelNote=Paragraph("在对话中指定的模型优先于面板设置。",Teal);
     readonly TextBlock officialLabel=Txt("官方模型",13,"#B5F8E9",true);
     readonly DispatcherTimer timer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(3)};
     readonly Button import;
@@ -476,6 +476,8 @@ namespace CodexRelay {
         a.kind=="ws"?"WebSocket":a.kind=="wsError"?"WebSocket 请求失败":
         a.kind=="compact"?"压缩结果无效，请检查站点压缩设置":
         a.kind=="compactUnsupported"?"该模型无独立压缩线路，请更换压缩方式或站点":
+        a.kind=="handoffUnavailable"?"无法接续，请检查自动选择和站点设置":
+        a.kind=="history"?"历史条目不可用，请切回原渠道":
         a.kind=="encrypted"?"无法读取加密历史，请切回原渠道":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="model"?"指定模型不可用，请检查配置或切换模型":
@@ -483,7 +485,7 @@ namespace CodexRelay {
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       string route=a==null?"":a.route=="auto"?"自动选择":a.route=="model"?"对话指定":
-        a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
+        a.route=="handoff"?"压缩接续":a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+
         (a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg+(route==""?"":"  ·  "+route);
       recent.ToolTip=recent.Text+"\n显示所有对话（含子任务）中最近一次推理。";
@@ -521,7 +523,8 @@ namespace CodexRelay {
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置模型和上下文压缩方式，或测试 WebSocket。当前"+(p.webSocket?"优先使用 WebSocket":"使用 HTTP");
+        models.ToolTip="配置模型和上下文压缩方式，或测试 WebSocket。当前"+
+          (p.compactTarget=="auto"?"启用压缩后自动接续":p.webSocket?"优先使用 WebSocket":"使用 HTTP");
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
         var actions=Row(Gap(badge,0,0,4),models,edit);
         if(p.excludeFromAuto && !p.disabled) {
@@ -748,7 +751,7 @@ namespace CodexRelay {
       if(dialog.DialogResult!=true)return;
       var picked=dialog.Result;
       if(dialog.WebSocket==(site==null?cfg.officialWebSocket:site.webSocket) &&
-        (site==null || dialog.CompactEndpoint==site.compactEndpoint) &&
+        (site==null || (dialog.CompactEndpoint==site.compactEndpoint && dialog.CompactTarget==site.compactTarget)) &&
         picked.SequenceEqual(site==null?cfg.officialModels:site.models))return;
       Save(c=>{
         if(site==null) {
@@ -760,6 +763,7 @@ namespace CodexRelay {
           saved.models=picked;
           saved.webSocket=dialog.WebSocket;
           saved.compactEndpoint=dialog.CompactEndpoint;
+          saved.compactTarget=dialog.CompactTarget;
         }
       });
     }

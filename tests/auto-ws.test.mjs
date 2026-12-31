@@ -295,6 +295,38 @@ test('a paid socket cannot forward a late error or accept input after it',{timeo
   assert.deepEqual(f.calls,[user,{type:'response.cancel'}])
 })
 
+test('a refusal after cancellation cannot force an automatic reconnect to a second site',{timeout:3000},async t=>{
+  const f=await fixture(t)
+  f.balance(96)
+  const ws=await f.open()
+  const cancel={type:'response.cancel'}
+  await f.submit(ws)
+  await f.submit(ws,cancel)
+  const result=Promise.race([receive(ws),once(ws,'close').then(()=>null)])
+  send(f.peer,limit)
+  assert.equal((await result)?.error.code,'provider_error')
+  assert.deepEqual(f.calls,[user,cancel])
+  ws.close()
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  next.close()
+})
+
+test('unsuccessful completion frames cannot authorize a previous-response continuation',{timeout:3000},async t=>{
+  const f=await fixture(t)
+  for(const fields of [{status:'cancelled'},{status:'failed'},{error:{code:'server_error'}}]) {
+    const ws=await f.open()
+    await f.submit(ws)
+    const event={type:'response.completed',response:{id:'resp_stale',...fields}}
+    send(f.peer,event)
+    assert.deepEqual(await receive(ws),event)
+    const forwarded=Promise.race([once(f.peer,'message').then(()=>true),once(ws,'close').then(()=>false)])
+    send(ws,{...user,previous_response_id:'resp_stale'})
+    assert.equal(await forwarded,false)
+  }
+  assert.deepEqual(f.calls,[user,user,user])
+})
+
 test('remote IDs may stay on OpenAI but are never automatically handed to a paid site',async t=>{
   const f=await fixture(t)
   const first=await f.open()
@@ -393,6 +425,38 @@ test('native and paid WS keep call handles and recover a first-frame reasoning r
   }
 })
 
+test('WS recovers two distinct missing stateless reasoning IDs without altering the compaction',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  const ws=await f.open()
+  const compact={type:'compaction',id:'cmp_source',encrypted_content:'opaque'}
+  const summary=[{type:'summary_text',text:'readable'}]
+  const body={...user,store:false,input:[compact,...[1,2,3].map(n=>({...reasoning,id:'rs_'+n,summary}))]}
+  await f.submit(ws,body)
+  const missing=id=>({type:'error',status:404,error:{code:'item_not_found',message:"Item with id '"+id+"' not found."}})
+  for(const id of ['rs_1','rs_2']){
+    const received=once(f.peer,'message')
+    send(f.peer,missing(id))
+    await received
+  }
+  assert.deepEqual(f.calls[2].input,[compact,...[1,2,3].map(()=>({type:'reasoning',summary}))])
+  send(f.peer,missing('rs_3'))
+  assert.deepEqual(await receive(ws),missing('rs_3'))
+  assert.equal(f.calls.length,3)
+  ws.close()
+})
+
+test('delegated history uses full HTTP even when an old WS connection predates the setting',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='north'
+  const ws=await f.open()
+  f.cfg.providers[0]={...f.cfg.providers[0],compactTarget:'auto'}
+  const closed=once(ws,'close')
+  send(ws,{...user,input:[{type:'compaction_trigger'}]})
+  await closed
+  assert.equal(await f.open(),426)
+  assert.equal(f.calls.length,0)
+})
+
 test('WS remembers a successful recovery for the nested thread only and retains new reasoning',{timeout:5000},async t=>{
   const f=await fixture(t)
   f.cfg.mode='north'
@@ -437,6 +501,35 @@ test('paid WS never retries a reasoning rejection after cancellation, usage or a
     assert.deepEqual(await receive(ws),error)
   }
   assert.deepEqual(f.calls,[body,cancel,body,body,body])
+})
+
+test('a compact refusal defers ambiguous automatic sockets to HTTP until cooldown expires',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.balance(98)
+  f.cfg.providers[0].compactEndpoint=true
+  const ws=await f.open()
+  const targets=[]
+  f.http=async req=>{
+    targets.push(new URL(req.url).hostname)
+    const fail=req.url.endsWith('/compact')
+    return {status:fail?404:200,headers:{},stream:Readable.from([Buffer.from(fail?'{"error":{"code":"endpoint_not_found"}}':'{}')])}
+  }
+  const headers={originator:'Codex Desktop',authorization:'Bearer sub','chatgpt-account-id':account}
+  const submit=input=>fetch(f.url,{method:'POST',headers,body:JSON.stringify({model,input})})
+  await (await fetch(f.url+'/compact',{method:'POST',headers,body:JSON.stringify({model,input:'test'})})).text()
+  const closed=once(ws,'close')
+  send(ws,user)
+  await closed
+  assert.equal(await f.open(),426)
+  await (await submit([{type:'compaction',encrypted_content:'opaque'}])).text()
+  await (await submit('test')).text()
+  assert.deepEqual(targets,['north.test','south.test','south.test','north.test'])
+  assert.deepEqual(f.calls,[])
+  f.advance(301)
+  f.balance(98)
+  const next=await f.open()
+  assert.equal(f.target,'north.test')
+  next.close()
 })
 
 test('enabling standalone compaction blocks the trigger on existing and new WS connections',{timeout:5000},async t=>{

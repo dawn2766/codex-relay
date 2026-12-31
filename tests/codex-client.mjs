@@ -34,7 +34,7 @@ export function emulateDesktop(server) {
   })
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments,im=false,compactTurn}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments,im=false,compactTurn,autoCompactLimit}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -46,7 +46,8 @@ export async function runClient(url, turns, before, {native=false,priority=false
   const results=[]
   let proc,threadId,usage
   try {
-    writeFileSync(join(dir,'config.toml'),'cli_auth_credentials_store="file"\nanalytics.enabled=false\n'+config+'\n')
+    const limit=autoCompactLimit?'model_auto_compact_token_limit='+autoCompactLimit+'\n':''
+    writeFileSync(join(dir,'config.toml'),'cli_auth_credentials_store="file"\nanalytics.enabled=false\n'+limit+config+'\n')
     writeFileSync(join(dir,'auth.json'),JSON.stringify({OPENAI_API_KEY:'local-dummy'}))
     const args=im?['app-server','-c','plugins.codex-im@codex-im-labs.enabled=false']:['app-server','--stdio']
     proc=spawn(process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex',args,
@@ -68,13 +69,15 @@ export async function runClient(url, turns, before, {native=false,priority=false
     for await(const line of createInterface({input:proc.stdout})) {
       const {id,method,params,result,error}=JSON.parse(line)
       if(error)throw new Error('RPC '+id+' failed: '+error.code)
-      if(id===1) {
+      // App-server tool requests use their own sequence, which can reuse
+      // the numeric IDs of initialize and thread/start responses.
+      if(!method && id===1) {
         rpc('initialized')
         rpc('thread/start',2,{model:'gpt-6.3-astra',modelProvider,cwd:dir,threadSource,
           dynamicTools:tool && [{type:'function',name:tool.name,description:'Fixture',inputSchema:{type:'object',properties:{}}}],
           ephemeral:true,approvalPolicy:'never',sandbox:'read-only'})
       }
-      if(id===2){threadId=result.thread.id;next()}
+      if(!method && id===2){threadId=result.thread.id;next()}
       if(method==='item/tool/call') {
         assert.equal(params.tool,tool.name)
         proc.stdin.write(JSON.stringify({id,result:{success:true,contentItems:tool.contentItems}})+'\n')

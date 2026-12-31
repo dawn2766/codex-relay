@@ -1152,6 +1152,124 @@ const encrypted={type:'reasoning',id:'rs_old',encrypted_content:'old',summary:[{
 const windowItem={type:'compaction',id:'cmp_prior',encrypted_content:'history'}
 const invalid={error:{type:'invalid_request_error',code:'invalid_encrypted_content'}}
 
+const missingReasoning=id=>({error:{type:'invalid_request_error',code:'item_not_found',
+  message:"Item with id '"+id+"' not found. Items are not persisted when `store` is set to false."}})
+
+test('stateless reasoning 404 keeps the readable summary, tool results, user and compacted window',async t=>{
+  for(const mode of ['north','official'])for(const ciphertext of [undefined,'foreign']) {
+    const r=await setup(t,(_req,n)=>n===1?response(404,missingReasoning('rs_old')):success())
+    r.config.mode=mode
+    const data={...prompt,store:false,input:[windowItem,{...encrypted,encrypted_content:ciphertext},...mixedCalls,input[4],trigger]}
+    const result=await r.request('/responses',zstdCompressSync(JSON.stringify(data)),{'content-encoding':'zstd'})
+    assert.equal(result.status,200)
+    await result.text()
+    assert.equal(r.calls.length,2)
+    const [first,last]=r.calls
+    assert.equal(last.url,first.url)
+    const retry=JSON.parse(last.body)
+    assert.equal(retry.store,false)
+    assert.deepEqual(retry.input,[windowItem,{type:'reasoning',summary:encrypted.summary},
+      {...mixedCalls[0],id:'ctc_a'},mixedCalls[1],{...mixedCalls[2],id:'fc_b'},mixedCalls[3],input[4],trigger])
+  }
+})
+
+test('a second distinct rejection in a stateless history recovers a batch in bounded attempts',async t=>{
+  const old=Array.from({length:157},(_,n)=>({...encrypted,id:'rs_'+n}))
+  for(const code of [400,404]) {
+    const r=await setup(t,req=>{
+      const item=JSON.parse(req.body).input.find(i=>i.type==='reasoning' && i.id)
+      if(!item)return success()
+      return response(code,code===404?missingReasoning(item.id):
+        {error:{...invalid.error,message:'The encrypted content for item '+item.id+' could not be verified.'}})
+    })
+    r.config.mode='official'
+    const data={...prompt,store:false,input:[windowItem,...old,input[4]]}
+    const result=await r.request('/responses',data)
+    await result.text()
+    assert.equal(result.status,200)
+    assert.equal(r.calls.length,3)
+    const last=JSON.parse(r.calls.at(-1).body).input
+    assert.deepEqual(last,[windowItem,...old.map(()=>({type:'reasoning',summary:encrypted.summary})),input[4]])
+    await (await r.request('/responses',data)).text()
+    assert.equal(r.calls.length,4)
+  }
+})
+
+test('missing remote items, unrelated 404s and billed errors never authorize a reasoning replay',async t=>{
+  const missing=missingReasoning('rs_old')
+  for(const [err,extra] of [[missingReasoning('rs_other'),{}],[missingReasoning('cmp_prior'),{}],
+    [missing,{store:true}],[missing,{previous_response_id:'resp_old'}],[missing,{input:[{type:'item_reference',id:'rs_old'}]}],
+    [{...missing,usage:{}},{}],[{...missing,output:[windowItem]},{}],[{error:{...missing.error,code:'permission_denied'}},{}]]) {
+    const r=await setup(t,()=>response(404,err))
+    if(extra.input || extra.previous_response_id)r.config.mode='north'
+    r.quota.update(rate(100,20))
+    const res=await r.request('/responses/compact',{...prompt,store:false,input:[windowItem,encrypted],...extra})
+    assert.equal(res.status,404)
+    assert.deepEqual(await res.json(),err)
+    assert.deepEqual(r.targets(),['a.test'])
+  }
+})
+
+test('a delegated picker model follows automatic rules only on compaction and can explicitly return',async t=>{
+  const r=await setup(t,withList(req=>req.headers.forbid && req.headers.cookie?noQuota():success()))
+  r.config.mode='official'
+  r.config.providers=parseProviders([{...sites[0],excludeFromAuto:true,models:[prompt.model],compactTarget:'auto'},sites[2]])
+  const {models}=await (await r.models()).json()
+  const [delegated,direct]=models.slice(2)
+  assert.match(delegated.display_name,/压缩后自动/)
+  assert.match(direct.display_name,/仅本站/)
+  assert.deepEqual(delegated.experimental_supported_tools,upstreamModels.models[0].experimental_supported_tools)
+  r.quota.configure()
+  const submit=async(alias,items,extra={})=>{
+    const meta=JSON.stringify({model:alias,thread_id:'fixture'})
+    const reply=await r.request('/responses',{...prompt,input:items,model:alias,client_metadata:{'x-codex-turn-metadata':meta}},
+      {'x-codex-turn-metadata':meta,'x-codex-routing-hint':'model='+alias,...extra})
+    await reply.text()
+    assert.equal(reply.status,200)
+  }
+  await submit(delegated.slug,input)
+  r.quota.update(rate(5,10,true))
+  await submit(delegated.slug,[...input,trigger])
+  assert.equal(r.events.at(-1)[3],'handoff')
+  r.quota.update(rate(5,10,true))
+  await submit(delegated.slug,[windowItem,...input],{forbid:'yes'})
+  await submit(delegated.slug,[windowItem,...input])
+  await submit(direct.slug,[windowItem,...input])
+  await submit(delegated.slug,input)
+  assert.deepEqual(r.targets().slice(1),['a.test','chatgpt.com','chatgpt.com','c.test','c.test','a.test','a.test'])
+  for(const req of r.calls.slice(1)){
+    assert.equal(JSON.parse(req.body).model,prompt.model)
+    assert.equal(req.headers['x-codex-routing-hint'],'model='+prompt.model)
+    assert.equal(JSON.parse(req.headers['x-codex-turn-metadata']).model,prompt.model)
+    assert.equal(JSON.parse(JSON.parse(req.body).client_metadata['x-codex-turn-metadata']).model,prompt.model)
+    if(!req.url.includes('chatgpt.com'))assert.ok(!req.headers.cookie)
+  }
+})
+
+test('delegation respects reserve, disabled or manual targets, remote references and live changes',async t=>{
+  const source={...sites[0],compactTarget:'auto'}
+  for(const mode of ['north','auto']) {
+    const r=await setup(t)
+    r.config.mode=mode
+    r.quota.configure()
+    r.quota.update(rate(99,50,true))
+    r.config.providers=[source,{...sites[2],excludeFromAuto:true}]
+    const data={...prompt,input:[...input,trigger]}
+    for(const path of ['/responses','/responses/compact'])assert.equal((await r.request(path,data)).status,400)
+    r.config.providers=[source,sites[2]]
+    assert.equal((await r.request('/responses',{...data,previous_response_id:'resp_1'})).status,400)
+    assert.equal(r.calls.length,0)
+    await (await r.request('/responses',data)).text()
+    assert.deepEqual(r.targets(),['c.test'])
+  }
+  const r=await setup(t,success,async()=>{r.config.providers=sites;return true})
+  r.config.mode='north'
+  r.config.providers=[source,sites[2]]
+  r.quota.update(rate(100,10))
+  assert.equal((await r.request('/responses',{...prompt,input:[windowItem]})).status,503)
+  assert.equal(r.calls.length,0)
+})
+
 test('call IDs are stable on full HTTP history, compaction and native quota failover',async t=>{
   const r=await setup(t,withList(req=>req.headers.refuse && req.headers.cookie?noQuota():success()))
   r.config.providers=modelSites()
@@ -1197,7 +1315,7 @@ test('recover rejected reasoning once per account, thread and endpoint without l
     response(400,invalid):success())
   const data={model:prompt.model,client_metadata:{thread_id:'thread'},input:[windowItem,encrypted,
     {...encrypted,id:'rs_empty',summary:[]},...input,{type:'agent_message',content:'untouched'}]}
-  const {encrypted_content,...summary}=encrypted
+  const {encrypted_content,id,...summary}=encrypted
   for(const mode of ['official','north','studio']) {
     r.config.mode=mode
     const before=r.calls.length
@@ -1351,11 +1469,12 @@ test('a model with no route for the compact API format can fail over only for au
   r.config.providers=[{...sites[0],compactEndpoint:true},sites[2]]
   r.quota.update(rate(100,50))
   for(let i=0;i<2;i++)assert.match(await (await r.request('/responses',body)).text(),/cmp_prior/)
+  assert.equal((await r.request('/responses',{...prompt,input:[windowItem,...input]})).status,200)
   assert.equal((await r.request()).status,422)
   r.config.mode='north'
   assert.deepEqual(await (await r.request('/responses',body)).json(),{error})
   assert.equal(r.events.at(-1)[1],'compactUnsupported')
-  assert.deepEqual(r.targets(),['a.test','c.test','c.test','a.test','a.test'])
+  assert.deepEqual(r.targets(),['a.test','c.test','c.test','c.test','a.test','a.test'])
   for(const data of [{error,usage:{}},{error,output:[windowItem]},{error:{...error,message:'model not found: gpt-6'}},
     {error:{...error,code:'invalid_input'}}]) {
     const other=await setup(t,()=>response(422,data))

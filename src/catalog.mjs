@@ -1,4 +1,5 @@
 import {hash} from 'node:crypto'
+import {clearEncoding} from './protocol.mjs'
 
 // Slugs are stable across reordering and key rotation. A different endpoint
 // must never inherit a saved thread, even if it reuses the same site ID.
@@ -34,6 +35,8 @@ export class ModelCatalog {
       for(const model of site.models??[]) {
         const slug='relay-'+digest([site.id,site.baseUrl,model])
         this.routes.set(slug,{site,model})
+        if(site.compactTarget==='auto')
+          this.routes.set('relay-'+digest([site.id,site.baseUrl,model,'direct']),{site,model,direct:true})
       }
     }
     const revision=this.routes.size?digest([...this.routes.keys()]):''
@@ -56,6 +59,9 @@ export class ModelCatalog {
       headers[name]=this.tag(headers[name])
       return
     }
+    // A site's catalog is independent of the native picker. Even without
+    // aliases, forwarding its tag makes Codex refetch /models on every turn.
+    if(!official)delete headers[name]
     if(!this.fallback)return
     // Desktop can prefetch as codex_cli_rs before initialize. A prefetch
     // cannot acknowledge removal on behalf of a different client.
@@ -63,7 +69,6 @@ export class ModelCatalog {
       (this.revision?this.tags.get(clientKey(source,'codex_cli_rs')):undefined)
     if(!entry)headers[name]=this.fallback
     else if(entry.tag && Date.now()<entry.until)headers[name]=entry.tag
-    else if(!official)delete headers[name]
   }
 
   needsList(headers) {
@@ -88,7 +93,7 @@ export class ModelCatalog {
     const count=list.length
     const original=new Map(list.map(m=>[m?.slug,m]))
     let priority=list.reduce((n,m)=>Number.isInteger(m?.priority)?Math.max(n,m.priority):n,0)
-    for(const [slug,{site,model}] of this.routes) {
+    for(const [slug,{site,model,direct}] of this.routes) {
       if(original.has(slug) || site?.key===token)continue
       const match=original.get(model)
       // Keep Codex's tool and reasoning settings for known models. A remote
@@ -99,14 +104,18 @@ export class ModelCatalog {
         supports_reasoning_summaries:false,support_verbosity:false,supports_parallel_tool_calls:true,
         truncation_policy:{mode:'tokens',limit:10000},experimental_supported_tools:[]
       }
-      list.push({...info,slug,display_name:(site?.id??'官方')+' · '+model,
-        description:site?'仅通过 '+site.id+' 调用 '+model+'，按站点计费。':
+      const handoff=site?.compactTarget==='auto' && !direct
+      list.push({...info,slug,display_name:(site?.id??'官方')+' · '+model+(direct?'（仅本站）':handoff?'（压缩后自动）':''),
+        description:handoff?'先用 '+site.id+'，压缩及携带压缩历史的请求按自动选择计费。':
+          direct?'始终使用 '+site.id+'，包括压缩。该站可能无法读取其他渠道的历史。':
+          site?'仅通过 '+site.id+' 调用 '+model+'，按站点计费。':
           '仅使用 ChatGPT 订阅，额度不足时也不切换到备用站点。',
         priority:++priority,visibility:'list',supported_in_api:true,upgrade:null,availability_nux:null})
     }
     if(list.length===count)return
     const h=remote.headers
-    for(const key of ['content-encoding','content-length','content-md5','last-modified','digest'])delete h[key]
+    clearEncoding(h)
+    delete h['last-modified']
     h['content-type']='application/json'
     h['cache-control']='private, no-store'
     h.etag=this.tag(h.etag)
