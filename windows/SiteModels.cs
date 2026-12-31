@@ -106,9 +106,10 @@ namespace CodexRelay {
       test.IsEnabled=fetch.IsEnabled;
       var transport=new StackPanel();
       transport.Children.Add(preferSocket);
-      bool delegated=!official && (site.compactTarget=="compact" || site.compactTarget=="auto");
-      transport.Children.Add(Gap(Txt(delegated?"已启用委托压缩，本站请求使用 HTTP。":
-        "默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
+      string note=!official && site.compactTarget=="auto"?"压缩后自动接续需要完整历史，使用 HTTP。":
+        !official && site.compactTarget=="compact"?"委托压缩走 HTTP，普通对话可用 WebSocket。":
+        "默认使用 HTTP。握手失败后 60 秒内用 HTTP。";
+      transport.Children.Add(Gap(Txt(note,12,Gray),24,4));
       Body.Children.Add(Gap(Pair(transport,test),1,14));
       Body.Children.Add(Gap(socketHint,25,4));
       if(!official)Body.Children.Add(Gap(Paragraph("压缩方式可在「编辑备用站点」的「长对话」中设置。"),1,8));

@@ -1,3 +1,4 @@
+import {listenForFetch} from './loopback.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
@@ -27,9 +28,6 @@ const sites=parseProviders([
   {id:'orbit',baseUrl:'https://b.test/v1/',key:''},
   {id:'studio',baseUrl:'https://c.test/v1',key:'c-key'}])
 const hosts=['chatgpt.com','a.test','c.test']
-// Windows may allocate ephemeral ports from 1024 upward. Fetch refuses
-// these ports before sending a request (WHATWG Fetch, port blocking).
-const blockedPorts=new Set([1719,1720,1723,2049,3659,4045,4190,5060,5061,6000,6566,6665,6666,6667,6668,6669,6679,6697,10080])
 const response=(status, data, sse=false)=>({status,
   headers:{'content-type':sse?'text/event-stream':'application/json','x-codex-primary-used-percent':'100',
     'set-cookie':'problem=1','x-codex-turn-state':'server-private'},
@@ -48,12 +46,7 @@ async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const quota=new Quota()
   const server=createRelay({prefix,quota,settings:()=>config,authorize,...extra,report:(...e)=>events.push(e),
     send:async req=>{calls.push(req);return fn(req,calls.length)}})
-  for(;;) {
-    server.listen(0,'127.0.0.1')
-    await once(server,'listening')
-    if(!blockedPorts.has(server.address().port))break
-    await new Promise(resolve=>server.close(resolve))
-  }
+  await listenForFetch(server)
   const address='http://127.0.0.1:'+server.address().port
   t.after(()=>{server.close();server.closeAllConnections()})
   const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
@@ -1193,6 +1186,29 @@ test('a second distinct rejection in a stateless history recovers a batch in bou
     await (await r.request('/responses',data)).text()
     assert.equal(r.calls.length,4)
   }
+})
+
+test('only a specific upstream account conflict stops client retries and leaves the original history intact',async t=>{
+  const message='The proven encrypted agent owner is currently unavailable. Preserve this task and context.'
+  let conflict=message
+  const r=await setup(t,()=>{
+    const reply=response(409,{error:{message:conflict}})
+    reply.headers['x-request-id']='trace-0123'
+    return reply
+  })
+  r.quota.update(rate(100,100))
+  const history=[{type:'compaction',encrypted_content:'window'},{type:'reasoning',id:'rs_1',encrypted_content:'reason'}]
+  const submit=()=>r.request('/responses',{...prompt,input:history})
+  const blocked=await submit()
+  assert.equal(blocked.status,400)
+  assert.match((await blocked.json()).error.message,/409.*original account.*trace-0123/)
+  assert.deepEqual(r.events.at(-1).slice(0,3),['north','owner',409])
+  conflict='Another request is still running'
+  const unrelated=await submit()
+  assert.equal(unrelated.status,409)
+  assert.equal((await unrelated.json()).error.message,conflict)
+  assert.deepEqual(r.targets(),['a.test','a.test'])
+  for(const req of r.calls)assert.deepEqual(JSON.parse(req.body).input,history)
 })
 
 test('missing remote items, unrelated 404s and billed errors never authorize a reasoning replay',async t=>{

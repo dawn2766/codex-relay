@@ -9,6 +9,18 @@ const localReasoning=item=>encryptedReasoning(item) || (item?.type==='reasoning'
 // failures. Only the latter is recoverable from an inline item.
 const missingId=error=>/^Item with id ['"](rs_[\w-]+)['"] not found\b/i.exec(error?.message)?.[1]
 
+// This gateway refusal refers to a specific upstream account. Neither an
+// automatic retry nor stripping reasoning can restore that account.
+export function ownerUnavailable(status,data,headers,key) {
+  if(status!==409 || hasOutput(data))return
+  const message=data?.error?.message??data?.message??data?.detail??data
+  if(typeof message!=='string' || !/^The proven encrypted agent owner is currently unavailable\.(?:\s|$)/.test(message))return
+  const id=headers?.['x-request-id']
+  const trace=typeof id==='string' && /^[\w.-]{1,128}$/.test(id) && !id.includes(key)?' Request ID: '+id:''
+  return 'Upstream HTTP 409. The original account for this encrypted history is unavailable. '+
+    'Keep this conversation and ask the provider to restore access. Retry after recovery or try a new branch.'+trace
+}
+
 // Never substitute a message for a compacted window. A rejection can also
 // refer to an encrypted agent message, tool input or the compaction itself.
 export function reasoningRefusal(event,status) {

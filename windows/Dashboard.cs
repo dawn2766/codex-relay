@@ -478,6 +478,7 @@ namespace CodexRelay {
         a.kind=="compactUnsupported"?"该模型无独立压缩线路，请更换压缩方式或站点":
         a.kind=="handoffUnavailable"?"无法接续，请检查自动选择和站点设置":
         a.kind=="history"?"历史条目不可用，请切回原渠道":
+        a.kind=="owner"?"上游原账号不可用，请保留对话并联系站方":
         a.kind=="encrypted"?"无法读取加密历史，请切回原渠道":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="model"?"指定模型不可用，请检查配置或切换模型":

@@ -67,7 +67,8 @@ function checkHistory(thread) {
 const ws=process.argv.includes('--ws')?new WebSocketServer({host:'127.0.0.1',port:0}):null
 // The native picker should hide the legacy direct alias on delegated sites.
 if(!ws)cfg.providers[1].compactTarget='compact'
-let connections=0,attempts=0,expired=false
+let connections=0,expired=false
+const attempts=[]
 if(ws) {
   await once(ws,'listening')
   ws.on('connection',(peer,req)=>{
@@ -96,7 +97,7 @@ if(ws) {
   })
 }
 async function connect({url}) {
-  attempts++
+  attempts.push(new URL(url).hostname)
   if(!ws || cfg.mode==='auto')throw new Error('fixture: WebSocket not supported')
   const peer=new WebSocket('ws://127.0.0.1:'+ws.address().port+'/'+new URL(url).hostname)
   await once(peer,'open')
@@ -256,7 +257,7 @@ try {
     ['chatgpt.com',ordinary],['south.test',ordinary],['chatgpt.com',ordinary]]
     .map(([site,model],i)=>[site,model,ws && i<8?'ws':'model='+model]))
   if(ws)assert.equal(connections,7)
-  else assert.equal(attempts,1,'Codex should fall back to HTTP on a rejected handshake')
+  else assert.deepEqual(attempts.sort(),['chatgpt.com','north.test','south.test'],'one failed handshake per provider')
   if(ws)console.log('OK  WebSocket reuse, model changes, fixed site and full HTTP history on return to auto')
   console.log('OK  native cache key, usage, prefix, ordered tool and message history across reconnect and provider changes')
   console.log('OK  native model/list, same-ID sites, manual ID, explicit subscription, pinned default and live removal')

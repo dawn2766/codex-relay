@@ -108,11 +108,11 @@ try {
   assert.ok(results.every(r=>r.status==='completed'))
   assert.deepEqual(calls.map(c=>c.host),[official,official,official,'first.test','other.test','other.test',
     'other.test',official,'other.test','other.test','first.test',official,official])
-  assert.deepEqual(calls.map(c=>c.protocol),[...Array(10).fill('ws'),'http','http','http'])
+  assert.deepEqual(calls.map(c=>c.protocol),[...Array(10).fill('ws'),'http','ws','ws'])
   assert.deepEqual(results.map(r=>r.usage.cachedInputTokens),[512,1024,1536,2048,2560,3072,3584,4096,4608])
   for(const [i,{data,turn}] of calls.entries()) {
     assert.equal(data.prompt_cache_key,thread)
-    assert.equal(data.previous_response_id,[1,2,5,9].includes(i)?'resp_'+i:i===0?warmed:undefined)
+    assert.equal(data.previous_response_id,[1,2,5,9,12].includes(i)?'resp_'+i:i===0?warmed:undefined)
     if(!i || data.previous_response_id)continue
     const history=JSON.stringify(data.input)
     for(let n=1;n<=turn;n++){

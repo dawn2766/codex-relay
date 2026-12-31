@@ -124,13 +124,15 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 | 指定官方模型，或「仅官方」下的普通模型 | 使用官方订阅的设置 |
 | 指定站点模型，或「固定站点」下的普通模型 | 使用该站设置。关联的 Codex 服务商若明确设置 `supports_websockets = false`，仍使用 HTTP |
 | 「自动选择」下的普通模型 | 先按订阅额度、预留值和站点顺序确定来源，再使用对应的传输设置。只支持 HTTP 的站点保持原优先级 |
-| 上下文压缩 | 开启委托压缩后，固定或指定该站的模型使用 HTTP 获取完整输入。原生压缩有时复用已有 WebSocket。独立压缩接口遇到触发项时让 Codex 改用 HTTP |
+| 上下文压缩 | 原生压缩可以复用 WebSocket。独立接口、委托压缩或无法从握手确定压缩去向时，使用 HTTP 提交完整历史。仅委托压缩的站点在普通推理时仍可用 WebSocket。选择「压缩后继续自动选择」的固定或指定站点保留 HTTP 以判断历史归属 |
 
 [WebSocket 续传](https://developers.openai.com/api/docs/guides/websocket-mode/)只需发送新增内容和上一条回复的 ID，能减少多轮对话和工具调用的重复上传。首字时间和断流情况也受站点实现与网络影响。
 
 **自动切站**　每次发送前都重新检查路由，包括提交工具结果时。额度信息不足时沿用原有的等待和预留规则。切换模式或额度变化不会打断正在生成的回复。下一次请求若需换站，Relay 会在发送前关闭旧连接，由 Codex 带完整历史重连。界面可能短暂显示正在重连。旧站的回复 ID 不会传给新站，依赖原站文件 ID 的输入也不能自动转站。不同站点的提示缓存可能需要重新建立。
 
-**回退 HTTP**　只有 Codex 发起 WebSocket 连接时，Relay 才会尝试使用它。来源未启用 WebSocket、握手失败或无法判断模型时，Relay 返回 426，让 Codex 改用 HTTP，按相同的规则选站。第三方站点握手失败后，当前转发进程会暂停尝试该站的 WebSocket 60 秒。已有对话可能继续使用 HTTP，之后可用新对话重试。若站点握手成功却不兼容 Responses 消息，请关闭该站的 WebSocket 选项。
+**临时使用 HTTP**　Relay 只在 Codex 请求升级时尝试 WebSocket。只要有来源已开启 WebSocket 且可用，已识别的桌面端对话即使临时选到 HTTP 站点，下一次请求仍能重新选择协议。握手失败后，Relay 会暂停尝试该来源的 WebSocket 60 秒，期间的请求按相同规则走 HTTP。若握手成功但站点不兼容 Responses 消息，请关闭该站的 WebSocket 选项。
+
+此时本机连接与上游协议可以不同。Relay 在本机接收一条完整请求，把上游 HTTP 的流式事件逐条转发，随后关闭本机连接。下一次由 Codex 携带完整历史重连，回到支持 WebSocket 的站点后可以恢复增量续传。「最近推理」显示实际使用的上游协议。
 
 **预热与计费**　有些站点会把预热当作正式生成并收费。Relay 会拦截发往第三方站点的自动预热，发送第一条消息时 Codex 可能需要重新连接。官方订阅保留原生预热。手动测试第三方模型仍可能计费。
 
@@ -158,6 +160,7 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 | 压缩返回普通回复，或提示 `expected exactly one compaction output item` | 可尝试本站的[独立压缩接口](https://developers.openai.com/api/docs/guides/compaction/)。两种方式均不可用时，选择兼容的渠道，或勾选「通过其他渠道压缩」。 |
 | 独立压缩返回 422，提示 `all candidates were removed by api_format` | 该站当前没有接受这一压缩格式的模型线路。自动模式可在明确拒绝且无输出和用量时尝试下一个可用站点。固定站点或指定模型请手动换站。普通推理不受该压缩错误影响。 |
 | `Item with id 'rs_…' not found` 或 `invalid_encrypted_content` | 若是随请求提交的推理条目，Relay 会尝试在同一渠道恢复可读摘要。若无法读取的是压缩项，请切回生成它的渠道。 |
+| 上游 409，提示 `The proven encrypted agent owner is currently unavailable` | 站点报告原账号暂时不可用。请保留原会话，将请求 ID 交给站方，待恢复后重试。也可以尝试新建分支，但新分支未必可用。Relay 对这条明确拒绝向客户端返回不可重试的 400，提示中保留上游 409 和可用的请求 ID。不会删除历史、换站或反复提交。其他 409 保留原处理。 |
 
 **独立压缩只影响选中的站点。** 对末尾带 `compaction_trigger` 且不依赖远程引用的流式请求，Relay 将有序历史发往同站的 `/responses/compact`，省略触发标记和该接口不接受的 `configuration_update`。仅当返回的窗口包含一个有效压缩项，且没有 Codex 无法保留的其他内容时，才转换为流式结果。普通回答不能代替压缩项。收到无效的成功响应后，Relay 不会自动再发起一次生成。
 
@@ -303,7 +306,7 @@ Relay 只对标明 `codex-im` 的本机模型推理和上下文压缩请求应�
 
 如果官方流式响应使用 gzip、zstd、br 或 deflate，Relay 会边转发边解压读取额度。Codex 收到的仍是原始压缩数据。第三方的流式回复直接转发，不参与官方额度判断。服务端应遵守客户端的 `Accept-Encoding`。本次测试的 Codex 声明支持 zstd 和 gzip，强制返回其他压缩格式可能导致客户端重试。
 
-**为什么会看到 426？** 这是通知 Codex 改用 HTTP 的握手响应。详见 [WebSocket 与 HTTP](#websocket-与-http)。
+**为什么会看到 426？** 如果所有来源都关闭 WebSocket，或无法确认客户端身份与协议，Relay 仍可返回 426。[当前版本的 Codex](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/client.rs#L2236-L2248) 收到 426 后，可能在当前会话实例内一直使用 HTTP。Relay 不会强制改写已有的 HTTP 请求。若升级前的对话一直使用 HTTP，可等任务结束后完整退出并重启 Codex，再恢复该对话，或新建对话。详见 [WebSocket 与 HTTP](#websocket-与-http)。
 
 **固定站点与直连还有什么区别？** Relay 发送前核对当前登录和站点设置。未委托压缩时，固定站点不按订阅余量改道。Relay 不导入服务商的自定义请求头、查询参数或重试策略。需要这些配置时可选择 Codex 直连。Codex 为内置入口生成的工具说明和部分请求元数据也可能与直连不同，Relay 保留实际的工具定义。
 
