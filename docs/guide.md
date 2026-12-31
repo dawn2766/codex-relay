@@ -160,7 +160,11 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 | 压缩返回普通回复，或提示 `expected exactly one compaction output item` | 可尝试本站的[独立压缩接口](https://developers.openai.com/api/docs/guides/compaction/)。两种方式均不可用时，选择兼容的渠道，或勾选「通过其他渠道压缩」。 |
 | 独立压缩返回 422，提示 `all candidates were removed by api_format` | 该站当前没有接受这一压缩格式的模型线路。自动模式可在明确拒绝且无输出和用量时尝试下一个可用站点。固定站点或指定模型请手动换站。普通推理不受该压缩错误影响。 |
 | `Item with id 'rs_…' not found` 或 `invalid_encrypted_content` | 若是随请求提交的推理条目，Relay 会尝试在同一渠道恢复可读摘要。若无法读取的是压缩项，请切回生成它的渠道。 |
-| 上游 409，提示 `The proven encrypted agent owner is currently unavailable` | 站点报告原账号暂时不可用。请保留原会话，将请求 ID 交给站方，待恢复后重试。也可以尝试新建分支，但新分支未必可用。Relay 对这条明确拒绝向客户端返回不可重试的 400，提示中保留上游 409 和可用的请求 ID。不会删除历史、换站或反复提交。其他 409 保留原处理。 |
+| 上游 409，提示 `The proven encrypted agent owner is currently unavailable` | 站点报告原账号暂时不可用。请让 Codex 在原会话自动重试。Relay 保留原错误和请求 ID，不因这条错误删减历史、切站或改变缓存键。若站点持续拒绝，请保留原会话，将请求 ID 交给站方核查。 |
+
+**原会话恢复**　Codex 可在 WebSocket 重连时发送完整历史。Relay 优先保留上游等待提示。同一轮在同一来源连续收到明确的原账号不可用拒绝，且上游没有指定重试方式时，首次由 Codex 快速重试，随后按次建议等待 2、8、30、60 秒。Relay 不增加请求次数。等待期间可以取消。客户端重试次数有限，原账号持续不可用时任务仍会暂停。
+
+**分支与缓存**　普通新聊天没有原对话历史。从原会话创建分支可以保留分支点前的上下文，包括已有压缩项。分支有新的会话标识，默认缓存键也会变化。优先在原会话恢复可保留缓存键和输入前缀，实际缓存命中还取决于站点调度和缓存有效期。
 
 **独立压缩只影响选中的站点。** 对末尾带 `compaction_trigger` 且不依赖远程引用的流式请求，Relay 将有序历史发往同站的 `/responses/compact`，省略触发标记和该接口不接受的 `configuration_update`。仅当返回的窗口包含一个有效压缩项，且没有 Codex 无法保留的其他内容时，才转换为流式结果。普通回答不能代替压缩项。收到无效的成功响应后，Relay 不会自动再发起一次生成。
 

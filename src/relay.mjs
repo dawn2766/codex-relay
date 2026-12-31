@@ -12,6 +12,9 @@ import {OFFICIAL,MAX_BODY,readBody,decode,parseJSON,isAlias,validModel,aliasHint
 
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
+// Leave the first reconnect fast. Give a temporarily unavailable owner
+// time to return without adding attempts or holding requests in Relay.
+const OWNER_RETRY_SECONDS=[0,2,8,30,60]
 const TURN_STATE='x-codex-turn-state'
 const turnKey=(account,meta,headers)=>meta?.turn_id && JSON.stringify([account,meta.thread_id??headers['thread-id'],meta.turn_id])
 // A new key can represent a different upstream account. Never keep the raw
@@ -49,7 +52,10 @@ async function readModelRequest(req) {
 async function forward(res,remote,site) {
   if(res.frames) {
     if(remote.status===200 && isSSE(remote.headers))return res.frames(remote,site)
-    const error=parseJSON(await smallReply(remote))?.error
+    const bytes=await smallReply(remote)
+    const data=parseJSON(bytes)
+    const message=remote.status===409 && (data?.message??data?.detail??(typeof data==='string'?data:bytes?.toString()))
+    const error=data?.error??(ownerUnavailable(remote.status,message)?{message}:undefined)
     if(!remote.bytes)(remote.source??remote.stream).destroy?.()
     return res.fail(remote.status>=400?remote.status:400,error??{type:'codex_relay_error',
       message:'Expected a Responses stream. Upstream HTTP '+remote.status+'.'},remote.headers)
@@ -204,6 +210,17 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     quota.denied(account,until,model,activeLimit)
     changed()
     return true
+  }
+
+  const ownerFailures=new Map()
+  function ownerDelay(turn,site,model,headers) {
+    if(!turn || (headers && Object.keys(headers).some(k=>/^(retry-after(-ms)?|x-should-retry)$/i.test(k))))return
+    const key=JSON.stringify([turn,site,model])
+    const now=quota.now(),last=ownerFailures.get(key)
+    const attempt=last && now-last.at<120?last.attempt+1:0
+    if(!last && ownerFailures.size>=MAX_RECENT_TURNS)ownerFailures.delete(ownerFailures.keys().next().value)
+    ownerFailures.set(key,{at:now,attempt})
+    return OWNER_RETRY_SECONDS[attempt]
   }
 
   // Codex echoes the first state of a turn even when we change destinations
@@ -578,10 +595,10 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       }
       const bytes=await smallReply(remote)
       const json=parseJSON(bytes)
-      const owner=ownerUnavailable(status,json??(status===409 && bytes?.toString()),remote.headers,site.key)
-      if(owner) {
-        report(site.id,'owner',409)
-        return localError(res,400,owner)
+      const owner=ownerUnavailable(status,json??(status===409 && bytes?.toString()))
+      if(owner && !data.previous_response_id && !signal.aborted && allowed()) {
+        const seconds=ownerDelay(turn,siteBinding(site),model,remote.headers)
+        if(seconds)remote.headers['retry-after']=String(seconds)
       }
       const compact=endpoint==='/responses/compact'
       const unsupported=compact && unsupportedCompact(status,json)
@@ -589,7 +606,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       // A replaced site cannot pause its successor. The next candidate
       // rechecks its own binding and the current mode before dispatch.
       if(hold && allowed())availability.mark(site,model,scope,hold)
-      report(site.id,unsupported?'compactUnsupported':json?.error?.code==='invalid_encrypted_content'?'encrypted':
+      report(site.id,owner?'owner':unsupported?'compactUnsupported':json?.error?.code==='invalid_encrypted_content'?'encrypted':
         status===404 && reasoningRefusal(json,status)?'history':'rejected',status)
       if(hold)continue
       // A site's credentials and quota must not log Codex out of ChatGPT
@@ -757,6 +774,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     const destinationKey=site?siteBinding(site):OFFICIAL
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,compactHttp,
+      turnState:turn=>turns.get(turnKey(account,turn,source))?.get(destinationKey),
+      ownerDelay:(turn,headers)=>ownerDelay(turnKey(account,turn,source),destinationKey,model,headers),
       prepareHistory:(body,thread)=>history.prepare(body,account,destinationKey,thread??source['thread-id']),
       authorize:()=>authorize(account),active:prepare,auto,refused,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},

@@ -1188,20 +1188,23 @@ test('a second distinct rejection in a stateless history recovers a batch in bou
   }
 })
 
-test('only a specific upstream account conflict stops client retries and leaves the original history intact',async t=>{
+test('account conflicts preserve HTTP status, diagnostics and upstream retry hints',async t=>{
   const message='The proven encrypted agent owner is currently unavailable. Preserve this task and context.'
   let conflict=message
   const r=await setup(t,()=>{
     const reply=response(409,{error:{message:conflict}})
     reply.headers['x-request-id']='trace-0123'
+    reply.headers['retry-after']='2'
     return reply
   })
   r.quota.update(rate(100,100))
   const history=[{type:'compaction',encrypted_content:'window'},{type:'reasoning',id:'rs_1',encrypted_content:'reason'}]
   const submit=()=>r.request('/responses',{...prompt,input:history})
   const blocked=await submit()
-  assert.equal(blocked.status,400)
-  assert.match((await blocked.json()).error.message,/409.*original account.*trace-0123/)
+  assert.equal(blocked.status,409)
+  assert.equal(blocked.headers.get('retry-after'),'2')
+  assert.equal(blocked.headers.get('x-request-id'),'trace-0123')
+  assert.equal((await blocked.json()).error.message,message)
   assert.deepEqual(r.events.at(-1).slice(0,3),['north','owner',409])
   conflict='Another request is still running'
   const unrelated=await submit()
@@ -1209,6 +1212,44 @@ test('only a specific upstream account conflict stops client retries and leaves 
   assert.equal((await unrelated.json()).error.message,conflict)
   assert.deepEqual(r.targets(),['a.test','a.test'])
   for(const req of r.calls)assert.deepEqual(JSON.parse(req.body).input,history)
+})
+
+test('only repeated owner unavailability extends the native retry window on that turn and site',async t=>{
+  const message='The proven encrypted agent owner is currently unavailable.'
+  const code='encrypted_agent_recovery_owner_unavailable'
+  let event={error:{code,message}},hints={}
+  const r=await setup(t,()=>{
+    const reply=response(409,event)
+    Object.assign(reply.headers,hints)
+    return reply
+  })
+  r.config.mode='north'
+  const send=async(turn='turn')=>{
+    const reply=await r.request('/responses',prompt,{'x-codex-turn-metadata':JSON.stringify({turn_id:turn})})
+    assert.equal(reply.status,409)
+    assert.deepEqual(await reply.json(),event)
+    return reply.headers.get('retry-after')
+  }
+  for(const reason of ['delivery_pending','route_changed','owner_conflict','wire_changed','store_unavailable']) {
+    event={error:{message,code:'encrypted_agent_recovery_'+reason}}
+    assert.equal(await send(),null)
+  }
+  event={error:{message,code},usage:{input_tokens:1}}
+  assert.equal(await send(),null)
+  event={error:{message,code}}
+  hints={'retry-after':'17'}
+  assert.equal(await send(),'17')
+  hints={}
+  assert.equal(await send(),null)
+  assert.equal(await send(),'2')
+  assert.equal(await send('other'),null)
+  r.config.mode='studio'
+  assert.equal(await send(),null)
+  r.config.mode='north'
+  for(const delay of ['8','30','60',null])assert.equal(await send(),delay)
+  r.quota.now=()=>Math.floor(Date.now()/1000)+121
+  assert.equal(await send(),null)
+  assert.ok(r.calls.every(req=>JSON.parse(req.body).prompt_cache_key===prompt.prompt_cache_key))
 })
 
 test('missing remote items, unrelated 404s and billed errors never authorize a reasoning replay',async t=>{

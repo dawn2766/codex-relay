@@ -46,7 +46,7 @@ async function fixture(t,respond) {
 test('a real turn on a speculative handshake uses HTTP metadata and only its own site state',{timeout:5000},async t=>{
   const f=await fixture(t,()=>reply(Readable.from([Buffer.from(frame(done))]),{[state]:'first-state'}))
   const client_metadata={[meta]:turn,thread_id:'thread'}
-  const body={...user,client_metadata:{...client_metadata,'x-codex-ws-stream-request-start-ms':'123',
+  const body={...user,client_metadata:{...client_metadata,[state]:'foreign','x-codex-ws-stream-request-start-ms':'123',
     ws_request_header_x_openai_internal_codex_responses_lite:'true'}}
   for(const handshake of [JSON.stringify({model,request_kind:'prewarm'}),turn]) {
     const {events,closed}=await f.submit(body,handshake)
@@ -105,14 +105,27 @@ test('JSON errors retain request failures but hide the site key and subscription
   }
 })
 
-test('a paid SSE refusal cannot surface as a subscription login or a repeatable owner error',{timeout:5000},async t=>{
+test('a bridged 409 keeps the provider message, request ID and retry delay',{timeout:5000},async t=>{
+  const message='The proven encrypted agent owner is currently unavailable.'
+  const f=await fixture(t,()=>({status:409,headers:{'content-type':'text/plain','x-request-id':'trace','retry-after':'4'},
+    stream:Readable.from([Buffer.from(message)])}))
+  const {events,closed}=await f.submit()
+  await closed
+  assert.deepEqual(events,[{type:'error',status:409,error:{message},headers:{'x-request-id':'trace','retry-after':'4'}}])
+  assert.equal(f.requests.length,1)
+})
+
+test('paid SSE hides key errors and preserves native 409 retries',{timeout:5000},async t=>{
   for(const [status,message] of [[401,'fixture-first'],[409,'The proven encrypted agent owner is currently unavailable.']]) {
     const failure={type:'error',status,error:{message}}
     const f=await fixture(t,()=>reply(Readable.from([Buffer.from(frame(failure))])))
     const {events,closed}=await f.submit()
     assert.equal(await closed,1000)
-    assert.equal(events[0].status,400)
-    assert.equal(events[0].error.code,status===409?'history_owner_unavailable':'provider_error')
+    if(status===409)assert.deepEqual(events,[failure])
+    else {
+      assert.equal(events[0].status,400)
+      assert.equal(events[0].error.code,'provider_error')
+    }
     assert.doesNotMatch(JSON.stringify(events),/fixture-first/)
     assert.equal(f.requests.length,1)
   }

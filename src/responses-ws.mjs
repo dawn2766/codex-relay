@@ -118,11 +118,9 @@ const errorStatus=e=>Number(e.status??e.status_code??e.response?.error?.status??
 // second retry loop over HTTP. Codex treats a WS 403 as retryable.
 function siteFailure(event,bytes,key) {
   const status=errorStatus(event)
-  const owner=ownerUnavailable(status,event.response??event,event.headers,key)
-  if(!owner && !limitError(event) && ![401,407].includes(status) &&
+  if(!limitError(event) && ![401,407].includes(status) &&
     !bytes.includes(key) && !bytes.includes('invalid_api_key'))return
-  return {type:'invalid_request_error',code:owner?'history_owner_unavailable':'provider_error',
-    message:owner || 'Check the selected provider’s key and balance.'}
+  return {type:'invalid_request_error',code:'provider_error',message:'Check the selected provider’s key and balance.'}
 }
 
 // Codex remembers a 426 for the whole session. On a mixed route keep the
@@ -197,6 +195,8 @@ export function bridgeHttp({req,socket,head,connections,dispatch,hints,slug}) {
             headers['x-openai-internal-codex-responses-lite']='true'
           delete fields.ws_request_header_x_openai_internal_codex_responses_lite
           delete fields['x-codex-ws-stream-request-start-ms']
+          // HTTP carries this only in the destination-bound request header.
+          delete fields['x-codex-turn-state']
         }
         await dispatch({url:req.url,socket,headers,method:'POST',frame:body},{fail,frames,signal:abort.signal})
       } catch {stop()}
@@ -210,13 +210,13 @@ export function bridgeHttp({req,socket,head,connections,dispatch,hints,slug}) {
 // its full history. Only an explicit validation rejection before any other
 // frame permits bounded recovery on the same socket.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,compactHttp,
-  observe,report,active,connections,auto,refused,prepareHistory}) {
+  observe,report,active,connections,auto,refused,prepareHistory,turnState,ownerDelay}) {
   const WebSocket=sockets()
   socket.once('close',()=>peer.terminate())
   accept(req,socket,head,headers,client=>{
     const stop=()=>{client.terminate();peer.terminate()}
     let busy=false,checking=false,draining=false,paused=false,last,timer
-    let portable,opening,cacheKey,thread,plan,remember
+    let portable,opening,cacheKey,thread,plan,remember,ownerTurn
     const opened=Date.now()
     let seen
     const stale=(now=Date.now())=>now-opened>=MAX_AGE || now-seen>=2*HEARTBEAT
@@ -260,7 +260,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(body?.type==='response.cancel' && busy) {
         // A late refusal must not trigger failover for a cancelled request.
         opening=false
-        plan=remember=undefined
+        plan=remember=ownerTurn=undefined
         return peer.send(bytes,{binary:false})
       }
       const meta=turnMetadata(body)
@@ -292,10 +292,24 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         }
         if(site && (!await authorize() || !allowed()))return stop()
         if(stale() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
+        const fields=body.client_metadata
+        let changed=false
+        // A reconnect can echo the first provider's state inside the frame,
+        // even after the handshake switched to another provider.
+        if(fields?.['x-codex-turn-state']) {
+          const state=turnState(meta?.turn_id?meta:fields)
+          changed=state!==fields['x-codex-turn-state']
+          if(state)fields['x-codex-turn-state']=state
+          else delete fields['x-codex-turn-state']
+        }
         let payload=relayBody(body,bytes,model,!site)
         plan=prepareHistory(body,thread)
         if(plan?.initial)payload=Buffer.from(JSON.stringify(plan.initial))
+        else if(changed && payload===bytes)payload=Buffer.from(JSON.stringify(body))
         if(body.generate!==false)report('ws',101)
+        // Codex can reconstruct a rejected delta on a new connection.
+        // Back off only on repeated refusals of complete inputs.
+        if(site && !body.previous_response_id)ownerTurn=meta?.turn_id?meta:fields
         checking=false
         busy=true
         client.pause()
@@ -307,6 +321,8 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     })
     peer.on('message',(bytes,binary)=>{
       if(client.readyState!==WebSocket.OPEN)return
+      const firstTurn=ownerTurn
+      ownerTurn=undefined
       // Forward deltas without JSON parsing. Only inspect protocol events
       // that change quota, history ownership or in-flight status.
       if(plan || opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
@@ -344,8 +360,14 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
             const status=errorStatus(event)
             if(refused(event,status,auto && opening && portable && !draining))return stop()
             const replacement=site && siteFailure(event,bytes,site.key)
-            if(replacement?.code==='history_owner_unavailable')report('owner',409)
-            else report(error?.code==='invalid_encrypted_content'?'encrypted':'wsError',0)
+            if(site && ownerUnavailable(status,event.response??event)) {
+              report('owner',409)
+              if(firstTurn && !binary && !draining && !replacement && bytes.length<=65536 &&
+                 event.type==='error' && allowed(true)) {
+                const seconds=ownerDelay(firstTurn,event.headers)
+                if(seconds)bytes=JSON.stringify({...event,headers:{...event.headers,'retry-after':String(seconds)}})
+              }
+            } else report(error?.code==='invalid_encrypted_content'?'encrypted':'wsError',0)
             if(replacement) {
               bytes=JSON.stringify({type:'error',status:400,error:replacement})
               binary=false

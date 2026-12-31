@@ -9,16 +9,14 @@ const localReasoning=item=>encryptedReasoning(item) || (item?.type==='reasoning'
 // failures. Only the latter is recoverable from an inline item.
 const missingId=error=>/^Item with id ['"](rs_[\w-]+)['"] not found\b/i.exec(error?.message)?.[1]
 
-// This gateway refusal refers to a specific upstream account. Neither an
-// automatic retry nor stripping reasoning can restore that account.
-export function ownerUnavailable(status,data,headers,key) {
-  if(status!==409 || hasOutput(data))return
-  const message=data?.error?.message??data?.message??data?.detail??data
-  if(typeof message!=='string' || !/^The proven encrypted agent owner is currently unavailable\.(?:\s|$)/.test(message))return
-  const id=headers?.['x-request-id']
-  const trace=typeof id==='string' && /^[\w.-]{1,128}$/.test(id) && !id.includes(key)?' Request ID: '+id:''
-  return 'Upstream HTTP 409. The original account for this encrypted history is unavailable. '+
-    'Keep this conversation and ask the provider to restore access. Retry after recovery or try a new branch.'+trace
+// Other 409s can indicate delivery pending, a different route, or a
+// conflict between owners. Never reinterpret a different structured code.
+export function ownerUnavailable(status,data) {
+  if(status!==409 || !data || hasOutput(data) || data.response || data.usage || data.error?.usage)return false
+  const error=data.error??data
+  if(error.code)return error.code==='encrypted_agent_recovery_owner_unavailable'
+  const message=error.message??error.detail??error
+  return typeof message==='string' && /^The proven encrypted agent owner is currently unavailable\.(?:\s|$)/.test(message)
 }
 
 // Never substitute a message for a compacted window. A rejection can also

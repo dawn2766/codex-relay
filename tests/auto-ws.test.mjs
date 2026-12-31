@@ -554,7 +554,7 @@ test('enabling standalone compaction blocks the trigger on existing and new WS c
   assert.deepEqual(f.calls,[])
 })
 
-test('a provider owner conflict is terminal and does not advance the site or replay history',async t=>{
+test('a provider owner conflict stays retryable without advancing the site or replaying history',async t=>{
   const f=await fixture(t)
   f.balance(98)
   const ws=await f.open()
@@ -564,9 +564,7 @@ test('a provider owner conflict is terminal and does not advance the site or rep
   await f.submit(ws,body)
   send(f.peer,conflict)
   const result=await receive(ws)
-  assert.equal(result.type,'error')
-  assert.equal(result.status,400)
-  assert.match(result.error.message,/409.*trace-123/)
+  assert.deepEqual(result,conflict)
   assert.deepEqual(f.reports.at(-1),['north','owner'])
   const next=await f.open()
   assert.equal(f.target,'north.test')
@@ -750,6 +748,27 @@ test('only the same site can recover its HTTP turn state when WS resumes',async 
   const north=await f.open(turn)
   assert.equal(f.request[state],'first')
   north.close()
+})
+
+test('a WS frame may echo only its own destination and turn state',async t=>{
+  const f=await fixture(t)
+  const state='x-codex-turn-state',meta='x-codex-turn-metadata'
+  const turn={thread_id:'session',turn_id:'turn'}
+  const submit=(ws,token,labels=turn)=>f.submit(ws,{...user,client_metadata:{[meta]:labels,[state]:token}})
+  f.headers={[state]:'first'}
+  const first=await f.open(turn)
+  await submit(first,'first')
+  assert.equal(f.calls.at(-1).client_metadata[state],'first')
+  first.close()
+  f.balance(98)
+  f.headers={[state]:'second'}
+  const next=await f.open(turn)
+  await submit(next,'first')
+  assert.equal(f.calls.at(-1).client_metadata[state],'second')
+  send(f.peer,done)
+  await receive(next)
+  await submit(next,'first',{...turn,turn_id:'later'})
+  assert.equal(f.calls.at(-1).client_metadata[state],undefined)
 })
 
 test('a handshake state stays with its source even if Codex falls back before the first frame',async t=>{
