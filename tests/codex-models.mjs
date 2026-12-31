@@ -5,7 +5,7 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline'
 import {Readable} from 'node:stream'
-import {existsSync,mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
+import {copyFileSync,existsSync,mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {fixtureEnv} from './codex-client.mjs'
@@ -102,7 +102,7 @@ async function connect({url}) {
 }
 const reply=(value,headers={})=>({status:200,headers:{'content-type':'application/json',...headers},
   stream:Readable.from([Buffer.from(typeof value==='string'?value:JSON.stringify(value))])})
-let listings=0
+const listings=[]
 const relay=createRelay({prefix,settings:()=>cfg,quota:new Quota(),connect,send:async req=>{
   const {hostname,pathname}=new URL(req.url)
   if(pathname.endsWith('/accounts/check')) {
@@ -113,8 +113,9 @@ const relay=createRelay({prefix,settings:()=>cfg,quota:new Quota(),connect,send:
   if(pathname.endsWith('/usage'))return reply({plan_type:'plus',rate_limit:{allowed:true,limit_reached:false,
     primary_window:{used_percent:17,limit_window_seconds:18000,reset_after_seconds:300,reset_at:Math.floor(Date.now()/1000)+300}}})
   if(pathname.endsWith('/models')){
-    listings++
-    return reply({models:[normal]},{etag:'"official"'})
+    listings.push(req.headers.originator)
+    const etag=!ws && req.headers.originator==='other-client'?'"other"':'"official"'
+    return reply({models:[normal]},{etag})
   }
   if(!pathname.endsWith('/responses'))return {...reply({}),status:404}
   const raw=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
@@ -129,8 +130,11 @@ await once(relay,'listening')
 const url='http://127.0.0.1:'+relay.address().port+prefix
 const parent=realpathSync(tmpdir()),dir=mkdtempSync(join(parent,'codexrelay-picker-'))
 const executable=process.env.CODEX_APP_RUNTIME_CLI_PATH||'codex'
-function launch(name) {
-  const proc=spawn(executable,['app-server','--stdio'],{env:fixtureEnv(dir),cwd:dir,
+function launch(name,home=dir) {
+  const env=fixtureEnv(home)
+  // Prefetch can precede initialize. Pin distinct origins for the ETag test.
+  if(!ws)env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE=name
+  const proc=spawn(executable,['app-server','--stdio'],{env,cwd:home,
     windowsHide:true,timeout:30000,stdio:['pipe','pipe','ignore']})
   const rpc=(method,id,params)=>proc.stdin.write(JSON.stringify({method,id,params})+'\n')
   rpc('initialize',1,{clientInfo:{name,title:'Relay fixture',version:'1.0.0'},capabilities:{experimentalApi:true}})
@@ -143,9 +147,12 @@ async function stop(proc) {
   await stopped
 }
 
-// The second process prefetches before initialize, even with a fresh cache.
 async function refreshFromOtherClient() {
-  const {proc,rpc}=launch('other-client')
+  // Share Desktop's cache in the WebSocket run. A fresh HTTP client must
+  // fetch its own list even if model/list beats the startup prefetch.
+  const home=ws?dir:mkdtempSync(join(dir,'other-'))
+  if(!ws)for(const file of ['auth.json','config.toml'])copyFileSync(join(dir,file),join(home,file))
+  const {proc,rpc}=launch('other-client',home)
   try {
     for await(const line of createInterface({input:proc.stdout})) {
       const {id,error,result}=JSON.parse(line)
@@ -173,7 +180,7 @@ try {
     assert.equal(usage.rateLimits.primary.usedPercent,17)
     assert.deepEqual(await subscriptionAuth(executable),{login:'chatgpt',accountId:'test',token:dummy})
   } finally {process.env=env}
-  assert.equal(listings,0)
+  assert.equal(listings.length,0)
   assert.equal(existsSync(join(dir,'models_cache.json')),false)
   const desktop=launch('Codex Desktop')
   proc=desktop.proc
@@ -191,12 +198,15 @@ try {
         'South · '+ordinary,'South · '+custom])
       assert.deepEqual(list.filter(m=>m.isDefault).map(m=>m.id),[ordinary])
       if(id===2) {
-        const before=listings
+        const before=listings.length
         assert.deepEqual(await refreshFromOtherClient(),list.map(m=>m.id))
-        assert.ok(listings>before)
+        assert.ok(listings.length>before)
+        if(!ws)assert.deepEqual([...new Set(listings)],['Codex Desktop','other-client'])
         rpc('model/list',5,{})
         continue
       }
+      // A startup prefetch can race model/list. Count only subsequent turns.
+      listings.length=0
       models=[list[3].id,list[3].id,list[3].id,list[5].id,list[2].id,list[1].id,ordinary,ordinary]
       rpc('thread/start',3,{model:models[0],cwd:dir,ephemeral:true,dynamicTools:[tool],approvalPolicy:'never',sandbox:'read-only'})
     }
@@ -221,14 +231,17 @@ try {
       // Keep the ordinary model selected but change the destination. The
       // old pinned socket must close before Codex retries with full input.
       if(step===7){
-        assert.equal(listings,2,'unchanged turns must not keep refreshing the catalog')
+        assert.deepEqual(listings,[],'unrelated ETags must not refresh the catalog on unchanged turns')
         cfg.mode='auto';cfg.providers=[];cfg.officialModels=[]
+        // A refresh in the other cache must not consume Desktop's removal hint.
+        if(!ws)assert.deepEqual(await refreshFromOtherClient(),[ordinary])
       }
       if(step<models.length)ask()
       else rpc('model/list',4,{})
     }
     if(id===4) {
       assert.deepEqual(result.data.map(m=>m.id),[ordinary])
+      if(!ws)assert.deepEqual([...new Set(listings)],['other-client','Codex Desktop'])
       refreshed=true
       break
     }

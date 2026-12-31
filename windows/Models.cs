@@ -206,7 +206,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.20.1";
+    public const string Version="1.20.2";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
         (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");

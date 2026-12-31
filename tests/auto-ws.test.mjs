@@ -55,6 +55,7 @@ async function fixture(t,autoPong=true) {
       originator:'Codex Desktop',authorization:'Bearer subscription-key','chatgpt-account-id':account,
       'x-codex-turn-metadata':JSON.stringify({model,...meta})}})
     client.on('error',reject)
+    client.once('upgrade',res=>{f.upgradeHeaders=res.headers})
     client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
     client.once('open',()=>{f.peer=f.peers.at(-1);resolve(client)})
   })
@@ -124,6 +125,34 @@ test('recent inference distinguishes automatic WS and explicit manual-only HTTP 
   assert.equal(f.route,'model')
   assert.deepEqual(http,['chatgpt.com',manual.id+'.test'])
   assert.equal(f.calls.length,1)
+})
+
+test('WebSocket hints follow the requesting client and preserve live official updates',async t=>{
+  const f=await fixture(t)
+  f.cfg.officialModels=[model]
+  f.http=async req=>({status:200,headers:{etag:JSON.stringify(req.headers.originator)},
+    stream:Readable.from([Buffer.from(JSON.stringify({models:[{slug:model,visibility:'list'}]}))])})
+  const list=async originator=>{
+    const headers={originator,authorization:'Bearer sub','chatgpt-account-id':account}
+    const reply=await fetch(f.url.replace(/responses$/,'models?client_version=0.180.0'),{headers})
+    await reply.json()
+    return reply.headers.get('etag')
+  }
+  const desktop=await list('Codex Desktop')
+  assert.notEqual(await list('codex_cli_rs'),desktop)
+  f.balance(95)
+  f.headers={'x-models-etag':'"site"'}
+  const site=await f.open()
+  assert.equal(f.target,'north.test')
+  assert.equal(f.upgradeHeaders['x-models-etag'],desktop)
+  site.close()
+  f.cfg.mode='official'
+  f.headers={'x-models-etag':'"updated"'}
+  const official=await f.open()
+  assert.equal(f.target,'chatgpt.com')
+  assert.match(f.upgradeHeaders['x-models-etag'],/^"relay-/)
+  assert.notEqual(f.upgradeHeaders['x-models-etag'],desktop)
+  official.close()
 })
 
 test('automatic handshake protects both reserves, waits for fresh usage and respects site order',async t=>{

@@ -3,11 +3,17 @@ import {hash} from 'node:crypto'
 // Slugs are stable across reordering and key rotation. A different endpoint
 // must never inherit a saved thread, even if it reuses the same site ID.
 const digest=values=>hash('sha256',JSON.stringify(values)).slice(0,24)
+const clientKey=(headers,origin=headers.originator)=>headers['chatgpt-account-id']+'\0'+origin
+const MAX_CLIENTS=16
+// Briefly notify other instances of the same client. Echoing a matching tag
+// indefinitely would renew Codex's cache without checking the upstream list.
+const ECHO_MS=60_000
 
 export class ModelCatalog {
   routes=new Map()
   revision=''
-  etag=''
+  fallback=''
+  tags=new Map()
   // Remember removed models until the worker retires. Open conversations
   // can keep using a stale slug even after the picker has refreshed.
   hadModels=false
@@ -33,35 +39,52 @@ export class ModelCatalog {
     const revision=this.routes.size?digest([...this.routes.keys()]):''
     if(revision!==this.revision) {
       this.revision=revision
-      this.etag=this.tag()??'"relay-empty"'
+      this.tags.clear()
+      this.fallback=this.tag()??'"relay-empty"'
     }
   }
 
-  // Codex compares the model list ETag with x-models-etag on a turn.
-  // A fetch by one app-server doesn't mean the others have updated. Echo
-  // the merged tag on site turns too. Matching tags cost no extra request.
+  // Codex compares the list ETag with x-models-etag on a turn. Upstream
+  // catalogs can vary by account and origin even when Relay's list is stable.
   tag(upstream) {
     return this.revision?'"relay-'+digest([upstream,this.revision])+'"':upstream
   }
 
-  hint(headers,official) {
+  hint(headers,official,source) {
     const name='x-models-etag'
-    if(official && headers[name])headers[name]=this.tag(headers[name])
-    else if(this.etag)headers[name]=this.etag
-  }
-
-  requestHeaders(headers) {
-    if(this.etag) {
-      delete headers['if-none-match']
-      delete headers['if-modified-since']
+    if(official && headers[name]) {
+      headers[name]=this.tag(headers[name])
+      return
     }
+    if(!this.fallback)return
+    // Desktop can prefetch as codex_cli_rs before initialize. A prefetch
+    // cannot acknowledge removal on behalf of a different client.
+    const entry=this.tags.get(clientKey(source)) ??
+      (this.revision?this.tags.get(clientKey(source,'codex_cli_rs')):undefined)
+    if(!entry)headers[name]=this.fallback
+    else if(entry.tag && Date.now()<entry.until)headers[name]=entry.tag
+    else if(!official)delete headers[name]
   }
 
-  merge(remote,data,token) {
-    if(!this.revision){this.etag='';return}
+  needsList(headers) {
+    return !!this.revision || (!!this.fallback && !this.tags.has(clientKey(headers)))
+  }
+
+  remember(source,tag) {
+    const key=clientKey(source)
+    this.tags.delete(key)
+    if(this.tags.size>=MAX_CLIENTS)this.tags.delete(this.tags.keys().next().value)
+    this.tags.set(key,{tag,until:Date.now()+ECHO_MS})
+  }
+
+  merge(remote,data,source) {
     const list=data?.models
     // Never turn a paid choice into the default on an empty/error response.
     if(!Array.isArray(list) || !list.some(m=>m?.slug && m.visibility==='list'))return
+    // Preserve the native ETag on removal. Other instances can still have
+    // the merged list even if they send the same account and originator.
+    if(!this.revision)return this.remember(source,remote.headers.etag)
+    const token=source.authorization.slice(7)
     const count=list.length
     const original=new Map(list.map(m=>[m?.slug,m]))
     let priority=list.reduce((n,m)=>Number.isInteger(m?.priority)?Math.max(n,m.priority):n,0)
@@ -88,6 +111,6 @@ export class ModelCatalog {
     h['cache-control']='private, no-store'
     h.etag=this.tag(h.etag)
     remote.bytes=Buffer.from(JSON.stringify(data))
-    this.etag=h.etag
+    this.remember(source,h.etag)
   }
 }

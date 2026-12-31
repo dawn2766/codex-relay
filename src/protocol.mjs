@@ -63,11 +63,23 @@ function auxiliaryTurn(t) {
 
 export const chatAuth=headers=>!!headers['chatgpt-account-id'] && /^Bearer \S+$/i.test(headers.authorization || '')
 
+function routingAlias(headers,alias) {
+  const hint=headers['x-codex-routing-hint']
+  return alias?hint==='model='+alias:hint?.startsWith('model=') && isAlias(hint.slice(6))
+}
+
 // A client that shares the picker cache may not be allowed to use its aliases.
 export function aliasHint(headers,meta) {
-  const hint=headers['x-codex-routing-hint']
-  return (hint?.startsWith('model=') && isAlias(hint.slice(6))) ||
-    isAlias((meta??parseJSON(headers['x-codex-turn-metadata']))?.model)
+  return routingAlias(headers) || isAlias((meta??parseJSON(headers['x-codex-turn-metadata']))?.model)
+}
+
+// Auxiliary requests can carry a different alias in each routing label.
+// Leave their compressed body and all unrelated metadata intact.
+export function rewriteAliasHints(headers,model,alias) {
+  replaceModel(headers,alias,model)
+  if(!routingAlias(headers,alias))return
+  if(/^[\x21-\x7e]+$/.test(model))headers['x-codex-routing-hint']='model='+model
+  else delete headers['x-codex-routing-hint']
 }
 
 // Handshakes can predate client labels. An unknown origin must fall
@@ -116,11 +128,7 @@ export function officialHeaders(source,alias,model) {
     // Rewriting the slug produces a new uncompressed JSON payload.
     delete headers['content-encoding']
     delete headers['content-length']
-    replaceModel(headers,alias,model)
-    if(headers['x-codex-routing-hint']==='model='+alias) {
-      if(/^[\x21-\x7e]+$/.test(model))headers['x-codex-routing-hint']='model='+model
-      else delete headers['x-codex-routing-hint']
-    }
+    rewriteAliasHints(headers,model,alias)
   }
   return headers
 }
@@ -203,7 +211,7 @@ function replaceModel(fields,alias,model) {
   const name='x-codex-turn-metadata'
   const value=fields?.[name]
   const meta=typeof value==='string'?parseJSON(value):value
-  if(meta?.model!==alias)return
+  if(alias?meta?.model!==alias:!isAlias(meta?.model))return
   meta.model=model
   if(typeof value==='string')fields[name]=JSON.stringify(meta).replace(/[^\x20-\x7e]/g,
     c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))

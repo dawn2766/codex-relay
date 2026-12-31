@@ -5,8 +5,9 @@ import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses} from './responses-ws.mjs'
-import {OFFICIAL,readBody,decode,parseJSON,isAlias,aliasHint,chatAuth,officialHeaders,relayHeaders,relayBody,
-  publicHeaders,hasOutput,openingEvent,switchableTurn,classify,canReplay,observeFrames} from './protocol.mjs'
+import {OFFICIAL,readBody,decode,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
+  officialHeaders,relayHeaders,relayBody,publicHeaders,hasOutput,openingEvent,switchableTurn,classify,
+  canReplay,observeFrames} from './protocol.mjs'
 
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
@@ -28,6 +29,13 @@ const localError=(res,status,message)=>{
 }
 const disconnected=res=>localError(res,400,'Relay is disconnected. Reload the conversation with its original provider.')
 const changedRoute=res=>localError(res,503,'Settings changed. Please retry.')
+
+async function readModelRequest(req) {
+  const raw=await readBody(req)
+  let decoded
+  try{decoded=await decode(raw,req.headers['content-encoding'])}catch{}
+  return {raw,decoded}
+}
 
 async function forward(res,remote,official) {
   res.writeHead(remote.status,publicHeaders(remote.headers,official))
@@ -141,9 +149,10 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   const catalog=new ModelCatalog()
 
   function officialHint(headers) {
-    if(!headers['x-models-etag'])return
+    const name='x-models-etag'
+    if(!headers[name])return
     catalog.sync(settings())
-    catalog.hint(headers,true)
+    headers[name]=catalog.tag(headers[name])
   }
 
   function autoRoute(cfg,account,model,hasSite) {
@@ -202,9 +211,10 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
 
   // All routing modes share the same passive quota readings. Only an
   // automatic turn with an eligible backup may wait for an opening refusal.
-  async function checkOfficial(remote,account,model,route,canSwitch=false) {
+  async function checkOfficial(remote,source,model,route,canSwitch=false) {
     const {headers,status}=remote
-    catalog.hint(headers,true)
+    const account=source['chatgpt-account-id']
+    catalog.hint(headers,true,source)
     quota.observeHeaders(account,model,headers)
     report('official','http',status,route)
     if(![200,402,403,429].includes(status))return false
@@ -254,13 +264,26 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
        (headers.originator && chatAuth(headers) && /[?&]client_version=\d+\./.test(suffix)))
     const official=(body,allowed=()=>canUseOfficial(settings()),alias,model)=>{
       const fields=officialHeaders(headers,alias,model)
-      if(listing)catalog.requestHeaders(fields)
+      if(listing && catalog.needsList(headers)) {
+        delete fields['if-none-match']
+        delete fields['if-modified-since']
+      }
       return sendTurn(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed})
     }
     if(!meta && !listing) {
-      if(modelRequest && aliasHint(headers))
-        return localError(res,400,'Relay models are unavailable for this request. Select a regular model.')
-      const remote=await official(req)
+      // Auxiliary turns can inherit a chat's alias while using a native model.
+      // Inspect only ambiguous uploads. They still cannot enter paid routing.
+      let payload=req
+      if(modelRequest && aliasHint(headers)) {
+        const {raw,decoded}=await readModelRequest(req)
+        if(signal.aborted)return
+        const model=parseJSON(decoded)?.model
+        if(!validModel(model))
+          return localError(res,400,'Relay models are unavailable for this request. Select a regular model.')
+        rewriteAliasHints(headers,model)
+        payload=raw
+      }
+      const remote=await official(payload)
       if(modelRequest)officialHint(remote.headers)
       return forward(res,remote,true)
     }
@@ -268,11 +291,14 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(listing) {
       const remote=await official(req)
       if(remote.status===200) {
-        const data=catalog.revision && parseJSON(await smallReply(remote,4*1024*1024))
-        const latest=settings()
-        catalog.sync(latest)
-        if(canUseOfficial(latest) && !latest.unavailable)
-          catalog.merge(remote,data,headers.authorization.slice(7))
+        // The first model may have been added while this request was in flight.
+        if(!catalog.revision)catalog.sync(settings())
+        if(catalog.needsList(headers)) {
+          const data=parseJSON(await smallReply(remote,4*1024*1024))
+          const latest=settings()
+          catalog.sync(latest)
+          if(canUseOfficial(latest) && !latest.unavailable)catalog.merge(remote,data,headers)
+        } else if(catalog.fallback)catalog.remember(headers,remote.headers.etag)
       }
       return forward(res,remote,true)
     }
@@ -289,7 +315,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         if(alias)return s.officialModels?.includes(model) && (headers.originator!=='codex-im' || s.codexIm)
         return s.mode===mode && (mode==='official' || (!s.strictReserve && !s.providers.some(eligible)))
       },alias,model)
-      await checkOfficial(remote,account,model,routeLabel(mode,alias))
+      await checkOfficial(remote,headers,model,routeLabel(mode,alias))
       return forward(res,remote,true)
     }
     // Matching native labels let ordinary official uploads keep streaming.
@@ -299,9 +325,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(direct && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
       return directOfficial(req)
 
-    const raw=await readBody(req)
-    let decoded
-    try{decoded=await decode(raw,headers['content-encoding'])}catch{}
+    const {raw,decoded}=await readModelRequest(req)
     if(signal.aborted)return
     const body=parseJSON(decoded)
     const alias=isAlias(body?.model)?body.model:undefined
@@ -343,7 +367,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         const s=settings()
         return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
       })
-      if(!await checkOfficial(remote,account,model,'auto',selected.length>0))return forward(res,remote,true)
+      if(!await checkOfficial(remote,headers,model,'auto',selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
       report('official','quota',remote.status)
@@ -367,12 +391,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return localError(res,400,'Cannot verify that the ChatGPT account is active.')
     }
     if(signal.aborted)return
-    return paid(res,{account,mode,auto,selected,turn,model,path,signal,im:headers.originator==='codex-im',
+    return paid(res,{client:headers,mode,auto,selected,turn,model,path,signal,
       headers:relayHeaders(headers,providers,alias,model),body:relayBody(body,decoded,model),alias})
   }
 
   // Every attempt uses the same native payload with its own site authorization.
-  async function paid(res,{account,mode,auto,selected,turn,model,path,signal,im,headers,body,alias}) {
+  async function paid(res,{client,mode,auto,selected,turn,model,path,signal,headers,body,alias}) {
+    const account=client['chatgpt-account-id'],im=client.originator==='codex-im'
     const compact=path==='/responses/compact'
     if(auto)selected=readySites(selected,model,path)
     for(const [index,site] of selected.entries()) {
@@ -403,7 +428,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       // Pass through successful streams immediately. Only inspect rejections
       // when deciding whether another approved site may take the request.
       if(status<300) {
-        catalog.hint(remote.headers,false)
+        catalog.hint(remote.headers,false,client)
         report(site.id,'http',status,routeLabel(mode,alias))
         return forward(res,remote,false)
       }
@@ -536,7 +561,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(!allowed()){upstream.peer.terminate();return reject(426)}
     handshakeState=upstream.headers[TURN_STATE]
     bindHandshake(meta)
-    catalog.hint(upstream.headers,!site)
+    catalog.hint(upstream.headers,!site,source)
     if(!site && quota.observeHeaders(account,model,upstream.headers))changed()
 
     // Only Codex can rebuild a delta as a full request. On a confirmed,

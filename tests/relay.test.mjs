@@ -170,7 +170,7 @@ test('compressed official catalog keeps native rows first, scopes aliases by end
   r.config.providers=[]
   assert.ok((await r.request()).headers.get('x-models-etag'))
   assert.deepEqual(await (await r.models()).json(),upstreamModels)
-  assert.equal((await r.request()).headers.get('x-models-etag'),null)
+  assert.equal((await r.request()).headers.get('x-models-etag'),'"native"')
   const count=r.calls.length
   assert.equal((await r.request('/responses',{...prompt,model:models[2].slug})).status,400)
   assert.equal(r.calls.length,count)
@@ -205,6 +205,92 @@ test('app-servers share a versioned catalog and ETag without sharing permission 
   assert.equal((await (await r.models({originator:'codex-im'},'')).json()).models.length,5)
   assert.equal((await r.request('/responses',{...prompt,model},{originator:'codex-im'})).headers.get('x-models-etag'),etag)
   assert.equal(r.targets().at(-1),'a.test')
+})
+
+test('paid and untagged official turns use their own catalog across clients, accounts and edits',async t=>{
+  let now=Date.now()
+  t.mock.method(Date,'now',()=>now)
+  let native
+  const r=await setup(t,req=>{
+    const listing=req.method==='GET'
+    const reply=listing?response(200,upstreamModels):success()
+    if(listing)reply.headers.etag=JSON.stringify([req.headers['chatgpt-account-id'],req.headers.originator])
+    else if(native)reply.headers['x-models-etag']=native
+    return reply
+  })
+  r.config.providers=modelSites()
+  const list=async client=>(await r.models(client,'?client_version=0.180.0')).headers.get('etag')
+  const hint=async client=>(await r.request('/responses',prompt,client)).headers.get('x-models-etag')
+  const other={'chatgpt-account-id':'bob'},cli={originator:'codex_cli_rs'}
+  const desktop=await list(),second=await list(other),prefetch=await list(cli)
+  assert.equal(new Set([desktop,second,prefetch]).size,3)
+  for(const mode of ['north','official']) {
+    r.config.mode=mode
+    assert.equal(await hint(),desktop)
+    assert.equal(await hint(other),second)
+  }
+  native='"updated"'
+  assert.notEqual(await hint(),desktop,'an official update takes precedence')
+  r.config.mode='north'
+  assert.equal(await hint(),desktop,'ignore provider-specific tags')
+  now+=120_000
+  assert.equal(await hint(),null,'do not keep renewing the client cache on paid turns')
+  r.config.mode='official'
+  assert.ok(await hint(),'real upstream changes still reach the client')
+  r.config.mode='north'
+  r.config.providers=[r.config.providers[0]]
+  const next=await list(cli)
+  assert.notEqual(next,prefetch)
+  assert.equal(await hint(),next,'Desktop may prefetch as codex_cli_rs before initialize')
+  assert.notEqual(await hint(other),next,'do not reuse another account’s prefetch')
+})
+
+test('last removal is confirmed per client only by a usable native catalog',async t=>{
+  let data=upstreamModels,etag
+  const r=await setup(t,req=>{
+    if(req.method!=='GET')return success()
+    const reply=response(200,data)
+    if(etag)reply.headers.etag=etag
+    return reply
+  })
+  r.config.mode='official'
+  r.config.officialModels=[prompt.model]
+  const hint=async client=>(await r.request('/responses',prompt,client)).headers.get('x-models-etag')
+  const other={'chatgpt-account-id':'bob'},conditional={'if-none-match':'"old"'}
+  await r.models()
+  r.config.officialModels=[]
+  await r.models({originator:'codex_cli_rs'},'?client_version=0.180.0')
+  assert.equal(await hint(),'"relay-empty"')
+  data={models:[]}
+  await r.models(conditional)
+  assert.equal(r.calls.at(-1).headers['if-none-match'],undefined)
+  assert.equal(await hint(),'"relay-empty"')
+  data=upstreamModels
+  await r.models()
+  assert.equal(await hint(),null)
+  assert.equal(await hint(other),'"relay-empty"')
+  etag='"updated"'
+  await r.models(conditional)
+  assert.equal(r.calls.at(-1).headers['if-none-match'],'"old"')
+  assert.equal(await hint(),etag,'native refetch replaces the previous tag')
+  etag=undefined
+  await r.models(other)
+  assert.equal(await hint(other),null)
+})
+
+test('a slow native list cannot overwrite a newer picker after adding the first model',async t=>{
+  const started=Promise.withResolvers(),release=Promise.withResolvers()
+  const r=await setup(t,async (_req,n)=>{
+    if(n===1){started.resolve();await release.promise}
+    return response(200,upstreamModels)
+  })
+  const pending=r.models()
+  await started.promise
+  r.config.officialModels=[prompt.model]
+  const current=await (await r.models()).json()
+  release.resolve()
+  assert.equal(current.models.length,upstreamModels.models.length+1)
+  assert.deepEqual(await (await pending).json(),current)
 })
 
 test('missing identity, failed and malformed catalogs never get a paid default',async t=>{
@@ -953,6 +1039,33 @@ test('title metadata, never transcript text, identifies auxiliary work across mo
     {'x-codex-turn-metadata':JSON.stringify({thread_source:'user',request_kind:'turn',auto_review_enabled:true})})
   assert.equal(r.targets().at(-1),'a.test')
   assert.equal(r.events.length,1)
+})
+
+test('auxiliary and unhandled clients with stale aliases can send native models only',async t=>{
+  const r=await setup(t,withList(success))
+  r.config.mode='studio'
+  r.config.providers=modelSites()
+  const {models}=await (await r.models()).json()
+  const alias=models[2].slug,bytes=zstdCompressSync(JSON.stringify(prompt))
+  for(const [originator,thread_source,model,hint] of [[chat.originator,'title_generation',alias,prompt.model],
+    [chat.originator,'composer_predictions',prompt.model,alias],['codex_cli_rs','user',alias,alias],
+    ['codex-im','user',alias,models[3].slug]]) {
+    const headers={originator,'x-codex-turn-metadata':JSON.stringify({thread_source,model}),'x-codex-routing-hint':'model='+hint}
+    const path=originator==='codex-im'?'/responses/compact':'/responses'
+    const count=r.calls.length
+    for(const body of [{...prompt,model:alias},{},Buffer.from('{')])
+      assert.equal((await r.request(path,body,headers)).status,400)
+    assert.equal(r.calls.length,count)
+    const res=await r.request(path,bytes,{...headers,'content-encoding':'zstd'})
+    assert.equal(res.status,200)
+    const req=r.calls.at(-1)
+    assert.equal(req.headers.authorization,chat.authorization)
+    assert.equal(req.headers['content-encoding'],'zstd')
+    assert.equal(req.headers['x-codex-routing-hint'],'model='+prompt.model)
+    assert.deepEqual(JSON.parse(req.headers['x-codex-turn-metadata']),{thread_source,model:prompt.model})
+    assert.deepEqual(req.body,bytes)
+  }
+  assert.deepEqual(r.targets(),Array(5).fill(hosts[0]))
 })
 
 test('composer predictions keep their original official identity and never fail over on 429',async t=>{
