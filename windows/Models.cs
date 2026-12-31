@@ -16,13 +16,13 @@ using Microsoft.Win32;
 namespace CodexRelay {
   public class Site {
     public string id,baseUrl,envKey,secret;
-    public bool inline,imported,disabled,excludeFromAuto,webSocket;
+    public bool inline,imported,disabled,excludeFromAuto,webSocket,compactEndpoint;
     public string[] models=new string[0];
     public static bool ValidModel(string model) {
       return Regex.IsMatch(model??"", @"^(?!relay-[a-f0-9]{24}\z)[\p{L}\p{N}_~\[][\p{L}\p{N}._:/@+~\[\]-]{0,159}\z");
     }
     public object Worker(bool waiting=false) {
-      return new {id,baseUrl,envKey,imported,inline,disabled,excludeFromAuto,models,webSocket,key=waiting?"":ReadKey()};
+      return new {id,baseUrl,envKey,imported,inline,disabled,excludeFromAuto,models,webSocket,compactEndpoint,key=waiting?"":ReadKey()};
     }
     public static bool AllowedVariable(string name) {
       return Regex.IsMatch(name??"",@"^[A-Za-z_][A-Za-z0-9_]{0,100}(?:KEY|TOKEN)\z",RegexOptions.IgnoreCase) &&
@@ -206,7 +206,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.20.2";
+    public const string Version="1.21.0";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
         (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");

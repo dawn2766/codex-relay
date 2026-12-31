@@ -22,9 +22,10 @@ namespace CodexRelay {
     readonly TextBox field=Field(new TextBox());
     readonly TextBlock hint=Txt("",12,Gray),empty=Paragraph("");
     readonly CheckBox selectedOnly=Check("",false);
-    readonly CheckBox preferSocket;
+    readonly CheckBox preferSocket,compact;
     readonly TextBlock socketHint=Txt("",12,Gray);
     public bool WebSocket {get{return preferSocket.IsChecked==true;}}
+    public bool CompactEndpoint {get{return compact!=null && compact.IsChecked==true;}}
     readonly ListBox list=new ListBox{Height=224,BorderThickness=new Thickness(0),Background=B(White)};
     readonly Button add,fetch,test;
     readonly Site site;
@@ -109,7 +110,14 @@ namespace CodexRelay {
       transport.Children.Add(Gap(Txt("默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
       Body.Children.Add(Gap(Pair(transport,test),1,14));
       Body.Children.Add(Gap(socketHint,25,4));
-      Body.Children.Add(Gap(Paragraph("可单独保存 WebSocket 设置。模型在 Codex 刷新列表后显示。"),1,10));
+      if(!official) {
+        compact=Check("使用独立压缩接口",site.compactEndpoint);
+        compact.ToolTip="仅在本站无法识别 Codex 的压缩请求时开启。改用本站 /responses/compact，不更换站点。";
+        Body.Children.Add(Gap(compact,1,6));
+        Body.Children.Add(Gap(Txt("仅适用于支持 /responses/compact 的站点。",12,Gray),25,4));
+        list.Height-=42;
+      }
+      Body.Children.Add(Gap(Paragraph("可单独保存连接设置。模型在 Codex 刷新列表后显示。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();
       FormActions(Btn("保存模型",()=>DialogResult=true,Teal,White),selectedOnly);
       Filter();

@@ -112,7 +112,7 @@ namespace CodexRelay {
       var apply=Btn("关联所选站点",()=>{
         Selected.AddRange(choices.Where(x=>x.Item2.IsChecked==true).Select(x=>x.Item1));
         if(Selected.Any(p=>existing.Any(x=>String.Equals(x.id,p.id,StringComparison.OrdinalIgnoreCase))) &&
-          MessageBox.Show(this,"替换同名站点的地址和密钥来源，并启用该站点？优先级不变。地址变更时将清空模型列表并恢复 HTTP。",Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)
+          MessageBox.Show(this,"替换同名站点的地址和密钥来源，并启用该站点？优先级不变。地址变更时将清空模型列表，恢复 HTTP 和默认压缩方式。",Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)
           {Selected.Clear();return;}
         DialogResult=true;
       },Teal,White);
@@ -128,7 +128,9 @@ namespace CodexRelay {
         if(i<0)sites.Add(p);
         else {
           p.excludeFromAuto|=sites[i].excludeFromAuto;
-          if(sites[i].baseUrl==p.baseUrl){p.models=sites[i].models;p.webSocket=sites[i].webSocket;}
+          if(sites[i].baseUrl==p.baseUrl){
+            p.models=sites[i].models;p.webSocket=sites[i].webSocket;p.compactEndpoint=sites[i].compactEndpoint;
+          }
           sites[i]=p;
         }
       }
@@ -210,8 +212,10 @@ namespace CodexRelay {
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true,excludeFromAuto=exclude.IsChecked==true};
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);if(variable!="")env.Focus();else key.Focus();return;}
-        if(site.baseUrl==original.baseUrl){site.models=original.models;site.webSocket=original.webSocket;}
-        else if((original.models.Length>0 || original.webSocket) && MessageBox.Show(this,"更换地址会清空该站模型列表并恢复 HTTP。使用该站模型的旧对话需重新选模型。继续保存？",
+        if(site.baseUrl==original.baseUrl){
+          site.models=original.models;site.webSocket=original.webSocket;site.compactEndpoint=original.compactEndpoint;
+        }
+        else if((original.models.Length>0 || original.webSocket || original.compactEndpoint) && MessageBox.Show(this,"更换地址会清空该站模型列表，恢复 HTTP 和默认压缩方式。使用该站模型的旧对话需重新选模型。继续保存？",
           Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         Result=site;DialogResult=true;
       },Teal,White);

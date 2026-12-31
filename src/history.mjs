@@ -1,0 +1,150 @@
+import {isDeepStrictEqual} from 'node:util'
+import {hasOutput,readBody,decode,parseJSON,clearEncoding,canReplay} from './protocol.mjs'
+
+const encryptedReasoning=item=>item?.type==='reasoning' &&
+  typeof item.encrypted_content==='string' && item.encrypted_content.length>0
+
+// Never substitute a message for a compacted window. A rejection can also
+// refer to an encrypted agent message, tool input or the compaction itself.
+export function reasoningRefusal(event,status) {
+  const error=event?.error
+  return (status===400 || status===422) && error?.code==='invalid_encrypted_content' &&
+    (!error.type || error.type==='invalid_request_error') && !hasOutput(event) &&
+    (!event.type || event.type==='error') && !event.usage && !event.response && !error.usage &&
+    !/\b(?:cmp_|amsg_|compaction\b)/i.test(error.message??'')
+}
+
+// Remember only IDs of successfully adapted reasoning, never the contents.
+// Appended reasoning from the new backend must still travel intact. A fork,
+// a key rotation, a different destination or a replaced window starts fresh.
+export class History {
+  boundaries=new Map()
+
+  prepare(body,account,destination,thread=body?.client_metadata?.thread_id) {
+    const input=body?.input
+    if(!Array.isArray(input) || body.previous_response_id || body.conversation || body.prompt ||
+       body.generate===false)return
+    const last=input.findLastIndex(encryptedReasoning)
+    if(last<0)return
+    const key=typeof thread==='string' && thread && JSON.stringify([account,destination,body.model,thread])
+    const known=key && this.boundaries.get(key)
+    const end=known?.through?input.findIndex(i=>encryptedReasoning(i) && i.id===known.through):-1
+    const adapt=(source,skip)=>{
+      const items=[]
+      for(const [index,item] of source.entries()) {
+        if(!encryptedReasoning(item) || !skip(item,index))items.push(item)
+        else if(item.summary?.length || item.content?.length) {
+          const {encrypted_content,...readable}=item
+          items.push(readable)
+        }
+      }
+      return {...body,input:items}
+    }
+    const matches=(item,index)=>index<=end || known.ids?.has(item.id)
+    let initial
+    if(known && (end>=0 || input.some(i=>encryptedReasoning(i) && known.ids?.has(i.id)))) {
+      if(!canReplay(body))return
+      initial=adapt(input,matches)
+    }
+    let boundary
+    const valid=id=>typeof id==='string' && id.length>0 && id.length<=256
+    return {
+      initial,
+      retry(error) {
+        const submitted=initial?.input??input
+        if(initial ? !submitted.some(encryptedReasoning) : !canReplay(body))return
+        let item
+        if(error.param && error.param!=='input') {
+          const match=/^input\[(\d+)\](?:\.encrypted_content)?$/.exec(error.param)
+          item=match && submitted[Number(match[1])]
+          if(!encryptedReasoning(item))return
+        } else {
+          const id=/\brs_[\w-]+/.exec(error.message??'')?.[0]
+          if(id) {
+            item=submitted.find(i=>encryptedReasoning(i) && i.id===id)
+            if(!item)return
+          }
+        }
+        if(item) {
+          // The index refers to the submitted array. Earlier refusals may
+          // already have removed items and shifted every following index.
+          if(valid(item.id)) {
+            const ids=new Set(initial?known.ids:undefined)
+            if(ids.size<32)ids.add(item.id)
+            boundary={through:end>=0?known.through:undefined,ids}
+          }
+          return adapt(submitted,i=>i===item)
+        }
+        if(valid(input[last].id))boundary={through:input[last].id}
+        return adapt(submitted,()=>true)
+      },
+      remember:()=>{
+        if(!key || !boundary || key.length>1024)return
+        if(this.boundaries.size>=128 && !this.boundaries.has(key))this.boundaries.delete(this.boundaries.keys().next().value)
+        this.boundaries.set(key,boundary)
+      }
+    }
+  }
+}
+
+// Codex v2 signals compaction with a final protocol item on /responses.
+// Convert only self-contained requests on endpoints explicitly opted in.
+export function compactRequest(body) {
+  const {model,input,instructions,prompt_cache_key}=body
+  if(body.stream!==true || body.generate===false || body.previous_response_id || body.conversation || body.prompt ||
+     !Array.isArray(input) || input.at(-1)?.type!=='compaction_trigger' ||
+     input.some((i,n)=>n!==input.length-1 && i?.type==='compaction_trigger') || !canReplay(body))return
+  // This endpoint rejects configuration_update. Codex supplies the active
+  // settings and tools again on the next ordinary Responses turn.
+  return {model,input:input.filter(i=>i?.type!=='compaction_trigger' && i?.type!=='configuration_update'),
+    instructions,prompt_cache_key}
+}
+
+// A gateway can return a successful stream containing only an ordinary
+// answer. Count the same terminal items as Codex, without buffering the reply.
+export function checkCompaction(invalid) {
+  let count=0,unknown=false
+  return event=>{
+    if(!event)unknown=true
+    if(event?.type==='response.output_item.done' && isCompact(event.item))count++
+    if(event?.type==='response.completed') {
+      if(!unknown && count!==1)invalid()
+      return false
+    }
+    return true
+  }
+}
+
+const isCompact=item=>item?.type==='compaction' || item?.type==='compaction_summary'
+
+// Standalone endpoints return a JSON window. Codex rebuilds the user and
+// developer prefix locally from the v2 trigger and consumes one opaque item.
+export async function compactResponse(remote,input) {
+  const limit=16*1024*1024
+  const raw=await readBody(remote.stream,limit)
+  const data=parseJSON(await decode(raw,remote.headers['content-encoding'],limit))
+  const items=Array.isArray(data?.output) && data.output.filter(isCompact)
+  const item=items?.[0]
+  if(data?.error || (data?.status && data.status!=='completed') || items?.length!==1 ||
+     (item.status && item.status!=='completed') || typeof item.encrypted_content!=='string' ||
+     !item.encrypted_content.trim())return false
+  // Only echoed user messages are already present in Codex's local prefix.
+  // Never discard a new message or extra tool output from the returned window.
+  let cursor=0
+  for(const echo of data.output) {
+    if(echo===item)continue
+    if(echo?.role!=='user' || (echo.type && echo.type!=='message') || echo.content==null)return false
+    while(cursor<input.length && !(input[cursor]?.role==='user' &&
+      isDeepStrictEqual(input[cursor].content,echo.content)))cursor++
+    if(cursor++>=input.length)return false
+  }
+  const response={id:data.id??item.id,model:data.model,created_at:data.created_at}
+  const frame=(type,fields)=>'event: '+type+'\ndata: '+JSON.stringify({type,...fields})+'\n\n'
+  remote.bytes=Buffer.from(frame('response.created',{response})+
+    frame('response.output_item.done',{output_index:0,item})+
+    frame('response.completed',{response:{...response,status:'completed',output:[item],usage:data.usage}}))
+  clearEncoding(remote.headers)
+  delete remote.headers.etag
+  remote.headers['content-type']='text/event-stream'
+  return true
+}

@@ -80,6 +80,8 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **HTTP streaming is the default.** You can enable WebSocket separately for your subscription and each endpoint. Open **Official models** or an endpoint's **Models** dialog and click **Test connection** (测试连接). If supported, check **Prefer WebSocket** (优先使用 WebSocket) and save. **Latest inference** shows the actual transport. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
 
+**Switching providers in a long conversation** can expose incompatible tool IDs. Relay repairs copied call IDs while preserving tool results and compacted history. If a provider requires `/responses/compact`, enable **Use standalone compaction** (使用独立压缩接口) in its **Models** dialog. [Troubleshoot compaction and encrypted history](docs/guide.en.md#long-conversations-and-compaction)
+
 ## Automatic switching
 
 To keep an API for specific tasks, check **Exclude from automatic selection** (不参与自动选择) when adding, importing, or editing the endpoint. Relay skips endpoints marked **Manual only** (仅手动) during automatic switching. You can still pick a fixed endpoint or choose its labeled model in Codex. [Settings and example](docs/guide.en.md#manual-only-endpoints)

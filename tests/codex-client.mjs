@@ -34,7 +34,7 @@ export function emulateDesktop(server) {
   })
 }
 
-export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments,im=false}={}) {
+export async function runClient(url, turns, before, {native=false,priority=false,threadSource,websockets=false,tool,attachments,im=false,compactTurn}={}) {
   assert.equal(new URL(url).hostname,'127.0.0.1')
   const parent=realpathSync(tmpdir())
   const dir=mkdtempSync(join(parent,'codexrelay-session-'))
@@ -57,6 +57,7 @@ export async function runClient(url, turns, before, {native=false,priority=false
       const turn=results.length+1
       usage=undefined
       before(turn,threadId)
+      if(turn===compactTurn)return rpc('thread/compact/start',10+turn,{threadId})
       const input=[{type:'text',text:'user-test-'+turn},...(attachments?.(dir,turn)??[])]
       rpc('turn/start',10+turn,{threadId,input,
         ...(priority?{serviceTier:'priority'}:{})})

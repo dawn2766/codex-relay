@@ -5,9 +5,10 @@ import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses} from './responses-ws.mjs'
-import {OFFICIAL,readBody,decode,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
+import {History,reasoningRefusal,compactRequest,compactResponse,checkCompaction} from './history.mjs'
+import {OFFICIAL,MAX_BODY,readBody,decode,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
   officialHeaders,relayHeaders,relayBody,publicHeaders,hasOutput,openingEvent,switchableTurn,classify,
-  canReplay,observeFrames} from './protocol.mjs'
+  canReplay,observeFrames,clearEncoding} from './protocol.mjs'
 
 const LIMIT=64*1024
 const MAX_RECENT_TURNS=128
@@ -67,6 +68,8 @@ async function* resume(head,it,pending) {
 // Inspect bounded replies only. Keep the wire bytes for transparent forwarding
 // if a catalog cannot be extended or a rejection cannot trigger failover.
 async function smallReply(remote,limit=LIMIT) {
+  if(remote.inspected)return remote.decoded
+  remote.inspected=true
   if(Number(remote.headers['content-length'])>limit)return
   const it=remote.stream[Symbol.asyncIterator](),head=[]
   let size=0
@@ -75,10 +78,13 @@ async function smallReply(remote,limit=LIMIT) {
     if(done)break
     head.push(value)
     size+=value.length
-    if(size>limit){remote.stream=resume(head,it);return}
+    if(size>limit){remote.source=remote.stream;remote.stream=resume(head,it);return}
   }
   remote.bytes=Buffer.concat(head,size)
-  try {return await decode(remote.bytes,remote.headers['content-encoding'],limit)}catch{return}
+  try {
+    remote.decoded=await decode(remote.bytes,remote.headers['content-encoding'],limit)
+    return remote.decoded
+  }catch{return}
 }
 
 // Auto mode only. Look for an immediate official quota rejection. Stop at
@@ -117,6 +123,15 @@ async function officialOpening(remote,observe) {
   return denied
 }
 
+// Some gateways resolve the model first, then reject every route because
+// none supports the standalone API format. This says nothing about inference.
+function unsupportedCompact(status,json) {
+  const error=json?.error
+  return status===422 && error?.type==='invalid_model_error' && !error.code &&
+    !json.usage && !json.response && !error.usage && !hasOutput(json) &&
+    /^model not found: [^\r\n]+ \(all candidates were removed by api_format:/i.test(error.message??'')
+}
+
 // A site-specific refusal can move a request. Content, context, permission,
 // rate-limit and server errors belong to the client, including its retries.
 function rejection(status,json,compact,bytes) {
@@ -147,6 +162,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
   if(!/^\/[0-9a-f]{32,64}\/codex$/.test(prefix))throw new Error('bad_prefix')
   let host=''
   const catalog=new ModelCatalog()
+  const history=new History()
 
   function officialHint(headers) {
     const name='x-models-etag'
@@ -201,6 +217,42 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     return remote
   }
 
+  // Keep a compatibility retry on its original authenticated route. Never
+  // replay a stream, a transport failure or a response with usage/output.
+  async function sendModel(turn,site,request,body,account,thread) {
+    const plan=history.prepare(body,account,site,thread)
+    if(!plan)return sendTurn(turn,site,request)
+    const transmit=payload=>{
+      if(!payload)return sendTurn(turn,site,request)
+      const headers={...request.headers}
+      clearEncoding(headers)
+      return sendTurn(turn,site,{...request,headers,body:Buffer.from(JSON.stringify(payload))})
+    }
+    const first=await transmit(plan.initial)
+    if(![400,422].includes(first.status) || isSSE(first.headers))return first
+    const event=parseJSON(await smallReply(first))
+    if(!reasoningRefusal(event,first.status))return first
+    const retry=plan.retry(event.error)
+    if(!retry || request.signal.aborted || !request.allowed())return first
+    const remote=await transmit(retry)
+    // A 200 can still end in response.failed. Learn only from a completed
+    // turn. Compaction replaces the old window, so it needs no cache entry.
+    if(remote.status===200 && !request.url.split('?')[0].endsWith('/compact') &&
+       body.input.at(-1)?.type!=='compaction_trigger') {
+      if(isSSE(remote.headers)) {
+        remote.stream=observeFrames(remote.stream,event=>{
+          if(event?.type!=='response.completed')return true
+          if(!event.response?.error && (!event.response?.status || event.response.status==='completed'))plan.remember()
+          return false
+        },remote.headers['content-encoding'])
+      } else if(/^application\/json\b/i.test(remote.headers['content-type']||'')) {
+        const data=parseJSON(await smallReply(remote))
+        if(data?.status==='completed' && !data.error)plan.remember()
+      }
+    }
+    return remote
+  }
+
   function endpoint(req) {
     if(!host || req.headers.host!==host || req.headers.origin || req.headers['sec-fetch-site'] ||
       !req.url.startsWith(prefix+'/') || (bridgePort?req.socket.remoteAddress!=null:req.socket.remoteAddress!=='127.0.0.1'))return
@@ -216,7 +268,9 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const account=source['chatgpt-account-id']
     catalog.hint(headers,true,source)
     quota.observeHeaders(account,model,headers)
-    report('official','http',status,route)
+    const encrypted=(status===400 || status===422) && !isSSE(headers) &&
+      parseJSON(await smallReply(remote))?.error?.code==='invalid_encrypted_content'
+    report('official',encrypted?'encrypted':'http',status,route)
     if(![200,402,403,429].includes(status))return false
     const refused=data=>quotaRefusal(data,account,model,headers['x-codex-active-limit'])
     if(!isSSE(headers)) {
@@ -252,6 +306,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     const meta=modelRequest && switchableTurn(headers,false,cfg.codexIm)
     const turn=turnKey(account,meta,headers)
+    const thread=meta?.thread_id??headers['thread-id']
     // A transient TOML edit disables paid routing. Never silently redirect
     // a pinned turn to the subscription while settings are unreadable.
     const canUseOfficial=s=>!s.external && !signedOut(s) &&
@@ -262,13 +317,14 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const listing=path==='/models' && req.method==='GET' && !cfg.unavailable &&
       (switchableTurn(headers,false,cfg.codexIm) ||
        (headers.originator && chatAuth(headers) && /[?&]client_version=\d+\./.test(suffix)))
-    const official=(body,allowed=()=>canUseOfficial(settings()),alias,model)=>{
-      const fields=officialHeaders(headers,alias,model)
+    const official=(raw,allowed=()=>canUseOfficial(settings()),{alias,model,data}={})=>{
+      const body=data?relayBody(data,raw,model,true):raw
+      const fields=officialHeaders(headers,alias,model,body!==raw)
       if(listing && catalog.needsList(headers)) {
         delete fields['if-none-match']
         delete fields['if-modified-since']
       }
-      return sendTurn(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed})
+      return sendModel(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed},data,account,thread)
     }
     if(!meta && !listing) {
       // Auxiliary turns can inherit a chat's alias while using a native model.
@@ -307,30 +363,35 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const eligible=p=>mode==='auto'?backup(p,token):p.id===mode && independent(p,token)
     let selected=mode==='official'?[]:providers.filter(eligible)
     const direct=mode==='official' || (mode==='auto' && !strictReserve && !selected.length)
-    async function directOfficial(payload,alias,model=meta.model) {
+    async function directOfficial(payload,data,alias,model=data?.model??meta.model) {
       active(account,false,model,path)
       const remote=await official(payload,()=>{
         const s=settings()
         if(!canUseOfficial(s))return false
         if(alias)return s.officialModels?.includes(model) && (headers.originator!=='codex-im' || s.codexIm)
         return s.mode===mode && (mode==='official' || (!s.strictReserve && !s.providers.some(eligible)))
-      },alias,model)
+      },{alias,model,data})
       await checkOfficial(remote,headers,model,routeLabel(mode,alias))
       return forward(res,remote,true)
     }
-    // Matching native labels let ordinary official uploads keep streaming.
-    // Hints never authorize a paid request. Route it only by the JSON model.
+    // Keep unknown-length uploads streaming. Codex sends encoded history
+    // with a length, including ordinary turns after a provider switch.
     const hint=headers['x-codex-routing-hint']
     const siteHint=aliasHint(headers,meta)
-    if(direct && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
+    const passthrough=Number(headers['content-length'])>MAX_BODY ||
+      (!headers['content-length'] && !meta.request_kind && path==='/responses')
+    if(direct && passthrough && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
       return directOfficial(req)
 
     const {raw,decoded}=await readModelRequest(req)
     if(signal.aborted)return
     const body=parseJSON(decoded)
     const alias=isAlias(body?.model)?body.model:undefined
-    if(direct && !alias && (body || !siteHint))return directOfficial(raw)
     const kind=classify(body)
+    if(direct && !alias && (body || !siteHint)) {
+      if(kind!=='inference')return directOfficial(raw)
+      return directOfficial(raw,body)
+    }
     if(kind!=='inference') {
       if(kind==='unknown' || alias) {
         report('local','unsupported',0)
@@ -346,11 +407,13 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return localError(res,400,'This model is unavailable. Check Relay settings or select another model in Codex.')
       }
       model=route.model
-      if(!route.site)return directOfficial(relayBody(body,decoded,model,true),alias,model)
+      if(!route.site)return directOfficial(raw,body,alias,model)
       selected=[route.site]
     }
     const auto=!alias && mode==='auto'
-    await active(account,auto,model,path)
+    const scope=path==='/responses' && Array.isArray(body.input) && body.input.at(-1)?.type==='compaction_trigger'?
+      '/responses/compact':path
+    await active(account,auto,model,scope)
     if(signal.aborted)return
     const current=settings()
     if(!canUseOfficial(current))return disconnected(res)
@@ -366,7 +429,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       const remote=await official(raw,()=>{
         const s=settings()
         return canUseOfficial(s) && s.mode===mode && quota.canRoute(account,model) && !quota.decision(account,model)
-      })
+      },{model,data:body})
       if(!await checkOfficial(remote,headers,model,'auto',selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
@@ -391,15 +454,17 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return localError(res,400,'Cannot verify that the ChatGPT account is active.')
     }
     if(signal.aborted)return
-    return paid(res,{client:headers,mode,auto,selected,turn,model,path,signal,
-      headers:relayHeaders(headers,providers,alias,model),body:relayBody(body,decoded,model),alias})
+    // An official attempt may have already repaired IDs. Reuse the pristine
+    // input on this rare transition so the site's own encoding is independent.
+    const data=refusal?parseJSON(decoded):body
+    return paid(res,{client:headers,mode,auto,selected,turn,thread,model,path,scope,signal,
+      headers:relayHeaders(headers,providers,alias,model),body:relayBody(data,decoded,model),data,alias})
   }
 
-  // Every attempt uses the same native payload with its own site authorization.
-  async function paid(res,{client,mode,auto,selected,turn,model,path,signal,headers,body,alias}) {
+  async function paid(res,{client,mode,auto,selected,turn,thread,model,path,scope,signal,headers,body,data,alias}) {
     const account=client['chatgpt-account-id'],im=client.originator==='codex-im'
-    const compact=path==='/responses/compact'
-    if(auto)selected=readySites(selected,model,path)
+    const standalone=path==='/responses' && compactRequest(data)
+    if(auto)selected=readySites(selected,model,scope)
     for(const [index,site] of selected.entries()) {
       if(signal.aborted)return
       const allowed=()=>{
@@ -408,15 +473,24 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
           (!s.login || (s.login==='chatgpt' && quota.verified(account))) &&
           s.mode===mode && (!auto || !!quota.decision(account,model)) &&
           s.providers.some(p=>p.id===site.id && !p.disabled && (!auto || !p.excludeFromAuto) &&
-            p.baseUrl===site.baseUrl && p.key===site.key &&
+            p.baseUrl===site.baseUrl && p.key===site.key && (!standalone || !!p.compactEndpoint===!!site.compactEndpoint) &&
             (!alias || p.models?.includes(model)))
       }
       if(!allowed())return changedRoute(res)
       const next=auto && index+1<selected.length
+      const convert=standalone && site.compactEndpoint
+      const endpoint=convert?'/responses/compact':path
+      const fields={...headers,authorization:'Bearer '+site.key}
+      if(convert) {
+        fields.accept='application/json'
+        delete fields['x-openai-internal-codex-responses-lite']
+        delete fields['x-codex-exclude-stream-fields']
+      }
       let remote
       try {
-        remote=await sendTurn(turn,turn && siteBinding(site),{url:site.baseUrl+path,method:'POST',
-          headers:{...headers,authorization:'Bearer '+site.key},body,signal,allowed})
+        remote=await sendModel(turn,siteBinding(site),{url:site.baseUrl+endpoint,method:'POST',
+          headers:fields,body:convert?Buffer.from(JSON.stringify(standalone)):body,signal,allowed},
+          convert?standalone:data,account,thread)
       } catch(err) {
         if(signal.aborted)return
         if(err.code==='RELAY_ROUTE_CHANGED')return changedRoute(res)
@@ -425,11 +499,20 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return localError(res,502,'Upstream connection interrupted.')
       }
       const {status}=remote
-      // Pass through successful streams immediately. Only inspect rejections
-      // when deciding whether another approved site may take the request.
+      // A few sites return standalone JSON even for a streaming trigger.
+      // Adapt a real compaction without requesting another generation.
       if(status<300) {
+        const jsonWindow=standalone && /^application\/json\b/i.test(remote.headers['content-type']||'')
+        if((convert || jsonWindow) && !await compactResponse(remote,standalone.input).catch(()=>false)) {
+          report(site.id,'compact',status)
+          return localError(res,400,'No valid compaction item. Check the site compaction setting or choose a compatible provider.')
+        }
         catalog.hint(remote.headers,false,client)
         report(site.id,'http',status,routeLabel(mode,alias))
+        if(standalone && !remote.bytes && isSSE(remote.headers)) {
+          remote.stream=observeFrames(remote.stream,checkCompaction(()=>report(site.id,'compact',status)),
+            remote.headers['content-encoding'])
+        }
         return forward(res,remote,false)
       }
       if(status<400) {
@@ -437,23 +520,23 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         report(site.id,'redirect',status)
         return localError(res,403,'Provider redirect blocked.')
       }
-      const source=remote.stream
       const bytes=await smallReply(remote)
       const json=parseJSON(bytes)
-      const hold=next && bytes && rejection(status,json,compact,bytes)
+      const compact=endpoint==='/responses/compact'
+      const unsupported=compact && unsupportedCompact(status,json)
+      const hold=next && bytes && (unsupported?300:rejection(status,json,compact,bytes))
       // A replaced site cannot pause its successor. The next candidate
       // rechecks its own binding and the current mode before dispatch.
-      if(hold && allowed())availability.mark(site,model,path,hold)
-      report(site.id,'rejected',status)
+      if(hold && allowed())availability.mark(site,model,scope,hold)
+      report(site.id,unsupported?'compactUnsupported':json?.error?.code==='invalid_encrypted_content'?'encrypted':'rejected',status)
       if(hold)continue
       // A site's credentials and quota must not log Codex out of ChatGPT
       // or masquerade as exhaustion of the user's subscription.
-      if(status===401 || status===407 || limitError(json,quota.now())) {
+      const authError=status===401 || status===407 || limitError(json,quota.now())
+      if(authError || !bytes || bytes.includes(site.key)) {
+        const source=remote.source??remote.stream
         source.destroy()
-        return providerError(res,remote,403,'Check the selected provider’s key and balance.')
-      }
-      if(!bytes || bytes.includes(site.key)) {
-        source.destroy()
+        if(authError)return providerError(res,remote,403,'Check the selected provider’s key and balance.')
         return providerError(res,remote,status,'Provider returned HTTP '+status+'.')
       }
       return forward(res,remote,false)
@@ -482,7 +565,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     let cfg=settings()
     const meta=switchableTurn(source,false,cfg.codexIm)
     const slug=meta?.model
-    if(!connect || !slug || source['sec-websocket-protocol'] || cfg.external || cfg.unavailable || signedOut(cfg))
+    if(!connect || !slug || meta.request_kind==='compaction' || source['sec-websocket-protocol'] ||
+       cfg.external || cfg.unavailable || signedOut(cfg))
       return reject(426)
     const alias=isAlias(slug)?slug:undefined
     const mode=cfg.mode,auto=!alias && mode==='auto',path='/responses'
@@ -531,13 +615,14 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const site=destination(cfg)
     if(site===undefined)return reject(426)
     if(site && retrySocket.get(site)>quota.now())return reject(426)
-    const allowed=()=>{
+    const allowed=(retry=false)=>{
       const s=settings()
       if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
          (source.originator==='codex-im' && !s.codexIm))return false
       if(!site)return s.officialWebSocket===true && (alias?s.officialModels?.includes(model):destination(s)===null)
       const p=alias?s.providers.find(p=>p.id===site.id):destination(s)
       return p && p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key &&
+        !!p.compactEndpoint===!!site.compactEndpoint && (!retry || s.login!=='chatgpt' || quota.verified(account)) &&
         independent(p,token) && p.webSocket===true && (!alias || p.models?.includes(model))
     }
     if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
@@ -585,7 +670,9 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       const next=destination(s)
       return next && next.id!==site.id
     }
+    const destinationKey=site?siteBinding(site):OFFICIAL
     bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
+      prepareHistory:(body,thread)=>history.prepare(body,account,destinationKey,thread??source['thread-id']),
       authorize:()=>authorize(account),active:prepare,auto,refused,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
       report:(kind,code)=>report(site?.id??'official',kind,code,kind==='ws'?routeLabel(mode,alias):undefined)})

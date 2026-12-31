@@ -82,6 +82,10 @@ namespace CodexRelay {
         CheckProbe(panel);
         ws.IsChecked=true;
         Check(panel.WebSocket && !site.webSocket,"WebSocket changes remain local until saved");
+        var compact=Find<CheckBox>(panel).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)=="使用独立压缩接口");
+        Check(!panel.CompactEndpoint && !site.compactEndpoint,"use native compaction by default");
+        compact.IsChecked=true;
+        Check(panel.CompactEndpoint && !site.compactEndpoint,"compaction preference stays local to the editor");
         var list=Find<ListBox>(panel).Single();
         var field=Find<TextBox>(panel).Single();
         Func<string,Button> action=name=>Find<Button>(panel).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
@@ -122,19 +126,20 @@ namespace CodexRelay {
       }}));
       var subscription=new SiteModels(null,cfg);
       try {
-        Check(!subscription.WebSocket,"the official subscription defaults to HTTP");
+        Check(!subscription.WebSocket && !subscription.CompactEndpoint,"official uses native compaction and defaults to HTTP");
         CheckProbe(subscription);
         Check(subscription.Result.SequenceEqual(new[]{"gpt-6"}) && cfg.HasModels(),
           "subscription dialog keeps only unique native visible models and excludes Relay entries");
         subscription.ShowModels(new[]{"gpt-other"});
         Check(subscription.Result.SequenceEqual(cfg.officialModels),"official refresh preserves the saved selection");
       } finally {subscription.Close();}
-      site.webSocket=cfg.officialWebSocket=true;
+      site.webSocket=cfg.officialWebSocket=site.compactEndpoint=true;
       cfg.providers.Add(site);
       var restored=Local.Parse<Settings>(Local.Serialize(cfg));
       Check(restored.officialWebSocket && Local.Parse<Site>(Local.Serialize(restored.providers.Last().Worker())).webSocket,
         "WebSocket choices survive settings serialization and provider handoff");
       var empty=restored.providers.Last();
+      Check(Local.Parse<Site>(Local.Serialize(empty.Worker())).compactEndpoint,"worker receives the compaction preference");
       empty.models=new string[0];
       var handshake=new SiteModels(empty,restored);
       try {
@@ -151,10 +156,10 @@ namespace CodexRelay {
       site.excludeFromAuto=true;
       var sites=new List<Site>{site};
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl=site.baseUrl}});
-      Check(sites[0].excludeFromAuto && sites[0].webSocket && sites[0].models.SequenceEqual(site.models),
+      Check(sites[0].excludeFromAuto && sites[0].webSocket && sites[0].compactEndpoint && sites[0].models.SequenceEqual(site.models),
         "relinking the same endpoint preserves manual-only, models and WebSocket preferences");
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl="https://other.example.org/v1"}});
-      Check(sites[0].excludeFromAuto && !sites[0].webSocket && sites[0].models.Length==0,
+      Check(sites[0].excludeFromAuto && !sites[0].webSocket && !sites[0].compactEndpoint && sites[0].models.Length==0,
         "a replacement endpoint remains manual-only without inheriting models or WebSocket preference");
     }
     static void CheckForms() {

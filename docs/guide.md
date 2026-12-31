@@ -138,6 +138,21 @@ Get-Content -LiteralPath .\CodexRelay-Setup-x64.exe.sha256
 
 **断流与计费**　WebSocket 和 HTTP 均由 Codex 决定是否重试。Relay 不因断流额外发起推理或切站。看到 Codex 正在重连时，请等待，避免再发一条“继续”。原生重试可能重新生成未完成的回答，已显示的片段未必会保留。若上游已经处理过前一次请求，两次请求都有可能计费。
 
+### 长对话与上下文压缩
+
+默认沿用 Codex 的原生压缩方式。遇到换站或压缩错误时，可以按下表排查。
+
+| 现象 | 处理方法 |
+| --- | --- |
+| `input[…].id` 要求以 `ctc` 或 `fc` 开头 | 通过 Relay 重新提交原会话。若工具条目把 `call_…` 同时用作 `id` 和 `call_id`，Relay 会修正发出的条目 ID，保留调用编号、参数和工具结果。含条目引用的历史会保留原 ID。 |
+| 压缩返回了普通回复，或提示 `expected exactly one compaction output item` | 若服务商支持 [独立压缩接口](https://developers.openai.com/api/docs/guides/compaction/)，打开该站「模型」，勾选「使用独立压缩接口」并保存。若仍被拒绝，取消勾选并选择支持压缩的渠道。 |
+| 独立压缩返回 422，提示 `all candidates were removed by api_format` | 该站当前没有接受这一压缩格式的模型线路。自动模式可在明确拒绝且无输出和用量时尝试下一个可用站点。固定站点或指定模型请手动换站。普通推理不受该压缩错误影响。 |
+| `invalid_encrypted_content` | Relay 先按原历史提交。上游明确拒绝加密推理时，Relay 可在原渠道重试一次。若无法读取的是压缩摘要，请切回生成摘要的渠道。 |
+
+**独立压缩只影响选中的站点。** 对末尾带 `compaction_trigger` 且不依赖远程引用的流式请求，Relay 将有序历史发往同站的 `/responses/compact`，省略触发标记和该接口不接受的 `configuration_update`。仅当返回的窗口包含一个有效压缩项，且没有 Codex 无法保留的其他内容时，才转换为流式结果。普通回答不能代替压缩项。收到无效的成功响应后，Relay 不会自动再发起一次生成。
+
+**加密历史的处理范围。** 仅对无输出、无用量、没有远程依赖的 HTTP 400/422 结构化错误或 WebSocket 首帧拒绝尝试恢复。能定位到具体推理条目时，只去掉该条目的密文。无法定位时，尝试保留所有可读摘要，略过只含密文的推理条目。用户和助手的消息、工具结果及压缩项均保留。Relay 只在进程内按账号、站点、模型和会话短期记住成功处理过的条目 ID，后续新推理仍会提交。不会改写本地会话文件，也无法解密其他站点的摘要。
+
 ## 自动切换规则
 
 ### 仅手动使用某个站点
@@ -267,12 +282,12 @@ Relay 只对标明 `codex-im` 的本机模型推理和上下文压缩请求应�
 | 场景 | Relay 的处理方式 |
 | --- | --- |
 | Codex 直连 | 只在打开面板时管理备用站点。没有后台网关，不改默认服务商、登录或对话 |
-| 普通模型，选择「仅官方」 | 保留 Codex 发来的请求正文、压缩方式和客户端标识。能从请求头确认普通模型时，边上传边转发 |
+| 普通模型，选择「仅官方」 | 检查可识别的模型历史。无需兼容处理时保留正文原始字节、压缩方式和客户端标识 |
 | 已接入，选择「自动选择」 | 检查订阅额度。准备切到备用 API 时才检查输入是否依赖原站。普通限流和网络异常不会触发从订阅到付费 API 的切换 |
 | 已接入，选择「固定站点」 | 将推理和上下文压缩请求交给指定站点。该站自行解析历史和文件引用，失败时不会改投其他站点 |
 | 选择官方模型 | 还原模型 ID，沿用 ChatGPT 登录和官方请求字段，只发给官方。额度读数仍供「自动选择」参考 |
 | 选择站点模型 | 只将推理和上下文压缩发往指定站点。把请求正文和路由元数据中的本机模型标识还原为该站模型 ID |
-| 使用备用 API | 使用站点密钥，按直连方式发送解压后的 JSON。无需还原模型 ID 或移除内置专用字段时，直接复用原始 JSON 字节。流式响应到达就转发，重试交给 Codex |
+| 使用备用 API | 使用站点密钥，按直连方式发送解压后的 JSON。无需调整请求时复用原始 JSON 字节。普通回复按流转发，网络重试交给 Codex |
 
 **直连和 Relay 都可以流式输出。** 在本版测试的 Codex 中，自定义服务商未配置 [`supports_websockets`](https://developers.openai.com/codex/config-reference/) 时直接用 HTTP POST 发送请求，服务端通过 SSE 分段返回。Relay 在本机回环地址接收 HTTP，向第三方发起 HTTPS 请求，按实际字节数设置长度，收到流式响应后立即转发。
 
@@ -434,6 +449,7 @@ npm.cmd run test:client
 - [额度判断](../src/quota.mjs) 合并 [Codex App Server](https://developers.openai.com/codex/app-server/) 的账号用量和官方响应中的实时读数。
 - [模型列表](../src/catalog.mjs) 在原有选项后追加指定官方和站点的模型。[客户端测试](../tests/codex-models.mjs)验证多进程共用目录、额度查询隔离、同名模型、对话内切换、默认模型和列表刷新。
 - [自动模式测试](../tests/codex-auto.mjs)验证 WebSocket 连续切站、额度恢复、HTTP 回退、跨站历史和中断后的提交次数。[实测记录](transport-check.md)列出了官方订阅的缓存用量和首字时间。
+- [历史兼容测试](../tests/codex-compat.mjs)在隔离的 Codex 客户端中模拟切换站点，检查工具 ID、加密推理拒绝、独立压缩及下一轮的用户输入和压缩项。
 - [请求路由](../src/relay.mjs)、[传输](../src/transport.mjs) 与 [站点状态](../src/availability.mjs) 负责请求隔离、流式输出和故障恢复。
 - [本机入口](../windows/Entry.cs)、[启动助手](../windows/Follow.cs)、[托盘](../windows/Host.cs) 与 [安装器](../windows/Deployment.cs) 负责关联启停、配置归属检查和恢复。
 - [应用内更新](../windows/Updates.cs) 读取 `dawn2766/codex-relay` 标为 Latest 的正式发布。使用 `v主版本.次版本.修订号` 标签，上传 `CodexRelay-Setup-x64.exe` 并确认 GitHub 返回 SHA-256 后再发布。另附的 `.sha256` 文件供手动校验。

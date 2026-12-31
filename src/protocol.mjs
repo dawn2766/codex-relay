@@ -39,7 +39,7 @@ export function modelIds(models=[]) {
 
 export function parseProviders(entries) {
   const seen = new Set(['auto','official','openai','local','chatgpt'])
-  return entries.map(({id,baseUrl,key,models,webSocket,excludeFromAuto}) => {
+  return entries.map(({id,baseUrl,key,models,webSocket,excludeFromAuto,compactEndpoint}) => {
     const u = new URL(baseUrl)
     if (typeof id!=='string' || !/^[a-z0-9_-]{1,32}$/i.test(id) || seen.has(id.toLowerCase()) ||
         u.protocol !== 'https:' || u.username || u.password || u.search || u.hash ||
@@ -48,7 +48,7 @@ export function parseProviders(entries) {
         (key && !/^[\x21-\x7e]{1,4096}$/.test(key))) throw new Error('invalid_provider')
     seen.add(id.toLowerCase())
     return {id,baseUrl:u.href.replace(/\/+$/, ''),key:key||'',models:modelIds(models),
-      webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true}
+      webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true,compactEndpoint:compactEndpoint===true}
   })
 }
 
@@ -121,16 +121,16 @@ function endToEnd(source) {
   return headers
 }
 
-export function officialHeaders(source,alias,model) {
+export function officialHeaders(source,alias,model,rewritten=false) {
   const headers=endToEnd(source)
   for(const k of ['host','expect','forwarded','x-forwarded-for'])delete headers[k]
-  if(alias) {
-    // Rewriting the slug produces a new uncompressed JSON payload.
-    delete headers['content-encoding']
-    delete headers['content-length']
-    rewriteAliasHints(headers,model,alias)
-  }
+  if(alias || rewritten)clearEncoding(headers)
+  if(alias)rewriteAliasHints(headers,model,alias)
   return headers
+}
+
+export function clearEncoding(headers) {
+  for(const key of ['content-encoding','content-length','content-md5','digest','content-digest'])delete headers[key]
 }
 
 const messageMetadata='internal_chat_message_metadata_passthrough'
@@ -153,8 +153,8 @@ function usesRemoteTools(tools) {
   })
 }
 
-// Only automatic failover needs portable input. A pinned provider can resolve
-// its own IDs. Inspect protocol fields, never text, schemas or JSON examples.
+// Check references before a route change or a compatibility retry. Inspect
+// protocol fields, never text, schemas or JSON examples.
 export function canReplay(body,portablePreviousId) {
   if((body.previous_response_id && body.previous_response_id!==portablePreviousId) || body.conversation || body.prompt)return false
   if(usesRemoteTools(body.tools))return false
@@ -176,16 +176,39 @@ export function canReplay(body,portablePreviousId) {
   return true
 }
 
+// Some gateways copy a call handle into the item's ID. Fix only that
+// recognizable shape. Call handles also join the tool result and never change.
+const itemPrefixes=new Map([['custom_tool_call','ctc_'],['function_call','fc_']])
+function repairCallIds(input) {
+  let ids,changed=false
+  if(Array.isArray(input))for(const item of input) {
+    const prefix=itemPrefixes.get(item?.type)
+    if(!prefix || typeof item.id!=='string' || item.id!==item.call_id || !/^call_[\w-]+$/.test(item.id))continue
+    // Build an index only for affected histories. A reference may depend
+    // on the original ID, and a different item may already own our candidate.
+    if(!ids) {
+      if(input.some(i=>i?.type==='item_reference' || (!i?.type && i?.id)))return false
+      ids=new Set(input.map(i=>i?.id))
+    }
+    const id=prefix+item.id.slice(5)
+    if(ids.has(id))delete item.id
+    else {item.id=id;ids.add(id)}
+    changed=true
+  }
+  return changed
+}
+
 // A subscription alias keeps all native account and message fields.
 export function relayBody(body,decoded,model=body.model,official=false) {
   // Remove only built-in provider fields at their protocol-defined locations.
   // Tool definitions, outputs and model-visible text are opaque to Relay.
-  let changed=model!==body.model
-  if(changed) {
+  let changed=repairCallIds(body.input)
+  if(model!==body.model) {
+    changed=true
     replaceModel(body.client_metadata,body.model,model)
     body.model=model
   }
-  if(official)return Buffer.from(JSON.stringify(body))
+  if(official)return changed?Buffer.from(JSON.stringify(body)):decoded
   function omit(object,key) {
     if(object && Object.hasOwn(object,key)) {
       delete object[key]
@@ -202,7 +225,7 @@ export function relayBody(body,decoded,model=body.model,official=false) {
 
 const providerOnly=new Set([
   'authorization','cookie','api-key','x-api-key','openai-organization','openai-project','version',
-  'content-encoding','content-length'
+  'content-encoding','content-length','content-md5','digest','content-digest'
 ])
 
 // Codex also puts the selected slug in routing metadata. Only replace

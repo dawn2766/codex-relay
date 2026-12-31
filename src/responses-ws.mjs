@@ -2,6 +2,7 @@ import {createRequire} from 'node:module'
 import {existsSync} from 'node:fs'
 import {OFFICIAL,MAX_BODY,validModel,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent} from './protocol.mjs'
 import {limitError,subscriptionAuth} from './quota.mjs'
+import {reasoningRefusal} from './history.mjs'
 
 // The installer carries the pinned JS implementation. HTTP-only sessions
 // never load the frame parser or allocate a WebSocket server.
@@ -104,9 +105,10 @@ export async function probeWebSocket(site,model,executable,agent) {
 // One connection has exactly one upstream. Codex can reuse it on model
 // changes, including for a request that references an earlier response.
 // Close before forwarding a mismatched frame so Codex can reconnect with
-// its full history. Relay itself never resends an inference.
+// its full history. Only an explicit validation rejection before any other
+// frame permits a single adapted submission on the same socket.
 export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
-  observe,report,active,connections,auto,refused}) {
+  observe,report,active,connections,auto,refused,prepareHistory}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
@@ -117,7 +119,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
   server.handleUpgrade(req,socket,head,client=>{
     const stop=()=>{client.terminate();peer.terminate()}
     let busy=false,checking=false,draining=false,paused=false,last,timer
-    let portable,opening,cacheKey,thread
+    let portable,opening,cacheKey,thread,plan,remember
     const opened=Date.now()
     let seen
     const stale=(now=Date.now())=>now-opened>=MAX_AGE || now-seen>=2*HEARTBEAT
@@ -158,13 +160,17 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     client.on('message',async (bytes,binary)=>{
       if(checking || binary || draining)return stop()
       const body=parseJSON(bytes)
-      if(body?.type==='response.cancel' && busy)return peer.send(bytes,{binary:false})
+      if(body?.type==='response.cancel' && busy) {
+        plan=remember=undefined
+        return peer.send(bytes,{binary:false})
+      }
       const meta=turnMetadata(body)
       if(busy || body?.type!=='response.create' || body.model!==slug || classify(body,meta)!=='inference')return stop()
       // Some paid endpoints bill generate:false as a normal request. Decline
       // speculative warmup before dispatch. Codex opens the first real turn
       // with full input and no dependency on a fabricated response ID.
       if(site && body.generate===false)return stop()
+      if(site?.compactEndpoint && Array.isArray(body.input) && body.input.at(-1)?.type==='compaction_trigger')return stop()
       cacheKey=body.prompt_cache_key
       thread=meta?.thread_id??body.client_metadata?.thread_id
       if(body.previous_response_id && (body.previous_response_id!==last?.id ||
@@ -187,7 +193,9 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         }
         if(site && (!await authorize() || !allowed()))return stop()
         if(stale() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
-        const payload=!site && slug===model?bytes:relayBody(body,bytes,model,!site)
+        let payload=relayBody(body,bytes,model,!site)
+        plan=prepareHistory(body,thread)
+        if(plan?.initial)payload=Buffer.from(JSON.stringify(plan.initial))
         if(body.generate!==false)report('ws',101)
         checking=false
         busy=true
@@ -202,9 +210,20 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(client.readyState!==WebSocket.OPEN)return
       // Forward deltas without JSON parsing. Only inspect protocol events
       // that change quota, history ownership or in-flight status.
-      if(opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
+      if(plan || opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
          bytes.includes('response.failed') || bytes.includes('response.incomplete') || bytes.includes('"error"')) {
         const event=parseJSON(bytes)
+        // Release the history on the first frame, even for a keepalive.
+        const pending=plan
+        plan=undefined
+        if(pending && !binary && !draining && busy && bytes.length<=65536 && event?.type==='error' &&
+           reasoningRefusal(event,Number(event.status??event.status_code??event.error?.status)) && allowed(true)) {
+          const retry=pending.retry(event.error)
+          if(retry) {
+            remember=pending.remember
+            return peer.send(JSON.stringify(retry),{binary:false},err=>{if(err)stop()})
+          }
+        }
         const failure=event?.type==='response.failed' || event?.type==='error'
         if(opening && (bytes.length>65536 || (failure?hasOutput(event):!openingEvent(event))))opening=false
         if(event?.type==='codex.rate_limits') {
@@ -214,12 +233,14 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         if(failure || event?.type==='response.completed' || event?.type==='response.incomplete') {
           // A late terminal event cannot complete a future request.
           if(!busy)return stop()
+          if(event.type==='response.completed')remember?.()
+          remember=undefined
           last=event.type==='response.completed'?{id:event.response?.id,portable,cacheKey,thread}:undefined
           if(failure) {
             const error=event.response?.error??event.error
             const status=Number(event.status??event.status_code??error?.status)||0
             if(refused(event,status,auto && opening && portable && !draining))return stop()
-            report('wsError',0)
+            report(error?.code==='invalid_encrypted_content'?'encrypted':'wsError',0)
             // As with HTTP, a site's billing or key error must not affect
             // the ChatGPT login or signal that the subscription is empty.
             if(site && (limitError(event) || [401,407].includes(status) ||

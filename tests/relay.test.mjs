@@ -1141,6 +1141,286 @@ test('separate compaction endpoint retains the full ordered context',async t=>{
   assert.equal(JSON.parse(r.calls[0].body).input.length,input.length)
 })
 
+const mixedCalls=[
+  {type:'custom_tool_call',id:'call_a',call_id:'call_a',name:'exec',input:'call_a'},
+  {type:'custom_tool_call_output',id:'ctco_a',call_id:'call_a',output:'call_a'},
+  {type:'function_call',id:'call_b',call_id:'call_b',arguments:'{"id":"call_b"}'},
+  {type:'function_call_output',id:'fco_b',call_id:'call_b',output:'call_b'}
+]
+const trigger={type:'compaction_trigger'}
+const encrypted={type:'reasoning',id:'rs_old',encrypted_content:'old',summary:[{type:'summary_text',text:'visible'}]}
+const windowItem={type:'compaction',id:'cmp_prior',encrypted_content:'history'}
+const invalid={error:{type:'invalid_request_error',code:'invalid_encrypted_content'}}
+
+test('call IDs are stable on full HTTP history, compaction and native quota failover',async t=>{
+  const r=await setup(t,withList(req=>req.headers.refuse && req.headers.cookie?noQuota():success()))
+  r.config.providers=modelSites()
+  r.config.officialModels=[prompt.model]
+  const {models}=await (await r.models()).json()
+  const data={model:prompt.model,input:[...mixedCalls,{type:'message',content:'call_a'},trigger]}
+  const expected=structuredClone(data)
+  expected.input[0].id='ctc_a'
+  expected.input[2].id='fc_b'
+  for(const [mode,model] of [['official',prompt.model],['auto',prompt.model],['north',prompt.model],
+    ['north',models[2].slug],['official',models[3].slug]]) {
+    r.config.mode=mode
+    for(const path of ['/responses','/responses/compact']) {
+      const result=await r.request(path,zstdCompressSync(JSON.stringify({...data,model})),{'content-encoding':'zstd'})
+      await result.text()
+      assert.equal(r.calls.at(-1).headers['content-encoding'],undefined)
+      assert.deepEqual(JSON.parse(r.calls.at(-1).body),expected)
+    }
+  }
+  r.config.mode='auto'
+  await (await r.request('/responses',data,{refuse:'yes'})).text()
+  assert.deepEqual(r.targets().slice(-2),hosts.slice(0,2))
+  for(const req of r.calls.slice(-2))assert.deepEqual(JSON.parse(req.body),expected)
+})
+
+test('ID repair respects linked items, missing IDs, collisions, opaque tools and unrelated values',()=>{
+  const nested={type:'additional_tools',tools:mixedCalls}
+  for(const entries of [[...mixedCalls,{type:'item_reference',id:'call_a'}],
+    [nested,{...mixedCalls[0],id:'ctc_valid'},{...mixedCalls[0],id:'call_unrelated'},
+      {type:'function_call',call_id:'call_c'},{type:'future',id:'call_a',call_id:'call_a'}]]) {
+    const raw=Buffer.from(JSON.stringify({input:entries}))
+    assert.strictEqual(relayBody(JSON.parse(raw),raw),raw)
+  }
+  const data={input:[{...mixedCalls[0]},{type:'custom_tool_call',id:'ctc_a',call_id:'call_z'}]}
+  const {input:fixed}=JSON.parse(relayBody(data,Buffer.alloc(0)))
+  assert.equal(fixed[0].id,undefined)
+  assert.equal(fixed[0].call_id,'call_a')
+  assert.equal(fixed[1].id,'ctc_a')
+})
+
+test('recover rejected reasoning once per account, thread and endpoint without losing subsequent reasoning',async t=>{
+  const r=await setup(t,req=>JSON.parse(req.body).input.some(i=>i.encrypted_content==='old')?
+    response(400,invalid):success())
+  const data={model:prompt.model,client_metadata:{thread_id:'thread'},input:[windowItem,encrypted,
+    {...encrypted,id:'rs_empty',summary:[]},...input,{type:'agent_message',content:'untouched'}]}
+  const {encrypted_content,...summary}=encrypted
+  for(const mode of ['official','north','studio']) {
+    r.config.mode=mode
+    const before=r.calls.length
+    const answer=await r.request('/responses',data)
+    assert.equal(answer.status,200)
+    assert.equal(r.calls.length,before+2)
+    assert.equal(r.calls.at(-1).url,r.calls.at(-2).url)
+    const actual=JSON.parse(r.calls.at(-1).body).input
+    assert.deepEqual(actual.slice(0,2),[windowItem,summary])
+    assert.deepEqual(actual.slice(2),JSON.parse(r.calls.at(-2).body).input.slice(3))
+    const fresh={...encrypted,id:'rs_fresh',encrypted_content:'fresh'}
+    await r.request('/responses',{...data,input:[...data.input,fresh]})
+    assert.equal(r.calls.length,before+3)
+    assert.deepEqual(JSON.parse(r.calls.at(-1).body).input,[...actual,fresh])
+  }
+  const before=r.calls.length
+  for(const headers of [{...chat,'chatgpt-account-id':'bob'},chat]) {
+    r.config.providers=[{...sites[2],key:'changed'}]
+    await r.request('/responses',data,headers)
+  }
+  assert.equal(r.calls.length,before+4)
+})
+
+test('refusal retries are bounded, scoped to reasoning and never follow visible output or usage',async t=>{
+  for(const [status,error,expected] of [
+    [400,invalid,2],[422,invalid,2],[403,invalid,1],[500,invalid,1],[400,{...invalid,usage:{}},1],
+    [400,{...invalid,output:[{type:'message'}]},1],[400,{error:{...invalid.error,param:'input[0].encrypted_content'}},1],
+    [400,{error:{...invalid.error,message:'The encrypted content for item cmp_prior could not be verified.'}},1],
+    [400,{error:{code:'invalid_value',message:'invalid_encrypted_content'}},1]
+  ]) {
+    const r=await setup(t,()=>response(status,error))
+    r.quota.update(rate(100,20))
+    const result=await r.request('/responses/compact',{...prompt,input:[windowItem,encrypted]})
+    assert.deepEqual(await result.json(),error)
+    assert.deepEqual(r.targets(),Array(expected).fill('a.test'))
+    for(const req of r.calls)assert.deepEqual(JSON.parse(req.body).input[0],windowItem)
+  }
+  const r=await setup(t,()=>response(400,invalid))
+  for(const mode of ['official','north']) {
+    r.config.mode=mode
+    const result=await r.request('/responses',{...prompt,input:[windowItem]})
+    assert.deepEqual(await result.json(),invalid)
+    assert.equal(r.events.at(-1)[1],'encrypted')
+  }
+  assert.deepEqual(r.targets(),hosts.slice(0,2))
+})
+
+test('only the rejected reasoning item changes when its position is known',async t=>{
+  const r=await setup(t,(_req,n)=>n===1?response(400,{error:{...invalid.error,param:'input[1].encrypted_content'}}):success())
+  r.config.mode='official'
+  const fresh={...encrypted,id:'rs_fresh',encrypted_content:'keep'}
+  const data={...prompt,input:[windowItem,encrypted,fresh,...mixedCalls]}
+  const bytes=zstdCompressSync(JSON.stringify(data))
+  for(let n=0;n<2;n++)await r.request('/responses',bytes,{'content-encoding':'zstd'})
+  assert.equal(r.calls.length,3)
+  for(const req of r.calls.slice(1)) {
+    assert.equal(req.headers['content-encoding'],undefined)
+    const {input}=JSON.parse(req.body)
+    assert.deepEqual(input[0],windowItem)
+    assert.deepEqual(input[1].summary,encrypted.summary)
+    assert.equal(input[1].encrypted_content,undefined)
+    assert.deepEqual(input[2],fresh)
+    assert.equal(input[3].id,'ctc_a')
+  }
+})
+
+test('successive indexed refusals refer to the submitted window, not the original indexes',async t=>{
+  const r=await setup(t,(_req,n)=>n===1 || n===3?
+    response(400,{error:{...invalid.error,param:'input[1].encrypted_content'}}):success())
+  r.config.mode='north'
+  const [keep,bad,bad2,fresh]=['keep','bad','bad2','fresh'].map(id=>({...encrypted,id:'rs_'+id,summary:[]}))
+  for(const input of [[keep,bad],[keep,bad,bad2,fresh],[keep,bad,bad2,fresh]]) {
+    const reply=await r.request('/responses',{...prompt,input})
+    await reply.text()
+  }
+  assert.deepEqual(r.calls.map(c=>JSON.parse(c.body).input),
+    [[keep,bad],[keep],[keep,bad2,fresh],[keep,fresh],[keep,fresh]])
+})
+
+test('a failed retry with HTTP 200 cannot change later history',async t=>{
+  for(const mode of ['official','north'])for(const failure of [
+    ()=>response(200,[frame('response.failed',{response:{error:invalid.error}})],true),
+    ()=>response(200,{status:'failed',error:invalid.error}),
+    ()=>response(200,[frame('response.incomplete')],true)
+  ]) {
+    const r=await setup(t,(_req,n)=>n===1?response(400,invalid):n===2?failure():success())
+    r.config.mode=mode
+    const data={...prompt,input:[windowItem,encrypted]}
+    for(let n=0;n<2;n++)await (await r.request('/responses',data)).text()
+    assert.equal(r.calls.length,3)
+    assert.deepEqual(JSON.parse(r.calls[2].body).input,data.input)
+  }
+})
+
+test('a reasoning ID in a refusal narrows recovery without changing other encrypted items',async t=>{
+  for(const id of ['rs_old','rs_absent']) {
+    const r=await setup(t,(_req,n)=>n===1?
+      response(400,{error:{...invalid.error,message:'Invalid content for item '+id+'.'}}):success())
+    const fresh={...encrypted,id:'rs_new'}
+    r.config.mode='official'
+    await (await r.request('/responses',{...prompt,input:[encrypted,fresh]})).text()
+    assert.equal(r.calls.length,id==='rs_old'?2:1)
+    const items=JSON.parse(r.calls.at(-1).body).input
+    assert.deepEqual(items[1],fresh)
+    assert.equal(items[0].encrypted_content,id==='rs_old'?undefined:encrypted.encrypted_content)
+  }
+})
+
+test('remote references, changed route, streaming errors and oversized rejections never authorize recovery',async t=>{
+  for(const mode of ['official','north']) {
+    for(const kind of ['reference','changed','stream','too large','previous']) {
+      const r=await setup(t,()=>{
+        if(kind==='changed')r.config.mode='studio'
+        if(kind==='stream')return response(400,[frame('error',invalid)],true)
+        if(kind==='too large')return response(400,[JSON.stringify(invalid),' '.repeat(70000)])
+        return response(400,invalid)
+      })
+      r.config.mode=mode
+      const body={...prompt,input:[encrypted]}
+      if(kind==='reference')body.input.push({id:'ref',type:'item_reference'})
+      if(kind==='previous')body.previous_response_id='resp_1'
+      const res=await r.request('/responses',body)
+      assert.equal(res.status,400)
+      await res.text()
+      assert.equal(r.calls.length,1)
+    }
+  }
+})
+
+test('an explicit missing standalone endpoint affects compaction only and never changes fixed routes',async t=>{
+  const r=await setup(t,req=>req.url.endsWith('/compact')?response(404,{error:{code:'endpoint_not_found'}}):
+    req.url.includes('c.test')?response(200,{id:'resp_c',output:[windowItem]}):success())
+  r.config.providers=[{...sites[0],compactEndpoint:true},sites[2]]
+  const body={...prompt,input:[...input,trigger]}
+  r.quota.update(rate(100,50))
+  for(let n=0;n<2;n++) {
+    const reply=await r.request('/responses',body)
+    assert.match(await reply.text(),/response.output_item.done/)
+  }
+  assert.deepEqual(JSON.parse(r.calls[1].body).input.at(-1),trigger)
+  await r.request()
+  r.config.mode='north'
+  assert.equal((await r.request('/responses',body)).status,404)
+  assert.deepEqual(r.targets(),['a.test','c.test','c.test','a.test','a.test'])
+})
+
+test('a model with no route for the compact API format can fail over only for automatic compaction',async t=>{
+  const error={type:'invalid_model_error',message:'model not found: gpt-6 (all candidates were removed by api_format: compact)'}
+  const body={...prompt,input:[...input,trigger]}
+  const r=await setup(t,req=>req.url.includes('a.test')?response(422,{error}):response(200,{id:'resp_c',output:[windowItem]}))
+  r.config.providers=[{...sites[0],compactEndpoint:true},sites[2]]
+  r.quota.update(rate(100,50))
+  for(let i=0;i<2;i++)assert.match(await (await r.request('/responses',body)).text(),/cmp_prior/)
+  assert.equal((await r.request()).status,422)
+  r.config.mode='north'
+  assert.deepEqual(await (await r.request('/responses',body)).json(),{error})
+  assert.equal(r.events.at(-1)[1],'compactUnsupported')
+  assert.deepEqual(r.targets(),['a.test','c.test','c.test','a.test','a.test'])
+  for(const data of [{error,usage:{}},{error,output:[windowItem]},{error:{...error,message:'model not found: gpt-6'}},
+    {error:{...error,code:'invalid_input'}}]) {
+    const other=await setup(t,()=>response(422,data))
+    other.quota.update(rate(100,50))
+    assert.equal((await other.request('/responses/compact',prompt)).status,422)
+    assert.deepEqual(other.targets(),['a.test'])
+  }
+})
+
+test('only a selected site converts a terminal trigger, preserving the prefix, usage and real compaction item',async t=>{
+  const data={...prompt,instructions:'keep',input:[...mixedCalls,input[4],{type:'configuration_update',reasoning:{effort:'high'}},trigger]}
+  const packed=gzipSync(JSON.stringify({id:'resp_compact',output:[input[4],windowItem],
+    usage:{input_tokens:300}}))
+  const r=await setup(t,req=>req.url.endsWith('/compact')?{status:200,headers:{'content-type':'application/json',
+    'content-encoding':'gzip','content-length':packed.length},stream:Readable.from([packed])}:success())
+  r.config.mode='north'
+  r.config.providers=parseProviders([{...sites[0],compactEndpoint:true},sites[2]])
+  const reply=await r.request('/responses',data)
+  assert.equal(reply.headers.get('content-type'),'text/event-stream')
+  assert.equal(reply.headers.get('content-encoding'),null)
+  const frames=(await reply.text()).split('\n').filter(l=>l.startsWith('data: ')).map(l=>JSON.parse(l.slice(6)))
+  assert.deepEqual(frames[1].item,windowItem)
+  assert.equal(frames[2].response.usage.input_tokens,300)
+  const [req]=r.calls
+  assert.equal(req.url,sites[0].baseUrl+'/responses/compact')
+  assert.equal(req.headers.accept,'application/json')
+  const compact=JSON.parse(req.body)
+  assert.deepEqual(Object.keys(compact).sort(),['input','instructions','model','prompt_cache_key'])
+  assert.equal(compact.input.length,5)
+  assert.deepEqual(compact.input.at(-1),input[4])
+  assert.equal(compact.input[0].id,'ctc_a')
+  for(const extra of [{input:[trigger,...input]},{input:'compaction_trigger'},{previous_response_id:'resp_x'},
+    {input:[{type:'item_reference',id:'msg_1'},trigger]},
+    {stream:false},{input:[trigger,trigger]}])await r.request('/responses',{...data,...extra})
+  r.config.mode='studio'
+  await r.request('/responses',data)
+  assert.ok(r.calls.slice(1).every(c=>c.url.endsWith('/responses')))
+  assert.deepEqual(JSON.parse(r.calls.at(-1).body).input.at(-1),trigger)
+})
+
+test('native compaction reports a missing or duplicate item without replaying a paid stream',async t=>{
+  for(const items of [[...mixedCalls.slice(0,3)],[windowItem],[windowItem,windowItem]]) {
+    const sse=[...items.map(item=>frame('response.output_item.done',{item})),frame('response.completed')]
+    const r=await setup(t,()=>response(200,sse,true))
+    r.config.mode='north'
+    const result=await r.request('/responses',{...prompt,input:[...input,trigger]})
+    assert.equal(await result.text(),sse.join(''))
+    assert.equal(r.events.at(-1)[1],items.length===1?'http':'compact')
+    assert.equal(r.calls.length,1)
+  }
+})
+
+test('never fabricate a compacted window or retry a malformed paid success',async t=>{
+  for(const output of [[],[{}],[{type:'compaction'}],[windowItem,windowItem],[windowItem,...mixedCalls],
+    [{type:'message',role:'user',content:'new content'},windowItem]]) {
+    const r=await setup(t,()=>response(200,{output}))
+    r.config.providers=[{...sites[0],compactEndpoint:true},sites[2]]
+    r.quota.update(rate(100,20))
+    const result=await r.request('/responses',{...prompt,input:[...input,trigger]})
+    assert.equal(result.status,400)
+    assert.match((await result.json()).error.message,/compaction/)
+    assert.deepEqual(r.targets(),['a.test'])
+  }
+})
+
 test('untrusted origins, wrong paths and invalid provider URLs are denied',async t=>{
   const r=await setup(t)
   r.config.mode='north'

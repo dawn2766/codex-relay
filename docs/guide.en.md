@@ -138,6 +138,21 @@ A successful handshake confirms the connection. A successful warmup also shows t
 
 **Disconnects and billing** — Codex decides whether to retry both WebSocket and HTTP requests. A disconnect alone never causes Relay to replay a request or switch endpoints. While Codex is reconnecting, wait before sending another message. A native retry may regenerate an unfinished reply and lose partial text. If the provider processed the original request, both attempts may be billed.
 
+### Long conversations and compaction
+
+Relay uses native Codex compaction by default. Use the error to decide what to try next.
+
+| What you see | What to do |
+| --- | --- |
+| `input[…].id` must begin with `ctc` or `fc` | Retry the original conversation through Relay. When a tool item copies its `call_…` handle into `id`, Relay repairs the outbound item ID and keeps `call_id`, arguments and tool results intact. Histories with item references keep their original IDs. |
+| Compaction produces a regular answer or reports `expected exactly one compaction output item` | If the provider supports [standalone compaction](https://developers.openai.com/api/docs/guides/compaction/), open its **Models** dialog, check **Use standalone compaction** (使用独立压缩接口) and save. If it still fails, turn the option off and choose a provider that supports compaction. |
+| Standalone compaction returns 422 with `all candidates were removed by api_format` | No route at this endpoint currently supports that compaction format for the model. Automatic mode can try the next eligible endpoint after an explicit refusal without output or usage. Switch manually for pinned routes. Regular inference remains available. |
+| `invalid_encrypted_content` | Relay first sends the original history. An explicit rejection of encrypted reasoning can trigger one retry on the same provider. If the provider cannot read the compacted history, return to the provider that created it. |
+
+**Standalone compaction is specific to each endpoint.** For a self-contained streaming request ending in `compaction_trigger`, Relay sends the ordered history to that provider's `/responses/compact`, omitting the trigger and the unsupported `configuration_update` items. Relay converts the returned window to a stream only when it contains one valid compaction item and no additional content that Codex would lose. A regular answer cannot replace compacted history. An invalid success response does not trigger a second generation.
+
+**Encrypted history recovery** requires a structured HTTP 400 or 422 rejection or a matching first WebSocket frame, with no output, reported usage or remote dependencies. When possible Relay removes only the rejected reasoning item's ciphertext. Otherwise it keeps readable summaries and skips reasoning items that contain only ciphertext. User and assistant messages, tool results and compaction items remain intact. Relay keeps a bounded in-memory record of successfully handled item IDs per account, endpoint, model and thread. New reasoning still travels intact. Relay leaves local session files unchanged and cannot decrypt another provider's compaction.
+
 ## Automatic switching
 
 ### Manual-only endpoints
@@ -267,12 +282,12 @@ Changing the default provider does not migrate conversations that are already lo
 | Scenario | How Relay handles it |
 | --- | --- |
 | Codex connected directly | You can manage fallback endpoints when the panel is open. There is no background gateway, and Relay does not change the default provider, sign-in, or conversation. |
-| Regular model, Official only | Preserves the request body, compression, and client identifier. Relay streams uploads when the request headers identify a regular model. |
+| Regular model, Official only | Checks recognized model history and preserves the original body bytes, compression and client identifier when no compatibility changes are needed. |
 | Relay connected, Automatic | Checks subscription quota. Only checks for provider-specific references when a fallback is needed. Ordinary rate limits or network errors do not trigger a switch to a paid API. |
 | Relay connected, Fixed endpoint | Sends inference and compaction requests to the selected endpoint. That endpoint resolves history and file references. A failure never sends the request to another provider. |
 | Subscription model | Restores the model ID and sends the request only to OpenAI with the original ChatGPT authentication and request fields. Quota readings still inform Automatic mode. |
 | Endpoint model | Sends inference and compaction to the selected endpoint only. Restores its original model ID in the request body and routing metadata. |
-| Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when no model ID or provider-specific field needs changing. Streams responses as they arrive and leaves retries to Codex. |
+| Fallback API in use | Uses the endpoint's API key and sends uncompressed JSON as a direct client would. Reuses the original JSON bytes when no changes are needed. Streams regular responses as they arrive and leaves network retries to Codex. |
 
 **Both routes stream replies.** In the Codex version tested here, custom providers without [`supports_websockets`](https://developers.openai.com/codex/config-reference/) use HTTP POST and receive server-sent events (SSE). Relay accepts HTTP on the loopback address, sends HTTPS requests to the third party with the correct content length, and forwards the reply as it arrives.
 
@@ -433,6 +448,7 @@ The client tests run the Codex executable specified by `CODEX_APP_RUNTIME_CLI_PA
 
 - [Quota handling](../src/quota.mjs) combines account usage from the [Codex App Server](https://developers.openai.com/codex/app-server/) with live readings from official responses.
 - [Automatic mode tests](../tests/codex-auto.mjs) check WebSocket failover, quota recovery, HTTP fallback, history across providers and submission counts after a disconnect. [Measurements on a ChatGPT subscription](transport-check.md) include cache usage and time to first token.
+- [History compatibility tests](../tests/codex-compat.mjs) run an isolated Codex client across two local endpoints to check tool IDs, rejected encrypted reasoning, standalone compaction and the next turn's user input and compaction item.
 - The [model catalog](../src/catalog.mjs) appends explicit subscription and endpoint choices after the original models. The [picker tests](../tests/codex-models.mjs) cover shared caches across processes, isolated quota checks, duplicate IDs across providers, per-turn changes, the default model and list refreshes.
 - [Request routing](../src/relay.mjs), [transport](../src/transport.mjs), and [endpoint availability](../src/availability.mjs) handle request isolation, streaming, and recovery from failures.
 - The [local endpoint](../windows/Entry.cs), [startup helper](../windows/Follow.cs), [tray application](../windows/Host.cs), and [installer](../windows/Deployment.cs) manage connecting and disconnecting, checking configuration ownership, and restoring connections.

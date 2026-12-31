@@ -474,6 +474,9 @@ namespace CodexRelay {
       var a=state.last;
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="ws"?"WebSocket":a.kind=="wsError"?"WebSocket 请求失败":
+        a.kind=="compact"?"压缩结果无效，请检查站点压缩设置":
+        a.kind=="compactUnsupported"?"该模型无独立压缩线路，请更换压缩方式或站点":
+        a.kind=="encrypted"?"无法读取加密历史，请切回原渠道":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
         a.kind=="model"?"指定模型不可用，请检查配置或切换模型":
         a.kind=="unsupported"?"无法识别请求，未转发":a.kind=="reserve"?"已保护预留额度":
@@ -518,7 +521,7 @@ namespace CodexRelay {
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置模型或测试 WebSocket。当前"+(p.webSocket?"优先使用 WebSocket":"使用 HTTP");
+        models.ToolTip="配置模型和上下文压缩方式，或测试 WebSocket。当前"+(p.webSocket?"优先使用 WebSocket":"使用 HTTP");
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
         var actions=Row(Gap(badge,0,0,4),models,edit);
         if(p.excludeFromAuto && !p.disabled) {
@@ -745,6 +748,7 @@ namespace CodexRelay {
       if(dialog.DialogResult!=true)return;
       var picked=dialog.Result;
       if(dialog.WebSocket==(site==null?cfg.officialWebSocket:site.webSocket) &&
+        (site==null || dialog.CompactEndpoint==site.compactEndpoint) &&
         picked.SequenceEqual(site==null?cfg.officialModels:site.models))return;
       Save(c=>{
         if(site==null) {
@@ -755,6 +759,7 @@ namespace CodexRelay {
           var saved=c.providers.Single(site.Matches);
           saved.models=picked;
           saved.webSocket=dialog.WebSocket;
+          saved.compactEndpoint=dialog.CompactEndpoint;
         }
       });
     }

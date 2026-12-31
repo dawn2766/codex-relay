@@ -10,6 +10,8 @@ const prefix='/12345678123456781234567812345678/codex',account='account',model='
 const user={type:'response.create',model,prompt_cache_key:'thread',input:'input'}
 const limit={type:'error',status:429,error:{code:'usage_limit_reached',resets_in_seconds:900}}
 const done={type:'response.completed',response:{id:'resp_1'}}
+const rejection={type:'error',status:400,error:{code:'invalid_encrypted_content'}}
+const reasoning={type:'reasoning',id:'rs_1',encrypted_content:'old',summary:[]}
 const remoteInput=[{type:'message',content:[{type:'input_file',file_id:'file_remote'}]}]
 const send=(socket,event)=>socket.send(JSON.stringify(event))
 const receive=async socket=>JSON.parse((await once(socket,'message'))[0])
@@ -360,6 +362,95 @@ test('official-only WS records a quota refusal for later automatic turns without
   const next=await f.open()
   assert.equal(f.target,'north.test')
   next.close()
+})
+
+test('native and paid WS keep call handles and recover a first-frame reasoning rejection only once',{timeout:5000},async t=>{
+  const compact={type:'compaction',id:'cmp_old',encrypted_content:'keep'}
+  const call={type:'custom_tool_call',id:'call_first',call_id:'call_first',name:'exec',input:'opaque'}
+  const result={type:'custom_tool_call_output',call_id:call.call_id,output:'fixture'}
+  const body={...user,input:[compact,reasoning,call,result]}
+  for(const mode of ['official','north','auto']) {
+    const f=await fixture(t)
+    f.cfg.mode=mode
+    const ws=await f.open()
+    await f.submit(ws,body)
+    const expected={...call,id:'ctc_first'}
+    assert.deepEqual(f.calls[0].input,[compact,reasoning,expected,result])
+    const retried=once(f.peer,'message')
+    send(f.peer,rejection)
+    await retried
+    assert.deepEqual(f.calls[1].input,[compact,expected,result])
+    send(f.peer,rejection)
+    assert.deepEqual(await receive(ws),rejection)
+    await f.submit(ws,body)
+    const delta={type:'response.output_text.delta',delta:'seen'}
+    send(f.peer,delta)
+    assert.deepEqual(await receive(ws),delta)
+    send(f.peer,rejection)
+    assert.deepEqual(await receive(ws),rejection)
+    assert.equal(f.calls.length,3)
+    ws.close()
+  }
+})
+
+test('WS remembers a successful recovery for the nested thread only and retains new reasoning',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='north'
+  const ws=await f.open()
+  const meta=thread_id=>({'x-codex-turn-metadata':JSON.stringify({thread_id})})
+  const message={role:'user',content:'keep'}
+  const body={...user,client_metadata:meta('first'),input:[reasoning,message]}
+  await f.submit(ws,body)
+  const retried=once(f.peer,'message')
+  send(f.peer,rejection)
+  await retried
+  assert.deepEqual(f.calls[1].input,[message])
+  send(f.peer,done)
+  await receive(ws)
+  const fresh={...reasoning,id:'rs_2',encrypted_content:'new'}
+  await f.submit(ws,{...body,input:[...body.input,fresh]})
+  assert.deepEqual(f.calls[2].input,[message,fresh])
+  send(f.peer,done)
+  await receive(ws)
+  await f.submit(ws,{...body,client_metadata:meta('other')})
+  assert.deepEqual(f.calls[3].input,body.input)
+})
+
+test('paid WS never retries a reasoning rejection after cancellation, usage or an account change',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='north'
+  const ws=await f.open()
+  const body={...user,input:[reasoning,{role:'user',content:'keep'}]}
+  const cancel={type:'response.cancel'}
+  const usage={input_tokens:5}
+  for(const reason of ['cancel','prior usage','usage','account']) {
+    await f.submit(ws,body)
+    if(reason==='cancel')await f.submit(ws,cancel)
+    if(reason==='prior usage') {
+      const frame={type:'response.in_progress',response:{usage}}
+      send(f.peer,frame)
+      assert.deepEqual(await receive(ws),frame)
+    }
+    if(reason==='account')f.quota.identify('another-account')
+    const error=reason==='usage'?{...rejection,usage}:rejection
+    send(f.peer,error)
+    assert.deepEqual(await receive(ws),error)
+  }
+  assert.deepEqual(f.calls,[body,cancel,body,body,body])
+})
+
+test('enabling standalone compaction blocks the trigger on existing and new WS connections',{timeout:5000},async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='north'
+  const old=await f.open()
+  f.cfg.providers[0]={...f.cfg.providers[0],compactEndpoint:true}
+  assert.equal(await f.open({request_kind:'compaction'}),426)
+  for(const ws of [old,await f.open()]) {
+    const closed=once(ws,'close')
+    send(ws,{...user,stream:true,input:[{role:'user',content:'keep'},{type:'compaction_trigger'}]})
+    await closed
+  }
+  assert.deepEqual(f.calls,[])
 })
 
 test('only an explicit refusal before output can cause automatic failover',async t=>{
