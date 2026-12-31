@@ -1,9 +1,8 @@
 import {createRequire} from 'node:module'
 import {existsSync} from 'node:fs'
-import {OFFICIAL,MAX_BODY,validModel,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent,
-  clearEncoding,metadataHeader,responseEvents} from './protocol.mjs'
+import {OFFICIAL,MAX_BODY,validModel,classify,turnMetadata,parseJSON,relayBody,canReplay,hasOutput,openingEvent} from './protocol.mjs'
 import {limitError,subscriptionAuth} from './quota.mjs'
-import {reasoningRefusal,ownerUnavailable} from './history.mjs'
+import {reasoningRefusal} from './history.mjs'
 
 // The installer carries the pinned JS implementation. HTTP-only sessions
 // never load the frame parser or allocate a WebSocket server.
@@ -103,120 +102,24 @@ export async function probeWebSocket(site,model,executable,agent) {
   } finally {peer?.terminate()}
 }
 
-function accept(req,socket,head,headers,open) {
+// One connection has exactly one upstream. Codex can reuse it on model
+// changes, including for a request that references an earlier response.
+// Close before forwarding a mismatched frame so Codex can reconnect with
+// its full history. Only an explicit validation rejection before any other
+// frame permits bounded recovery on the same socket.
+export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,
+  observe,report,active,connections,auto,refused,prepareHistory}) {
   const WebSocket=sockets()
   const server=new WebSocket.Server({noServer:true,clientTracking:false,maxPayload:MAX_BODY})
   server.on('headers',lines=>{
     for(const key of ['x-codex-turn-state','x-models-etag','openai-model','x-request-id'])
       if(typeof headers[key]==='string')lines.push(key+': '+headers[key])
   })
-  server.handleUpgrade(req,socket,head,open)
-}
-
-const errorStatus=e=>Number(e.status??e.status_code??e.response?.error?.status??e.error?.status??e.error?.status_code)||0
-// These site errors must neither log Codex out of ChatGPT nor start a
-// second retry loop over HTTP. Codex treats a WS 403 as retryable.
-function siteFailure(event,bytes,key) {
-  const status=errorStatus(event)
-  if(!limitError(event) && ![401,407].includes(status) &&
-    !bytes.includes(key) && !bytes.includes('invalid_api_key'))return
-  return {type:'invalid_request_error',code:'provider_error',message:'Check the selected provider’s key and balance.'}
-}
-
-// Codex remembers a 426 for the whole session. On a mixed route keep the
-// local upgrade, send one full request through normal HTTP routing and close
-// with the terminal frame. Codex owns history reconstruction on reconnect.
-export function bridgeHttp({req,socket,head,connections,dispatch,hints,slug}) {
-  accept(req,socket,head,hints,client=>{
-    const abort=new AbortController()
-    let busy=false
-    const stop=()=>{abort.abort();client.terminate()}
-    const timer=setTimeout(stop,120000).unref()
-    connections.set(socket,()=>{if(!busy)stop()})
-    client.on('error',stop)
-    client.once('close',()=>{
-      clearTimeout(timer)
-      connections.delete(socket)
-      abort.abort()
-    })
-    function fail(status,error,headers={}) {
-      if(client.readyState!==client.OPEN)return
-      const hints={}
-      for(const key of ['x-request-id','retry-after','retry-after-ms'])
-        if(headers[key])hints[key]=headers[key]
-      client.send(JSON.stringify({type:'error',status,error,headers:hints}))
-      client.close(1000)
-    }
-    async function frames(remote,site) {
-      const stream=remote.bytes?[remote.bytes]:remote.stream
-      for await(const data of responseEvents(stream,remote.headers['content-encoding'])) {
-        if(client.readyState!==client.OPEN)return
-        if(!data || data==='[DONE]')continue
-        // Most deltas require no parsing. Never infer completion from text.
-        const event=/response\.(?:completed|failed|incomplete)|codex\.rate_limits|"error"/.test(data)?parseJSON(data):null
-        const type=event?.type
-        if(site && type==='codex.rate_limits')continue
-        if(site && (type==='error' || type==='response.failed')) {
-          const error=siteFailure(event,data,site.key)
-          if(error)return fail(400,error)
-        }
-        if(type==='response.completed' || type==='response.failed' || type==='response.incomplete' || type==='error') {
-          client.send(data)
-          return client.close(1000)
-        }
-        if(client.bufferedAmount>256*1024)
-          await new Promise((resolve,reject)=>client.send(data,err=>err?reject(err):resolve()))
-        else client.send(data)
-      }
-      // A truncated upstream is a transport error, never a completion.
-      stop()
-    }
-    client.on('message',async (bytes,binary)=>{
-      if(busy || binary)return stop()
-      const body=parseJSON(bytes),meta=turnMetadata(body)
-      if(body?.type!=='response.create' || body.generate===false || body.previous_response_id ||
-        body.stream===false || (slug && body.model!==slug) || classify(body,meta)!=='inference')return stop()
-      busy=true
-      clearTimeout(timer)
-      try {
-        const headers={...req.headers,accept:'text/event-stream','content-type':'application/json','accept-encoding':'identity'}
-        clearEncoding(headers)
-        for(const key of Object.keys(headers))if(key.startsWith('sec-websocket-'))delete headers[key]
-        delete headers.connection
-        delete headers.upgrade
-        delete headers['openai-beta']
-        delete body.type
-        delete body.generate
-        // Prewarm can carry a real first turn. Use the frame's own labels.
-        if(meta)headers['x-codex-turn-metadata']=metadataHeader(meta)
-        const fields=body.client_metadata
-        if(fields) {
-          if(fields.ws_request_header_x_openai_internal_codex_responses_lite==='true')
-            headers['x-openai-internal-codex-responses-lite']='true'
-          delete fields.ws_request_header_x_openai_internal_codex_responses_lite
-          delete fields['x-codex-ws-stream-request-start-ms']
-          // HTTP carries this only in the destination-bound request header.
-          delete fields['x-codex-turn-state']
-        }
-        await dispatch({url:req.url,socket,headers,method:'POST',frame:body},{fail,frames,signal:abort.signal})
-      } catch {stop()}
-    })
-  })
-}
-
-// One connection has exactly one upstream. Codex can reuse it on model
-// changes, including for a request that references an earlier response.
-// Close before forwarding a mismatched frame so Codex can reconnect with
-// its full history. Only an explicit validation rejection before any other
-// frame permits bounded recovery on the same socket.
-export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,allowed,authorize,compactHttp,
-  observe,report,active,connections,auto,refused,prepareHistory,turnState,ownerDelay}) {
-  const WebSocket=sockets()
   socket.once('close',()=>peer.terminate())
-  accept(req,socket,head,headers,client=>{
+  server.handleUpgrade(req,socket,head,client=>{
     const stop=()=>{client.terminate();peer.terminate()}
     let busy=false,checking=false,draining=false,paused=false,last,timer
-    let portable,opening,cacheKey,thread,plan,remember,ownerTurn
+    let portable,opening,cacheKey,thread,plan,remember
     const opened=Date.now()
     let seen
     const stale=(now=Date.now())=>now-opened>=MAX_AGE || now-seen>=2*HEARTBEAT
@@ -260,7 +163,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       if(body?.type==='response.cancel' && busy) {
         // A late refusal must not trigger failover for a cancelled request.
         opening=false
-        plan=remember=ownerTurn=undefined
+        plan=remember=undefined
         return peer.send(bytes,{binary:false})
       }
       const meta=turnMetadata(body)
@@ -269,7 +172,7 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
       // speculative warmup before dispatch. Codex opens the first real turn
       // with full input and no dependency on a fabricated response ID.
       if(site && body.generate===false)return stop()
-      if(compactHttp && Array.isArray(body.input) && body.input.at(-1)?.type==='compaction_trigger')return stop()
+      if(site?.compactEndpoint && Array.isArray(body.input) && body.input.at(-1)?.type==='compaction_trigger')return stop()
       cacheKey=body.prompt_cache_key
       thread=meta?.thread_id??body.client_metadata?.thread_id
       if(body.previous_response_id && (body.previous_response_id!==last?.id ||
@@ -292,24 +195,10 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
         }
         if(site && (!await authorize() || !allowed()))return stop()
         if(stale() || client.readyState!==WebSocket.OPEN || peer.readyState!==WebSocket.OPEN)return stop()
-        const fields=body.client_metadata
-        let changed=false
-        // A reconnect can echo the first provider's state inside the frame,
-        // even after the handshake switched to another provider.
-        if(fields?.['x-codex-turn-state']) {
-          const state=turnState(meta?.turn_id?meta:fields)
-          changed=state!==fields['x-codex-turn-state']
-          if(state)fields['x-codex-turn-state']=state
-          else delete fields['x-codex-turn-state']
-        }
         let payload=relayBody(body,bytes,model,!site)
         plan=prepareHistory(body,thread)
         if(plan?.initial)payload=Buffer.from(JSON.stringify(plan.initial))
-        else if(changed && payload===bytes)payload=Buffer.from(JSON.stringify(body))
         if(body.generate!==false)report('ws',101)
-        // Codex can reconstruct a rejected delta on a new connection.
-        // Back off only on repeated refusals of complete inputs.
-        if(site && !body.previous_response_id)ownerTurn=meta?.turn_id?meta:fields
         checking=false
         busy=true
         client.pause()
@@ -321,8 +210,6 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
     })
     peer.on('message',(bytes,binary)=>{
       if(client.readyState!==WebSocket.OPEN)return
-      const firstTurn=ownerTurn
-      ownerTurn=undefined
       // Forward deltas without JSON parsing. Only inspect protocol events
       // that change quota, history ownership or in-flight status.
       if(plan || opening || bytes.includes('codex.rate_limits') || bytes.includes('response.completed') ||
@@ -357,19 +244,15 @@ export function bridgeResponses({req,socket,head,peer,headers,model,slug,site,al
           last=completed?{id:event.response?.id,portable,cacheKey,thread}:undefined
           if(failure) {
             const error=event.response?.error??event.error
-            const status=errorStatus(event)
+            const status=Number(event.status??event.status_code??error?.status)||0
             if(refused(event,status,auto && opening && portable && !draining))return stop()
-            const replacement=site && siteFailure(event,bytes,site.key)
-            if(site && ownerUnavailable(status,event.response??event)) {
-              report('owner',409)
-              if(firstTurn && !binary && !draining && !replacement && bytes.length<=65536 &&
-                 event.type==='error' && allowed(true)) {
-                const seconds=ownerDelay(firstTurn,event.headers)
-                if(seconds)bytes=JSON.stringify({...event,headers:{...event.headers,'retry-after':String(seconds)}})
-              }
-            } else report(error?.code==='invalid_encrypted_content'?'encrypted':'wsError',0)
-            if(replacement) {
-              bytes=JSON.stringify({type:'error',status:400,error:replacement})
+            report(error?.code==='invalid_encrypted_content'?'encrypted':'wsError',0)
+            // As with HTTP, a site's billing or key error must not affect
+            // the ChatGPT login or signal that the subscription is empty.
+            if(site && (limitError(event) || [401,407].includes(status) ||
+              bytes.includes(site.key) || bytes.includes('invalid_api_key'))) {
+              bytes=JSON.stringify({type:'error',status:403,error:{type:'invalid_request_error',
+                code:'provider_error',message:'Check the selected provider’s key and balance.'}})
               binary=false
             }
           }

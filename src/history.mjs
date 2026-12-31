@@ -9,16 +9,6 @@ const localReasoning=item=>encryptedReasoning(item) || (item?.type==='reasoning'
 // failures. Only the latter is recoverable from an inline item.
 const missingId=error=>/^Item with id ['"](rs_[\w-]+)['"] not found\b/i.exec(error?.message)?.[1]
 
-// Other 409s can indicate delivery pending, a different route, or a
-// conflict between owners. Never reinterpret a different structured code.
-export function ownerUnavailable(status,data) {
-  if(status!==409 || !data || hasOutput(data) || data.response || data.usage || data.error?.usage)return false
-  const error=data.error??data
-  if(error.code)return error.code==='encrypted_agent_recovery_owner_unavailable'
-  const message=error.message??error.detail??error
-  return typeof message==='string' && /^The proven encrypted agent owner is currently unavailable\.(?:\s|$)/.test(message)
-}
-
 // Never substitute a message for a compacted window. A rejection can also
 // refer to an encrypted agent message, tool input or the compaction itself.
 export function reasoningRefusal(event,status) {

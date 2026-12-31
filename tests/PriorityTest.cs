@@ -118,9 +118,6 @@ namespace CodexRelay {
         Check(list.Items.Count==3,"review selected models across filtered lists");
       } finally {panel.Close();}
       var cfg=Local.Load();
-      // The previous fixture deliberately saved a stale desktop path. Keep
-      // the offline probe on the fixture CLI, independent of AppX discovery.
-      cfg.executable=System.IO.Path.Combine(Local.Root,"TestHost.exe");
       cfg.officialModels=SiteModels.OfficialIds(Local.Serialize(new {models=new[]{
         new {slug="gpt-6",visibility="list"},new {slug="hidden",visibility="hide"},
         new {slug="relay-0123456789abcdef01234567",visibility="list"},new {slug="gpt-6",visibility="list"}
