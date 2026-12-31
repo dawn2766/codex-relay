@@ -128,7 +128,7 @@ namespace CodexRelay {
         if(i<0)sites.Add(p);
         else {
           p.excludeFromAuto|=sites[i].excludeFromAuto;
-          if(sites[i].baseUrl==p.baseUrl)p.CopyModelSettings(sites[i]);
+          if(sites[i].baseUrl==p.baseUrl)p.CopyEndpointSettings(sites[i]);
           sites[i]=p;
         }
       }
@@ -136,48 +136,55 @@ namespace CodexRelay {
   }
   class Editor : Ui {
     public Site Result;
-    readonly CheckBox delegateCompact=Check("通过其他渠道压缩",false);
-    readonly CheckBox continueAuto=Check("压缩后继续自动选择",false);
-    readonly CheckBox standalone=Check("使用本站独立压缩接口",false);
-    Expander LongConversations(Site old,TextBox address) {
-      if(old!=null) {
-        standalone.IsChecked=old.compactEndpoint;
-        delegateCompact.IsChecked=!old.compactEndpoint && (old.compactTarget=="auto" || old.compactTarget=="compact");
-        continueAuto.IsChecked=delegateCompact.IsChecked==true && old.compactTarget=="auto";
-      }
+    readonly RadioButton standalone=CompactionOption("本站独立压缩接口","本站要求使用 /responses/compact"),
+      delegateCompact=CompactionOption("委托压缩，回本站续聊","本站不能压缩，但能读取外站摘要"),
+      continueAuto=CompactionOption("委托压缩，后续自动选择","本站不能压缩，也无法读取外站摘要");
+
+    static RadioButton CompactionOption(string title,string hint) {
+      var label=Txt(title,13,Ink,true);
+      label.Width=164;
+      var detail=Txt(hint,12,Gray);
+      detail.TextWrapping=TextWrapping.Wrap;
+      var row=new DockPanel();
+      row.Children.Add(label);
+      row.Children.Add(detail);
+      var option=new RadioButton{Content=row,VerticalContentAlignment=VerticalAlignment.Center,
+        HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(6,0,0,0),Cursor=System.Windows.Input.Cursors.Hand};
+      System.Windows.Automation.AutomationProperties.SetName(option,title);
+      System.Windows.Automation.AutomationProperties.SetHelpText(option,hint);
+      return option;
+    }
+    Expander Compaction(Site old,TextBox address) {
+      var native=CompactionOption("本站压缩（默认）","本站支持 Codex 原生压缩");
+      var choices=new[]{native,standalone,delegateCompact,continueAuto};
+      var selected=old==null?native:old.compactEndpoint?standalone:
+        old.compactTarget=="compact"?delegateCompact:old.compactTarget=="auto"?continueAuto:native;
+      selected.IsChecked=true;
       var summary=Txt("",13,Teal);
       var options=new StackPanel();
-      options.Children.Add(delegateCompact);
-      options.Children.Add(Gap(standalone,0,10));
-      options.Children.Add(Gap(continueAuto,24,10));
+      foreach(var choice in choices)options.Children.Add(Gap(choice,0,0,0,10));
       var note=Paragraph("");
       note.TextTrimming=TextTrimming.None;
-      options.Children.Add(Gap(note,24,6));
-      var section=new Expander{Header=Row(Txt("长对话",14,Ink,true),Gap(summary,12)),Content=Gap(options,3,12),
+      options.Children.Add(Separator());
+      options.Children.Add(Gap(note,0,8));
+      var section=new Expander{Header=Row(Txt("上下文压缩",14,Ink,true),Gap(summary,12)),Content=Gap(options,3,14),
         HorizontalContentAlignment=HorizontalAlignment.Stretch};
-      System.Windows.Automation.AutomationProperties.SetName(section,"长对话");
+      System.Windows.Automation.AutomationProperties.SetName(section,"上下文压缩");
       Action update=()=>{
-        bool delegated=delegateCompact.IsChecked==true,follow=continueAuto.IsChecked==true;
         bool replaced=old!=null && address.Text.Trim().TrimEnd('/')!=old.baseUrl;
         section.IsEnabled=!replaced;
         if(replaced)section.IsExpanded=false;
-        standalone.Visibility=delegated?Visibility.Collapsed:Visibility.Visible;
-        continueAuto.Visibility=delegated?Visibility.Visible:Visibility.Collapsed;
+        var current=choices.First(c=>c.IsChecked==true);
         summary.Text=replaced?"新地址默认由本站压缩，保存后可修改":
-          delegated?(follow?"委托压缩，后续自动选择":"委托压缩，完成后回本站"):
-          standalone.IsChecked==true?"本站独立压缩接口":"本站压缩";
+          System.Windows.Automation.AutomationProperties.GetName(current);
         System.Windows.Automation.AutomationProperties.SetHelpText(section,summary.Text);
-        note.Text=delegated?
-          "所有模型共用。压缩时按预留设置将完整历史发给官方或备用站点，消耗订阅额度或按站计费。"+
-          (follow?"即使指定本站，带压缩摘要的后续请求也按「自动选择」发送。":
-            "固定本站或指定本站模型时，压缩后回本站。请确认本站能读取其他渠道的摘要。"):
-          "所有模型共用。仅当本站要求使用 /responses/compact 时勾选独立接口。";
+        note.Text="本站所有模型共用。"+(current==continueAuto?"即使指定本站，带摘要的后续请求也由其他渠道处理。":
+          current==delegateCompact?"固定本站或指定本站模型时，只有压缩交给其他渠道。":
+          "固定本站或指定本站模型时，压缩和续聊都由本站处理。");
+        if(current==delegateCompact || current==continueAuto)
+          note.Text+="\nRelay 按预留设置将完整历史发给官方或其他备用站点。\n官方消耗订阅额度，备用站点单独计费。";
       };
-      delegateCompact.Checked+=(s,e)=>standalone.IsChecked=false;
-      delegateCompact.Unchecked+=(s,e)=>continueAuto.IsChecked=false;
-      RoutedEventHandler changed=(s,e)=>update();
-      options.AddHandler(CheckBox.CheckedEvent,changed);
-      options.AddHandler(CheckBox.UncheckedEvent,changed);
+      options.AddHandler(RadioButton.CheckedEvent,new RoutedEventHandler((s,e)=>update()));
       if(old!=null)address.TextChanged+=(s,e)=>update();
       update();
       return section;
@@ -239,9 +246,9 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Row(enabled,Gap(exclude,28)),0,15));
       Body.Children.Add(Gap(Paragraph("不参与自动选择时，仍可固定此站点或在 Codex 选择该站模型。"),24,5));
       Body.Children.Add(Gap(Paragraph("请核对地址。该站单独计费，可能收到完整对话、代码和工具结果。"),24,4));
-      if(add)Body.Children.Add(Gap(Paragraph("保存后，在「模型」中选择模型或测试 WebSocket。"),24,4));
+      if(add)Body.Children.Add(Gap(Paragraph("保存后可在「连接」中测试 WebSocket，在「模型」中选择模型。"),24,4));
       if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
-      Body.Children.Add(Gap(Box(LongConversations(old,url),White,12,12),0,14));
+      Body.Children.Add(Gap(Box(Compaction(old,url),White,12,12),0,14));
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         if(!Site.ValidId(name)) {
@@ -260,9 +267,8 @@ namespace CodexRelay {
         if(add || site.baseUrl==original.baseUrl) {
           site.models=original.models;
           site.webSocket=original.webSocket;
-          bool delegated=delegateCompact.IsChecked==true;
-          site.compactEndpoint=!delegated && standalone.IsChecked==true;
-          site.compactTarget=delegated?(continueAuto.IsChecked==true?"auto":"compact"):null;
+          site.compactEndpoint=standalone.IsChecked==true;
+          site.compactTarget=continueAuto.IsChecked==true?"auto":delegateCompact.IsChecked==true?"compact":null;
         }
         else if((original.models.Length>0 || original.webSocket || original.compactEndpoint || original.compactTarget!=null) &&
           MessageBox.Show(this,"更换地址会清空该站模型列表，恢复 HTTP 和默认压缩方式。使用该站模型的旧对话需重新选模型。继续保存？",

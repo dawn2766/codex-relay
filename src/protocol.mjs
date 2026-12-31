@@ -1,6 +1,7 @@
 import { gunzip, inflate, brotliDecompress, zstdDecompress,
   createGunzip, createInflate, createBrotliDecompress, createZstdDecompress } from 'node:zlib'
 import { promisify } from 'node:util'
+import { pipeline } from 'node:stream/promises'
 
 const codecs = new Map([
   ['gzip',{decode:promisify(gunzip),stream:createGunzip}],
@@ -26,6 +27,39 @@ export async function decode(bytes, encoding, limit = MAX_BODY) {
   const codec=codecs.get(encoding)
   if (!codec) throw new Error('unknown_encoding')
   return codec.decode(bytes, {maxOutputLength:limit})
+}
+
+// Only the one-response WebSocket adapter needs decoded SSE. Normal HTTP
+// forwards the original wire bytes, including content encoding.
+export async function* responseEvents(stream,encoding) {
+  if(encoding && encoding!=='identity') {
+    const decoder=codecs.get(encoding)?.stream()
+    if(!decoder)throw new Error('unknown_encoding')
+    // An early terminal frame also closes the upstream iterator.
+    const done=pipeline(stream,decoder).catch(err=>decoder.destroy(err))
+    try {yield* responseEvents(decoder)}
+    finally {decoder.destroy();await done}
+    return
+  }
+  let parts=[],size=0,lines=[]
+  for await(const chunk of stream) {
+    for(let start=0;start<chunk.length;) {
+      const end=chunk.indexOf(10,start)
+      const part=chunk.subarray(start,end<0?chunk.length:end)
+      size+=part.length+(end<0?0:1)
+      if(size>MAX_BODY)throw new Error('event_too_large')
+      parts.push(part)
+      if(end<0)break
+      start=end+1
+      const line=(parts.length===1?part:Buffer.concat(parts)).toString().replace(/\r$/,'')
+      parts=[]
+      if(!line) {
+        if(lines.length)yield lines.join('\n')
+        size=0
+        lines=[]
+      } else if(line.startsWith('data:'))lines.push(line.slice(line[5]===' '?6:5))
+    }
+  }
 }
 
 export const isAlias=id=>typeof id==='string' && /^relay-[a-f0-9]{24}$/.test(id)
@@ -229,6 +263,9 @@ const providerOnly=new Set([
   'content-encoding','content-length','content-md5','digest','content-digest'
 ])
 
+export const metadataHeader=meta=>JSON.stringify(meta).replace(/[^\x20-\x7e]/g,
+  c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+
 // Codex also puts the selected slug in routing metadata. Only replace
 // that field, never text, tool arguments or other model references.
 function replaceModel(fields,alias,model) {
@@ -237,8 +274,7 @@ function replaceModel(fields,alias,model) {
   const meta=typeof value==='string'?parseJSON(value):value
   if(alias?meta?.model!==alias:!isAlias(meta?.model))return
   meta.model=model
-  if(typeof value==='string')fields[name]=JSON.stringify(meta).replace(/[^\x20-\x7e]/g,
-    c=>'\\u'+c.charCodeAt(0).toString(16).padStart(4,'0'))
+  if(typeof value==='string')fields[name]=metadataHeader(meta)
 }
 
 export function relayHeaders(source,providers,alias,model) {

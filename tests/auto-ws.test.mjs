@@ -1,3 +1,4 @@
+import {listenForFetch} from './loopback.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
@@ -48,19 +49,26 @@ async function fixture(t,autoPong=true) {
       await once(peer,'open')
       return {peer,headers:f.headers}
     }})
-  server.listen(0,'127.0.0.1')
-  await once(server,'listening')
+  await listenForFetch(server)
   t.after(()=>{server.closeTunnels();server.close();upstream.close()})
   f.url='http://127.0.0.1:'+server.address().port+prefix+'/responses'
-  f.open=(meta={})=>new Promise((resolve,reject)=>{
+  f.open=(meta={},headers={})=>new Promise((resolve,reject)=>{
     const client=new WebSocket('ws://127.0.0.1:'+server.address().port+prefix+'/responses',{headers:{
       originator:'Codex Desktop',authorization:'Bearer subscription-key','chatgpt-account-id':account,
-      'x-codex-turn-metadata':JSON.stringify({model,...meta})}})
+      'x-codex-turn-metadata':JSON.stringify({model,...meta}),...headers}})
     client.on('error',reject)
     client.once('upgrade',res=>{f.upgradeHeaders=res.headers})
     client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
     client.once('open',()=>{f.peer=f.peers.at(-1);resolve(client)})
   })
+  f.single=async meta=>{
+    const count=f.peers.length
+    const client=await f.open(meta)
+    assert.equal(client.readyState,WebSocket.OPEN)
+    assert.equal(f.peers.length,count,'only the local socket should open')
+    client.close()
+    await once(client,'close')
+  }
   f.submit=async(client,body=user)=>{
     const received=once(f.peer,'message')
     send(client,body)
@@ -78,11 +86,11 @@ test('HTTP is the default and opting in affects only the chosen destination',{ti
   assert.equal(await f.open(),426)
   f.cfg.providers[0].webSocket=true
   f.cfg.providers[0].excludeFromAuto=true
-  assert.equal(await f.open(),426,'only a manual site supports WebSocket')
+  await f.single()
   assert.equal(checks,0,'HTTP-only routing skips WebSocket quota preparation')
   f.cfg.providers[0].excludeFromAuto=false
   f.prepare=null
-  assert.equal(await f.open(),426,'subscription is still HTTP')
+  await f.single()
   f.balance(98)
   const ws=await f.open()
   assert.equal(f.target,'north.test')
@@ -92,7 +100,7 @@ test('HTTP is the default and opting in affects only the chosen destination',{ti
   send(ws,user)
   await closed
   assert.equal(f.calls.length,0)
-  assert.equal(await f.open(),426,'the first paid site is still HTTP')
+  await f.single()
   f.cfg.mode='official'
   const official=await f.open()
   assert.equal(f.target,'chatgpt.com')
@@ -117,7 +125,7 @@ test('recent inference distinguishes automatic WS and explicit manual-only HTTP 
   const headers={originator:'Codex Desktop',authorization:'Bearer sub','chatgpt-account-id':account}
   const {models}=await (await fetch(f.url.replace(/responses$/,'models'),{headers})).json()
   const alias=models[1].slug
-  assert.equal(await f.open({model:alias}),426)
+  await f.single({model:alias})
   const ws=await f.open()
   assert.equal(f.target,auto.id+'.test')
   await f.submit(ws)
@@ -160,13 +168,13 @@ test('WebSocket hints follow the requesting client and preserve live official up
 test('automatic handshake protects both reserves, waits for fresh usage and respects site order',async t=>{
   const f=await fixture(t)
   f.advance(181)
-  assert.equal(await f.open(),426)
+  await f.single()
   f.prepare=(_account,automatic)=>{assert.ok(automatic);f.balance(10,98)}
   f.auth=false
-  assert.equal(await f.open(),426)
+  await f.single()
   f.auth=true
   f.cfg.providers[0].webSocket=false
-  assert.equal(await f.open(),426)
+  await f.single()
   assert.equal(f.peers.length,0)
   f.cfg.providers[0].webSocket=true
   const ws=await f.open()
@@ -193,7 +201,7 @@ test('automatic strict reserve without a valid independent key never opens a pai
   f.cfg.providers[0].key='subscription-key'
   f.cfg.providers[1].disabled=true
   f.cfg.strictReserve=true
-  assert.equal(await f.open(),426)
+  await f.single()
   assert.equal(f.peers.length,0)
   f.cfg.strictReserve=false
   const ws=await f.open()
@@ -216,7 +224,7 @@ test('excluding the active site leaves its reply intact and follows the next eli
   const closed=once(ws,'close')
   send(ws,{...user,previous_response_id:'resp_1'})
   await closed
-  assert.equal(await f.open(),426,'the next eligible site is HTTP-only')
+  await f.single()
   assert.equal(f.peers.length,1)
   south.webSocket=true
   const next=await f.open()
@@ -230,7 +238,7 @@ test('manual-only sites respect strict reserve and remain selectable in fixed mo
   f.balance(96)
   for(const site of f.cfg.providers)site.excludeFromAuto=true
   f.cfg.strictReserve=true
-  assert.equal(await f.open(),426)
+  await f.single()
   assert.equal(f.peers.length,0)
   f.cfg.strictReserve=false
   const official=await f.open()
@@ -453,7 +461,7 @@ test('delegated history uses full HTTP even when an old WS connection predates t
   const closed=once(ws,'close')
   send(ws,{...user,input:[{type:'compaction_trigger'}]})
   await closed
-  assert.equal(await f.open(),426)
+  await f.single()
   assert.equal(f.calls.length,0)
 })
 
@@ -520,7 +528,7 @@ test('a compact refusal defers ambiguous automatic sockets to HTTP until cooldow
   const closed=once(ws,'close')
   send(ws,user)
   await closed
-  assert.equal(await f.open(),426)
+  await f.single()
   await (await submit([{type:'compaction',encrypted_content:'opaque'}])).text()
   await (await submit('test')).text()
   assert.deepEqual(targets,['north.test','south.test','south.test','north.test'])
@@ -537,7 +545,7 @@ test('enabling standalone compaction blocks the trigger on existing and new WS c
   f.cfg.mode='north'
   const old=await f.open()
   f.cfg.providers[0]={...f.cfg.providers[0],compactEndpoint:true}
-  assert.equal(await f.open({request_kind:'compaction'}),426)
+  await f.single({request_kind:'compaction'})
   for(const ws of [old,await f.open()]) {
     const closed=once(ws,'close')
     send(ws,{...user,stream:true,input:[{role:'user',content:'keep'},{type:'compaction_trigger'}]})
@@ -571,7 +579,7 @@ test('only an explicit refusal before output can cause automatic failover',async
   await f.submit(last)
   send(f.peer,{type:'error',status:401,error:{message:'fixture-south'}})
   const result=await receive(last)
-  assert.equal(result.status,403)
+  assert.equal(result.status,400)
   assert.ok(!JSON.stringify(result).includes('fixture-south'))
   assert.equal(f.calls.length,4)
 })
@@ -683,6 +691,63 @@ test('a paid provider never receives speculative warmup, only the real turn',{ti
   await f.submit(real)
   assert.equal(f.target,'north.test')
   assert.deepEqual(f.calls,[user])
+})
+
+test('a trusted model hint permits native compaction and a temporary config gap does not disable WS',async t=>{
+  const f=await fixture(t)
+  f.cfg.mode='north'
+  f.cfg.unavailable=true
+  await f.single()
+  delete f.cfg.unavailable
+  const ws=await f.open({model:undefined,request_kind:'compaction'},{'x-codex-routing-hint':'model='+model})
+  const compact={...user,input:[{type:'compaction_trigger'}]}
+  await f.submit(ws,compact)
+  assert.equal(f.target,'north.test')
+  assert.deepEqual(f.calls,[compact])
+})
+
+test('only the same site can recover its HTTP turn state when WS resumes',async t=>{
+  const f=await fixture(t)
+  const state='x-codex-turn-state',turn={thread_id:'thread',turn_id:'turn'}
+  f.cfg.mode='north'
+  f.cfg.providers[0].webSocket=false
+  f.http=()=>({status:200,headers:{[state]:'first','content-type':'text/event-stream'},
+    stream:Readable.from([Buffer.from('data: '+JSON.stringify(done)+'\n\n')])})
+  const client=await f.open(turn)
+  const closed=once(client,'close')
+  send(client,user)
+  assert.deepEqual(await receive(client),done)
+  await closed
+  f.cfg.mode='south'
+  const south=await f.open(turn)
+  assert.equal(f.request[state],undefined)
+  south.close()
+  f.cfg.mode='north'
+  f.cfg.providers[0].webSocket=true
+  const north=await f.open(turn)
+  assert.equal(f.request[state],'first')
+  north.close()
+})
+
+test('a WS frame may echo only its own destination and turn state',async t=>{
+  const f=await fixture(t)
+  const state='x-codex-turn-state',meta='x-codex-turn-metadata'
+  const turn={thread_id:'session',turn_id:'turn'}
+  const submit=(ws,token,labels=turn)=>f.submit(ws,{...user,client_metadata:{[meta]:labels,[state]:token}})
+  f.headers={[state]:'first'}
+  const first=await f.open(turn)
+  await submit(first,'first')
+  assert.equal(f.calls.at(-1).client_metadata[state],'first')
+  first.close()
+  f.balance(98)
+  f.headers={[state]:'second'}
+  const next=await f.open(turn)
+  await submit(next,'first')
+  assert.equal(f.calls.at(-1).client_metadata[state],'second')
+  send(f.peer,done)
+  await receive(next)
+  await submit(next,'first',{...turn,turn_id:'later'})
+  assert.equal(f.calls.at(-1).client_metadata[state],undefined)
 })
 
 test('a handshake state stays with its source even if Codex falls back before the first frame',async t=>{

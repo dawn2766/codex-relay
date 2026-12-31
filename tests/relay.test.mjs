@@ -1,3 +1,4 @@
+import {listenForFetch} from './loopback.mjs'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {once} from 'node:events'
@@ -27,9 +28,6 @@ const sites=parseProviders([
   {id:'orbit',baseUrl:'https://b.test/v1/',key:''},
   {id:'studio',baseUrl:'https://c.test/v1',key:'c-key'}])
 const hosts=['chatgpt.com','a.test','c.test']
-// Windows may allocate ephemeral ports from 1024 upward. Fetch refuses
-// these ports before sending a request (WHATWG Fetch, port blocking).
-const blockedPorts=new Set([1719,1720,1723,2049,3659,4045,4190,5060,5061,6000,6566,6665,6666,6667,6668,6669,6679,6697,10080])
 const response=(status, data, sse=false)=>({status,
   headers:{'content-type':sse?'text/event-stream':'application/json','x-codex-primary-used-percent':'100',
     'set-cookie':'problem=1','x-codex-turn-state':'server-private'},
@@ -48,12 +46,7 @@ async function setup(t, fn=success, authorize=async()=>true, extra={}) {
   const quota=new Quota()
   const server=createRelay({prefix,quota,settings:()=>config,authorize,...extra,report:(...e)=>events.push(e),
     send:async req=>{calls.push(req);return fn(req,calls.length)}})
-  for(;;) {
-    server.listen(0,'127.0.0.1')
-    await once(server,'listening')
-    if(!blockedPorts.has(server.address().port))break
-    await new Promise(resolve=>server.close(resolve))
-  }
+  await listenForFetch(server)
   const address='http://127.0.0.1:'+server.address().port
   t.after(()=>{server.close();server.closeAllConnections()})
   const request=(path='/responses',body=prompt,extra={})=>fetch(address+prefix+path,
@@ -1217,6 +1210,7 @@ test('a delegated picker model follows automatic rules only on compaction and ca
   const {models}=await (await r.models()).json()
   const [delegated,direct]=models.slice(2)
   assert.match(delegated.display_name,/压缩后自动/)
+  assert.match(delegated.description,/带摘要的后续请求由其他渠道处理/)
   assert.match(direct.display_name,/仅本站/)
   assert.equal(direct.visibility,'hide')
   assert.deepEqual(delegated.experimental_supported_tools,upstreamModels.models[0].experimental_supported_tools)
@@ -1261,6 +1255,7 @@ test('compaction-only aliases return immediately, preserve the window and leave 
   assert.equal(model.slug,prior.slug)
   assert.deepEqual([model.visibility,legacy.visibility,legacy.slug],['list','hide',direct.slug])
   assert.match(model.display_name,/委托压缩/)
+  assert.match(model.description,/完整历史.*回到 .* 续聊/)
   const items=[windowItem,...input]
   async function post(data,alias=model.slug,path='/responses'){
     const result=await r.request(path,{...prompt,model:alias,input:data})

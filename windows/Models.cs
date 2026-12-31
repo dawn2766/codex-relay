@@ -25,7 +25,7 @@ namespace CodexRelay {
       return new {id,baseUrl,envKey,imported,inline,disabled,excludeFromAuto,models,webSocket,compactEndpoint,
         compactTarget=compactEndpoint?null:compactTarget,key=waiting?"":ReadKey()};
     }
-    public void CopyModelSettings(Site source) {
+    public void CopyEndpointSettings(Site source) {
       models=source.models;
       webSocket=source.webSocket;
       compactEndpoint=source.compactEndpoint;
@@ -85,6 +85,7 @@ namespace CodexRelay {
     public int fiveHourReserve=DefaultFiveHour,weekReserve=DefaultWeek;
     public List<Site> providers;
     public string[] officialModels=new string[0];
+    public string CodexPath() {return File.Exists(executable)?executable:Local.FindCodex();}
     public bool HasSiteModels() {return providers!=null && providers.Any(p=>!p.disabled && p.models.Length>0);}
     public bool HasModels() {return officialModels.Length>0 || HasSiteModels();}
     public void ValidateEntry() {
@@ -213,7 +214,7 @@ namespace CodexRelay {
     public void Dispose(){wait.Unregister(null);handle.Dispose();}
   }
   static class Local {
-    public const string Version="1.23.0";
+    public const string Version="1.24.2";
     public static string ExitHelp(bool follow) {
       return "退出 Relay 并恢复 Codex 直连？\n\n已发出的请求会继续完成。站点模型和自动切站将暂停。\n"+
         (follow?"下次启动 Codex 时自动接入。":"下次需手动接入 Relay。");

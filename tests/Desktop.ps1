@@ -8,7 +8,7 @@ $wpf=Join-Path (Split-Path -Parent $compiler) 'WPF'
 $arguments=@('/nologo','/define:RELAY_TEST','/optimize+','/codepage:65001','/target:exe',
   "/r:$wpf\WindowsBase.dll","/r:$wpf\PresentationFramework.dll","/r:$wpf\PresentationCore.dll",'/r:System.Xaml.dll',
   "/resource:$root\assets\relay.png,Mark.png")
-foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Updates','UpdateDialog','SiteModels') {
+foreach($class in 'Host','Entry','Gateway','ShellIcons','Models','Ui','Reorder','Providers','Dashboard','Follow','Updates','UpdateDialog','SiteModels','ConnectionDialog') {
   $arguments+=Join-Path $root "windows\$class.cs"
 }
 $exe=Join-Path $base 'TestHost.exe'
@@ -63,7 +63,7 @@ if(process.argv[2]==='--websocket'){
   let input=''
   for await(const chunk of process.stdin)input+=chunk
   const {site,model,executable}=JSON.parse(input)
-  const ok=site===null?executable && model==='gpt-6':site.key==='picker-test' && (model==='saved' || model==='')
+  const ok=site===null?executable && model==='gpt-6':site.key==='picker-test' && ['saved','manual/model-v2:free',''].includes(model)
   console.log(JSON.stringify({status:!ok?'error':model?'supported':'handshake',ms:42}))
   process.exit()
 }
@@ -356,8 +356,12 @@ try {
   Invoke-TestRelay '--watch'
   Wait-TestState {Test-Waiting $foreign} 'explicit follow on a running third-party desktop'
   Invoke-TestRelay '--detach'
-  Wait-TestState {!(Test-Path -LiteralPath $marker) -and !(Get-TestRelayProcess $watch)} 'permanent disconnect also stops waiting'
-  [IO.File]::WriteAllText($file,$original)
+  # A final discovery read can briefly hold the fixture after the watcher exits.
+  Wait-TestState {
+    if((Test-Path -LiteralPath $marker) -or (Get-TestRelayProcess $watch)){return $false}
+    [IO.File]::WriteAllText($file,$original)
+    return $true
+  } 'permanent disconnect also stops waiting'
   Start-Sleep -Milliseconds 1300
   if((Get-TestRelayProcess $app) -or (Test-Path -LiteralPath $marker)){throw 'Permanent disconnect was undone'}
   # Exercise the older Windows fallback with the same entry point, both

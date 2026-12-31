@@ -23,7 +23,7 @@ namespace CodexRelay {
     readonly UniformGrid routes=new UniformGrid{Columns=3};
     readonly TextBlock updated=Txt("",12,"#C2D5DF"),status=Txt("",12,Teal,true),recent=Txt("",12,Gray);
     readonly TextBlock count=Txt("",12,Gray,true);
-    readonly Button follow,enable,quit,close,pin,refresh;
+    readonly Button follow,enable,quit,close,pin,refresh,officialConnection;
     readonly TextBlock refreshLabel=Txt("刷新",13,"#B5F8E9",true);
     readonly RotateTransform spin=new RotateTransform();
     readonly Viewbox success=Symbol("check",Signal,15);
@@ -154,16 +154,28 @@ namespace CodexRelay {
       arrow.RenderTransform=spin;
       refresh=Btn("",RequestRefresh,"#1657E5C1");
       refresh.Content=Row(arrow,Gap(refreshLabel,5));
-      refresh.Width=86;refresh.Height=30;refresh.Padding=new Thickness(0);
-      refresh.BorderBrush=B("#4557E5C1");refresh.BorderThickness=new Thickness(1);
+      refresh.Width=76;
       ToolTipService.SetShowOnDisabled(refresh,true);
       var models=Btn("官方模型",()=>EditModels(null),"#1657E5C1");
       models.Content=Row(Symbol("models","#B5F8E9",16),Gap(officialLabel,5));
-      models.Height=30;models.Padding=new Thickness(10,0,10,0);
-      models.BorderBrush=refresh.BorderBrush;models.BorderThickness=refresh.BorderThickness;
-      models.ToolTip="配置官方模型，测试或开启官方订阅的 WebSocket";
-      summary.Children.Add(Pair(Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8)),
-        Row(Gap(success,0,0,4),updated,Gap(refresh,12),Gap(models,8))));
+      models.ToolTip="选择在 Codex 中显示的官方模型";
+      officialConnection=Btn("连接",()=>EditConnection(null),"#1657E5C1","#B5F8E9","pulse");
+      System.Windows.Automation.AutomationProperties.SetName(officialConnection,"官方订阅连接设置");
+      foreach(var button in new[]{refresh,officialConnection,models}) {
+        button.Height=30;
+        button.BorderBrush=B("#4557E5C1");button.BorderThickness=new Thickness(1);
+        button.Padding=button==refresh?new Thickness(0):new Thickness(8,0,8,0);
+      }
+      var heading=Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8));
+      var details=new DockPanel();
+      details.Children.Add(Gap(heading,0,0,10));
+      var buttons=Row(Gap(refresh,10),Gap(officialConnection,8),Gap(models,8));
+      DockPanel.SetDock(buttons,Dock.Right);
+      details.Children.Add(buttons);
+      var timing=Pair(updated,Gap(success,4));
+      timing.HorizontalAlignment=HorizontalAlignment.Right;
+      details.Children.Add(timing);
+      summary.Children.Add(details);
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       gauges.ColumnDefinitions.Add(new ColumnDefinition());
       summary.Children.Add(Gap(gauges,0,3,8,0));
@@ -395,9 +407,10 @@ namespace CodexRelay {
       refreshing=check==RefreshStatus.Reading;
       bool failed=check==RefreshStatus.Failed,done=check==RefreshStatus.Updated;
       string time=Clock(read,"HH:mm:ss");
-      updated.Text=failed?"刷新失败"+(read>0?" · 上次 "+time:""):
+      updated.Text=failed?"刷新失败"+(read>0?" · "+time:""):
         done?"已更新 "+time:read==0?(refreshing?"":"等待读取额度"):
         (refreshing || now-read>=180?"上次读取 ":"更新于 ")+time;
+      updated.ToolTip=failed && read>0?"刷新失败，上次更新于 "+time:updated.Text;
       updated.Foreground=B(failed?Amber:done?Signal:"#C2D5DF");
       success.Visibility=done?Visibility.Visible:Visibility.Collapsed;
       refresh.IsEnabled=ready && !refreshing;
@@ -411,6 +424,7 @@ namespace CodexRelay {
     void RenderRouting(Pause[] paused) {
       var q=state.quota;
       bool custom=cfg.HasModels();
+      officialConnection.ToolTip=ConnectionHint(cfg.officialWebSocket);
       officialLabel.Text=cfg.officialModels.Length==0?"官方模型":"官方模型 · "+cfg.officialModels.Length;
       routingTitle.Text=custom?"普通模型的推理方式":"推理方式";
       modelNote.Visibility=custom?Visibility.Visible:Visibility.Collapsed;
@@ -475,8 +489,8 @@ namespace CodexRelay {
       string msg=a==null?"":a.kind=="quota"?"额度已用尽":a.kind=="http"?"HTTP "+a.code:
         a.kind=="ws"?"WebSocket":a.kind=="wsError"?"WebSocket 请求失败":
         a.kind=="compact"?"压缩结果无效，请检查站点压缩设置":
-        a.kind=="compactUnsupported"?"该模型无独立压缩线路，请更换压缩方式或站点":
-        a.kind=="handoffUnavailable"?"无法接续，请检查自动选择和站点设置":
+        a.kind=="compactUnsupported"?"本站不支持该模型的独立压缩，请更换压缩方式":
+        a.kind=="handoffUnavailable"?"没有可接手的渠道，请检查预留额度和备用站点":
         a.kind=="history"?"历史条目不可用，请切回原渠道":
         a.kind=="encrypted"?"无法读取加密历史，请切回原渠道":
         a.kind=="context"?"无法自动换站，请手动选择原站":a.kind=="rejected"?"请求被拒绝 "+a.code:
@@ -485,7 +499,7 @@ namespace CodexRelay {
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       string route=a==null?"":a.route=="auto"?"自动选择":a.route=="model"?"对话指定":
-        a.route=="compact"?"委托压缩":a.route=="handoff"?"压缩接续":
+        a.route=="compact"?"委托压缩":a.route=="handoff"?"压缩后自动":
         a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+
         (a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg+(route==""?"":"  ·  "+route);
@@ -520,14 +534,18 @@ namespace CodexRelay {
         badge.ToolTip=pause!=null?"当前模型或接口暂时不可用。若所有候选站点均在冷却，将按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
-        edit.ToolTip="编辑站点和长对话设置";
+        edit.ToolTip="编辑站点和上下文压缩设置";
         var models=Btn(p.models.Length==0?"模型":"模型 · "+p.models.Length,()=>EditModels(p),
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置模型或测试 WebSocket";
+        models.ToolTip="选择在 Codex 中显示的站点模型";
+        var connection=Btn("连接",()=>EditConnection(p),"Transparent",p.webSocket && ok?Teal:Gray,"pulse");
+        connection.Padding=new Thickness(6,0,6,0);
+        connection.ToolTip=ConnectionHint(p.webSocket);
+        System.Windows.Automation.AutomationProperties.SetName(connection,p.id+" 连接设置");
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
-        var actions=Row(Gap(badge,0,0,4),models,edit);
+        var actions=Row(Gap(badge,0,0,4),connection,models,edit);
         if(p.excludeFromAuto && !p.disabled) {
           var manual=Pill("仅手动","#365DAB","#E7EEFC");
           manual.ToolTip="不参与自动选择。可固定此站点或选择该站模型。";
@@ -746,23 +764,29 @@ namespace CodexRelay {
       var ids=cfg.providers.Select(p=>p.id).ToArray();
       Save(c=>PriorityList.Reorder(c.providers,ids,from,to));
     }
+    static string ConnectionHint(bool enabled) {
+      return "连接设置与测试 · "+(enabled?"优先使用 WebSocket":"使用 HTTP");
+    }
+    void EditConnection(Site site) {
+      bool before=site==null?cfg.officialWebSocket:site.webSocket;
+      var dialog=new ConnectionDialog(site,cfg);
+      Modal(this,dialog);
+      if(dialog.DialogResult!=true || dialog.WebSocket==before)return;
+      Save(c=>{
+        if(site==null)c.officialWebSocket=dialog.WebSocket;
+        else c.providers.Single(site.Matches).webSocket=dialog.WebSocket;
+      });
+    }
     void EditModels(Site site) {
+      var before=site==null?cfg.officialModels:site.models;
       var dialog=new SiteModels(site,cfg);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
       var picked=dialog.Result;
-      if(dialog.WebSocket==(site==null?cfg.officialWebSocket:site.webSocket) &&
-        picked.SequenceEqual(site==null?cfg.officialModels:site.models))return;
+      if(picked.SequenceEqual(before))return;
       Save(c=>{
-        if(site==null) {
-          c.officialModels=picked;
-          c.officialWebSocket=dialog.WebSocket;
-        }
-        else {
-          var saved=c.providers.Single(site.Matches);
-          saved.models=picked;
-          saved.webSocket=dialog.WebSocket;
-        }
+        if(site==null)c.officialModels=picked;
+        else c.providers.Single(site.Matches).models=picked;
       });
     }
     void Edit(Site site) {

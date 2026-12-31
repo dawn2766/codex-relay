@@ -4,7 +4,7 @@ import {pipeline} from 'node:stream/promises'
 import {limitError} from './quota.mjs'
 import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
-import {bridgeResponses} from './responses-ws.mjs'
+import {bridgeResponses,bridgeHttp} from './responses-ws.mjs'
 import {History,reasoningRefusal,compactRequest,compactResponse,checkCompaction,isCompact} from './history.mjs'
 import {OFFICIAL,MAX_BODY,readBody,decode,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
   officialHeaders,relayHeaders,relayBody,publicHeaders,hasOutput,openingEvent,switchableTurn,classify,
@@ -27,21 +27,34 @@ const routeLabel=(mode,alias)=>alias?'model':(mode==='auto' || mode==='official'
 const localError=(res,status,message)=>{
   if(res.destroyed)return
   if(res.headersSent){res.destroy();return}
+  const error={type:'codex_relay_error',message:'CodexRelay: '+message}
+  if(res.fail)return res.fail(status,error)
   res.writeHead(status,{'content-type':'application/json','cache-control':'no-store',connection:'close'})
-  res.end(JSON.stringify({error:{type:'codex_relay_error',message:'CodexRelay: '+message}}))
+  res.end(JSON.stringify({error}))
 }
 const disconnected=res=>localError(res,400,'Relay is disconnected. Reload the conversation with its original provider.')
 const changedRoute=res=>localError(res,503,'Settings changed. Please retry.')
 
 async function readModelRequest(req) {
+  if(req.frame) {
+    const raw=Buffer.from(JSON.stringify(req.frame))
+    return {raw,decoded:raw}
+  }
   const raw=await readBody(req)
   let decoded
   try{decoded=await decode(raw,req.headers['content-encoding'])}catch{}
   return {raw,decoded}
 }
 
-async function forward(res,remote,official) {
-  res.writeHead(remote.status,publicHeaders(remote.headers,official))
+async function forward(res,remote,site) {
+  if(res.frames) {
+    if(remote.status===200 && isSSE(remote.headers))return res.frames(remote,site)
+    const error=parseJSON(await smallReply(remote))?.error
+    if(!remote.bytes)(remote.source??remote.stream).destroy?.()
+    return res.fail(remote.status>=400?remote.status:400,error??{type:'codex_relay_error',
+      message:'Expected a Responses stream. Upstream HTTP '+remote.status+'.'},remote.headers)
+  }
+  res.writeHead(remote.status,publicHeaders(remote.headers,!site))
   if(remote.bytes){res.end(remote.bytes);return}
   res.flushHeaders()
   await pipeline(remote.stream,res)
@@ -49,6 +62,7 @@ async function forward(res,remote,official) {
 
 // When an error body cannot be passed through, keep the provider's backoff.
 function providerError(res,remote,status,message) {
+  if(res.fail)return res.fail(status===403?400:status,{type:'provider_error',message},remote.headers)
   for(const name of ['retry-after','retry-after-ms']) {
     const value=remote.headers[name]
     if(value && (/^\d+$/.test(value) || (name==='retry-after' && Number.isFinite(Date.parse(value)))))
@@ -206,11 +220,11 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(!current.has(site))current.set(site,state)
   }
   async function sendTurn(turn,site,request) {
-    if(!turn)return send(request)
+    if(!turn && !request.fromSocket)return send(request)
     const states=turns.get(turn)
     const incoming=request.headers[TURN_STATE]
-    if(states && incoming && states.get(site)!==incoming && states.values().some(value=>value===incoming)) {
-      if(states.has(site))request.headers[TURN_STATE]=states.get(site)
+    if(request.fromSocket || (states && incoming && states.get(site)!==incoming && states.values().some(value=>value===incoming))) {
+      if(states?.has(site))request.headers[TURN_STATE]=states.get(site)
       else delete request.headers[TURN_STATE]
     }
     const remote=await send(request)
@@ -299,9 +313,12 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(!url)return localError(res,404,'Not found')
     if(!['POST','GET','HEAD','DELETE','PUT','PATCH'].includes(req.method))return localError(res,400,'Invalid method.')
     const {path,suffix}=url
-    const abort=new AbortController()
-    res.once('close',()=>{if(!res.writableFinished)abort.abort()})
-    const signal=abort.signal
+    let signal=res.signal
+    if(!signal) {
+      const abort=new AbortController()
+      res.once('close',()=>{if(!res.writableFinished)abort.abort()})
+      signal=abort.signal
+    }
     const headers=req.headers,account=headers['chatgpt-account-id']
     const cfg=settings()
     const {mode,providers,strictReserve}=cfg
@@ -312,6 +329,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return localError(res,400,'This entry requires ChatGPT sign-in. Restore direct access and reload this conversation.')
     }
     const meta=modelRequest && switchableTurn(headers,false,cfg.codexIm)
+    const fromSocket=!!req.frame
+    if(fromSocket && !meta)return changedRoute(res)
     const turn=turnKey(account,meta,headers)
     const thread=meta?.thread_id??headers['thread-id']
     // A transient TOML edit disables paid routing. Never silently redirect
@@ -331,7 +350,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         delete fields['if-none-match']
         delete fields['if-modified-since']
       }
-      return sendModel(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed},data,account,thread)
+      return sendModel(turn,OFFICIAL,{url:OFFICIAL+suffix,method:req.method,headers:fields,body,signal,allowed,fromSocket},data,account,thread)
     }
     if(!meta && !listing) {
       // Auxiliary turns can inherit a chat's alias while using a native model.
@@ -348,7 +367,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       }
       const remote=await official(payload)
       if(modelRequest)officialHint(remote.headers)
-      return forward(res,remote,true)
+      return forward(res,remote)
     }
     catalog.sync(cfg)
     if(listing) {
@@ -363,7 +382,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
           if(canUseOfficial(latest) && !latest.unavailable)catalog.merge(remote,data,headers)
         } else if(catalog.fallback)catalog.remember(headers,remote.headers.etag)
       }
-      return forward(res,remote,true)
+      return forward(res,remote)
     }
     const routes=catalog.routes
     const token=headers.authorization.slice(7)
@@ -379,7 +398,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return s.mode===mode && (mode==='official' || (!s.strictReserve && !s.providers.some(eligible)))
       },{alias,model,data})
       await checkOfficial(remote,headers,model,routeLabel(mode,alias))
-      return forward(res,remote,true)
+      return forward(res,remote)
     }
     // Keep unknown-length uploads streaming. Codex sends encoded history
     // with a length, including ordinary turns after a provider switch.
@@ -387,12 +406,12 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const siteHint=aliasHint(headers,meta)
     const passthrough=Number(headers['content-length'])>MAX_BODY ||
       (!headers['content-length'] && !meta.request_kind && path==='/responses')
-    if(direct && passthrough && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
+    if(!fromSocket && direct && passthrough && !siteHint && (!catalog.hadModels || (meta.model && hint==='model='+meta.model)))
       return directOfficial(req)
 
     const {raw,decoded}=await readModelRequest(req)
     if(signal.aborted)return
-    const body=parseJSON(decoded)
+    const body=req.frame??parseJSON(decoded)
     const alias=isAlias(body?.model)?body.model:undefined
     const kind=classify(body)
     if(direct && !alias && (body || !siteHint)) {
@@ -404,7 +423,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         report('local','unsupported',0)
         return localError(res,400,'Cannot identify this model request. No provider was contacted.')
       }
-      return forward(res,await official(raw),true)
+      return forward(res,await official(raw))
     }
     let {model}=body
     const route=alias && routes.get(alias)
@@ -457,9 +476,9 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return canUseOfficial(s) && sameSource(s) && s.mode===mode && (!handoff || headers.originator!=='codex-im' || s.codexIm) &&
           quota.canRoute(account,model) && !quota.decision(account,model)
       },{alias,model,data:body})
-      if(!await checkOfficial(remote,headers,model,label,selected.length>0))return forward(res,remote,true)
+      if(!await checkOfficial(remote,headers,model,label,selected.length>0))return forward(res,remote)
       const latest=settings()
-      if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
+      if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote)
       report('official','quota',remote.status)
       refusal=remote
     }
@@ -473,7 +492,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     // Keep the original status, stream and retry hints when failover is impossible.
     if(auto && !canReplay(body)) {
-      if(refusal)return forward(res,refusal,true)
+      if(refusal)return forward(res,refusal)
       report('local','context',0)
       return localError(res,400,'Automatic switching requires full input without remote references. Select the original provider in Relay.')
     }
@@ -526,7 +545,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       let remote
       try {
         remote=await sendModel(turn,siteBinding(site),{url:site.baseUrl+endpoint,method:'POST',
-          headers:fields,body:convert?Buffer.from(JSON.stringify(standalone)):body,signal,allowed},
+          headers:fields,body:convert?Buffer.from(JSON.stringify(standalone)):body,signal,allowed,fromSocket:!!res.frames},
           convert?standalone:data,account,thread)
       } catch(err) {
         if(signal.aborted)return
@@ -550,7 +569,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
           remote.stream=observeFrames(remote.stream,checkCompaction(()=>report(site.id,'compact',status)),
             remote.headers['content-encoding'])
         }
-        return forward(res,remote,false)
+        return forward(res,remote,site)
       }
       if(status<400) {
         remote.stream.destroy()
@@ -577,18 +596,21 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         if(authError)return providerError(res,remote,403,'Check the selected provider’s key and balance.')
         return providerError(res,remote,status,'Provider returned HTTP '+status+'.')
       }
-      return forward(res,remote,false)
+      return forward(res,remote,site)
     }
   }
 
-  const server=http.createServer({requestTimeout:120000,headersTimeout:15000},(req,res)=>{
-    res.once('finish',()=>{if(!server.listening)req.socket.end()})
-    route(req,res).catch(err=>{
-      if(res.destroyed)return
+  function dispatch(req,res) {
+    return route(req,res).catch(err=>{
+      if(res.destroyed || res.signal?.aborted)return
       if(err.code==='RELAY_ROUTE_CHANGED')return settings().external?disconnected(res):changedRoute(res)
       report('local','transport',0)
       localError(res,err.message==='body_too_large'?413:502,'Upstream connection interrupted.')
     })
+  }
+  const server=http.createServer({requestTimeout:120000,headersTimeout:15000},(req,res)=>{
+    res.once('finish',()=>{if(!server.listening)req.socket.end()})
+    dispatch(req,res)
   })
   server.on('listening',()=>{host='127.0.0.1:'+(bridgePort || server.address().port)})
   server.on('clientError',(_err,socket)=>socket.destroy())
@@ -602,22 +624,31 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     const source=req.headers,account=source['chatgpt-account-id']
     let cfg=settings()
     const meta=switchableTurn(source,false,cfg.codexIm)
-    const slug=meta?.model
-    if(!connect || !slug || meta.request_kind==='compaction' || source['sec-websocket-protocol'] ||
-       cfg.external || cfg.unavailable || signedOut(cfg))
+    if(!connect || !meta || source['sec-websocket-protocol'] || cfg.external || signedOut(cfg))
       return reject(426)
+    const token=source.authorization.slice(7)
+    if(!cfg.unavailable && !cfg.officialWebSocket && !cfg.providers.some(p=>p.webSocket && independent(p,token)))return reject(426)
+    catalog.sync(cfg)
+    const hint=source['x-codex-routing-hint']
+    const slug=meta.model??(hint?.startsWith('model=')?hint.slice(6):undefined)
+    function single() {
+      if(socket.destroyed)return
+      // An HTTP response arrives too late to set the local upgrade headers.
+      const hints={}
+      catalog.hint(hints,false,source)
+      bridgeHttp({req,socket,head,connections,dispatch,hints,slug})
+    }
+    if(!slug || cfg.unavailable)return single()
     const alias=isAlias(slug)?slug:undefined
     const mode=cfg.mode,auto=!alias && mode==='auto',path='/responses'
-    const token=source.authorization.slice(7)
     const eligible=p=>backup(p,token)
     // Manual-only WebSockets must not make an HTTP-only automatic route
     // wait for quota twice (once here, then again on the HTTP request).
     if(!cfg.officialWebSocket && !cfg.providers.some(p=>p.webSocket && (auto?eligible(p):p.key)))
-      return reject(426)
+      return single()
     if(classify({model:slug})!=='inference')return reject(426)
-    catalog.sync(cfg)
     const route=alias && catalog.routes.get(slug)
-    if(alias && !route)return reject(426)
+    if(alias && !route)return single()
     const model=route?.model??slug
     const backups=s=>s.providers.filter(eligible)
     // null selects the subscription, undefined defers to HTTP for the
@@ -655,12 +686,16 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(auto) {
       await prepare()
       cfg=settings()
-      if(cfg.mode!=='auto' || socket.destroyed)return reject(426)
+      if(cfg.mode!=='auto' || socket.destroyed)return single()
     }
     const site=destination(cfg)
-    if(site===undefined)return reject(426)
-    if(site?.compactTarget && !route?.direct)return reject(426)
-    if(site && retrySocket.get(site)>quota.now())return reject(426)
+    if(site===undefined || (site?.compactTarget==='auto' && !route?.direct))return single()
+    const compactHttp=site && (site.compactEndpoint || (site.compactTarget && !route?.direct))
+    // A new compaction can use a known native route. Let normal HTTP
+    // routing select the destination when compaction has its own policy.
+    if(meta.request_kind==='compaction' && (compactHttp || (site && auto)))return single()
+    const binding=site??cfg
+    if(retrySocket.get(binding)>quota.now())return single()
     const allowed=(retry=false)=>{
       const s=settings()
       if(socket.destroyed || s.external || s.unavailable || signedOut(s) ||
@@ -672,25 +707,23 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         (!retry || s.login!=='chatgpt' || quota.verified(account)) &&
         independent(p,token) && p.webSocket===true && (!alias || p.models?.includes(model))
     }
-    if(!allowed() || (site && (!await authorize(account) || !allowed())))return reject(426)
+    if(!allowed() || (site && (!await authorize(account) || !allowed())))return single()
     const headers=site?relayHeaders(source,cfg.providers,alias,model):officialHeaders(source,alias,model)
     if(site)headers.authorization='Bearer '+site.key
     // Only carry a routing hint back to a known binding of this turn.
-    if(headers[TURN_STATE]) {
-      const saved=turns.get(turnKey(account,meta,source))?.get(site?siteBinding(site):OFFICIAL)
-      if(saved)headers[TURN_STATE]=saved
-      else delete headers[TURN_STATE]
-    }
+    const saved=turns.get(turnKey(account,meta,source))?.get(site?siteBinding(site):OFFICIAL)
+    if(saved)headers[TURN_STATE]=saved
+    else delete headers[TURN_STATE]
     const abort=new AbortController()
     socket.once('close',()=>abort.abort())
     let upstream
     try {
       upstream=await connect({url:(site?.baseUrl??OFFICIAL)+'/responses',headers,allowed,signal:abort.signal})
     } catch {
-      if(site && allowed())retrySocket.set(site,quota.now()+60)
-      return reject(426)
+      if(allowed())retrySocket.set(binding,quota.now()+60)
+      return single()
     }
-    if(!allowed()){upstream.peer.terminate();return reject(426)}
+    if(!allowed()){upstream.peer.terminate();return single()}
     handshakeState=upstream.headers[TURN_STATE]
     bindHandshake(meta)
     catalog.hint(upstream.headers,!site,source)
@@ -718,7 +751,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return next && next.id!==site.id
     }
     const destinationKey=site?siteBinding(site):OFFICIAL
-    bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,
+    bridgeResponses({req,socket,head,...upstream,slug,model,site,allowed,connections,compactHttp,
+      turnState:turn=>turns.get(turnKey(account,turn,source))?.get(destinationKey),
       prepareHistory:(body,thread)=>history.prepare(body,account,destinationKey,thread??source['thread-id']),
       authorize:()=>authorize(account),active:prepare,auto,refused,
       observe:event=>{if(quota.observeEvent(account,model,event))changed()},
@@ -733,7 +767,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     socket.once('close',()=>tunnels.delete(socket))
     if(url.path==='/responses' && switchableTurn(req.headers,true)) {
       // Only handshake failures can request HTTP fallback, before inference.
-      upgradeModel(req,socket,head,reject).catch(()=>reject(426))
+      upgradeModel(req,socket,head,reject).catch(()=>reject(503))
       return
     }
     const allowed=()=>{

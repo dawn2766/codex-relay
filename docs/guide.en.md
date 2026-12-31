@@ -50,7 +50,7 @@ Click **Import from Codex** and confirm the link. After changing the variable's 
 <p align="center"><img src="../assets/reserve.png" width="460" alt="Separate reserve thresholds for the two quota windows"></p>
 <p align="center"><img src="../assets/import.png" width="490" alt="Choosing which Codex providers to link"></p>
 <p align="center"><img src="../assets/editor.png" width="490" alt="Adding a Responses API-compatible endpoint"></p>
-<p align="center"><img src="../assets/edit-site.png" width="490" alt="Editing a saved endpoint with Remove on the left and Cancel and Save on the right"></p>
+<p align="center"><img src="../assets/edit-site.png" width="490" alt="Editing a saved endpoint with the four context compaction options expanded"></p>
 
 </details>
 
@@ -111,11 +111,13 @@ With **Follow Codex** enabled, exiting pauses Follow until you next launch Codex
 
 ### WebSocket and HTTP
 
-**Your subscription and each endpoint default to HTTP streaming.** When upgrading from 1.18.x or earlier, enable WebSocket separately for each provider you want to use it with.
+**Your subscription and each endpoint default to HTTP streaming.** All models on the same provider share its connection preference. Upgrades keep your existing choices. Save a new endpoint before testing it.
 
-1. Open **Official models** or an enabled endpoint's **Models** dialog. Relay tests the first checked model, or the first listed model if none are checked. With no model ID it can only test the handshake.
-2. Click **Test connection** (测试连接). You can run the test with WebSocket off. With a model selected, Relay sends a short, fixed test instruction with `generate: false`. It sends no conversation history or tool results. The test checks only that provider and leaves your settings unchanged. If the provider generates output despite the warmup flag, Relay warns you about possible charges.
-3. If supported, check **Prefer WebSocket** (优先使用 WebSocket) and click **Save models**. Start a new local chat, send a message, and check the actual transport under **Latest inference**.
+1. Click **Connection** (连接) on the ChatGPT quota card or beside the endpoint.
+2. Optionally click **Test connection** (测试连接). The test model ID defaults to the first saved model for this provider. You can enter another ID for this test or leave it blank to check only the handshake. With an ID, Relay sends a fixed warmup instruction with `generate: false`. It sends no conversation history or tool results. A provider that generates output despite the warmup flag may charge for it.
+3. Check **Prefer WebSocket** (优先使用 WebSocket) and click **Save connection** (保存连接). You can save without picking a model or running a test. Testing leaves the preference unchanged, and saving a connection leaves your model list intact. After sending a message, check the upstream protocol under **Latest inference**.
+
+<p align="center"><img src="../assets/connection.png" width="470" alt="Connection settings for North with a WebSocket preference, optional test model and test button"></p>
 
 A successful handshake confirms the connection. A successful warmup also shows that the selected model accepts the tested Responses message. The handshake time cannot predict time to first token, long-running task reliability, or compatibility with other models. If the handshake is rejected, keep HTTP. For authentication errors or unavailable models, check your sign-in, endpoint key and model permissions.
 
@@ -124,13 +126,15 @@ A successful handshake confirms the connection. A successful warmup also shows t
 | Explicit subscription model, or regular model in Official only mode | Uses the subscription setting |
 | Endpoint model, or regular model in Fixed endpoint mode | Uses that endpoint's setting. A linked Codex provider with `supports_websockets = false` still uses HTTP. |
 | Regular model in Automatic mode | Selects the destination by quota, reserves and endpoint order, then applies its setting. An HTTP-only endpoint keeps its priority. |
-| Context compaction | A fixed or explicitly selected endpoint with delegation enabled uses HTTP for full input. Native compaction may reuse a WebSocket. Standalone compaction asks Codex to fall back to HTTP on the trigger. |
+| Context compaction | Native compaction can reuse WebSocket. Standalone or delegated compaction and requests with an ambiguous compaction route use HTTP with full history. An endpoint delegating only compaction can use WebSocket for regular turns. Pinning an endpoint with automatic continuation after compaction keeps HTTP for history checks. |
 
 [WebSocket continuation](https://developers.openai.com/api/docs/guides/websocket-mode/) can send only new input and the previous response ID. This reduces repeated uploads across turns and tool calls. Network and provider behavior still affect time to first token and reliability.
 
 **Automatic failover** — Relay checks the route before each request, including tool results. If quota data is unavailable, the usual waiting and reserve rules apply. A mode or quota change leaves a streaming reply in progress. If the next request needs another endpoint, Relay closes the old connection before sending it. Codex may briefly show a reconnect notice as it supplies the full history. Previous response IDs stay with their endpoint. Inputs that depend on remote file IDs cannot switch automatically. A different provider may need to cache the prompt again.
 
-**HTTP fallback** — Relay only tries WebSocket when Codex initiates the connection. If WebSocket is off for the provider, the handshake fails or the model cannot be identified, Relay returns 426. Codex can then send an HTTP request under the same routing rules. If a third-party handshake fails, the current worker skips WebSocket attempts for that endpoint for 60 seconds. An existing chat may stay on HTTP. New chats can try WebSocket again. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+**Temporary HTTP fallback** — Relay attempts WebSocket only when Codex requests an upgrade. As long as an available provider has WebSocket enabled, a recognized desktop session can return to WebSocket after a turn on an HTTP endpoint. After a failed handshake, Relay skips WebSocket attempts for that provider for 60 seconds. The same routing rules apply over HTTP. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
+
+The local and upstream connections can use different protocols. Relay accepts one complete request locally, streams upstream HTTP events back to Codex and closes the local socket. Codex reconnects with full history. Once back on a WebSocket endpoint, it can resume incremental requests. **Latest inference** shows the upstream protocol.
 
 **Warmup and billing** — Some providers generate and bill a response even when Codex requests a warmup. Relay blocks automatic warmup requests to third-party endpoints. Codex may need to reconnect for the first message. The subscription retains native warmup. Manually testing a third-party model can still incur a charge.
 
@@ -140,15 +144,22 @@ A successful handshake confirms the connection. A successful warmup also shows t
 
 ### Long conversations and compaction
 
-Click the pencil beside the endpoint and expand **Long conversations** (长对话). This setting applies to all its models. Each model appears once per endpoint in the picker.
+Click the pencil beside an endpoint and expand **Context compaction** (上下文压缩). Codex decides when to compact. This choice applies to every model on the endpoint and determines where Relay sends the request and subsequent turns.
 
-- **Local endpoint compaction** is the default. If the provider requires `/responses/compact` on the same endpoint, check **Use standalone compaction** (使用本站独立压缩接口).
-- **Delegate compaction** (通过其他渠道压缩) suits endpoints that can read summaries from other providers but cannot compact. For a fixed or explicitly selected endpoint, only compaction follows Automatic routing. Inference returns to that endpoint immediately, even during a tool loop. The picker label shows **委托压缩**.
-- **Continue with Automatic routing after compaction** (压缩后继续自动选择) appears only after enabling delegation. Use it when the endpoint cannot read external summaries. Automatic routing handles compaction and all requests carrying compacted history. The label shows **压缩后自动**. The selected destination can change with quota and availability.
+For a fixed endpoint or a model that explicitly selects the endpoint, choose one of the following.
 
-**Delegation shares the full conversation with another provider.** Relay keeps the model ID and submits the history over HTTP. It uses subscription quota above the reserve, then eligible paid endpoints in priority order, skipping those that also delegate compaction. Charges can apply. If there is no eligible provider, Relay protects the reserve and retains the compaction item. Remote references cannot move automatically. With a regular model in Automatic mode, ordinary inference still follows the usual quota and priority rules.
+| Setting | Who compacts | Who answers next | When to choose it |
+| --- | --- | --- | --- |
+| **本站压缩（默认）** | The selected endpoint using the native Codex request | The selected endpoint | Start here if native compaction works or you are unsure |
+| **本站独立压缩接口** | The same endpoint using `/responses/compact` | The selected endpoint | The provider requires the separate API |
+| **委托压缩，回本站续聊** | Another provider chosen automatically | The original endpoint, starting with the next inference | The endpoint can read summaries from other providers but cannot compact |
+| **委托压缩，后续自动选择** | Another provider chosen automatically | Automatic routing for requests carrying a summary | The endpoint can neither compact nor read other providers’ summaries |
 
-**Upgrading from 1.22** preserves the original routing and billing choices. The previous automatic continuation setting corresponds to both delegation and continued Automatic routing. Clear the latter to return to the endpoint after compaction. Conversations using the old **仅本站** entry still use that endpoint exclusively. To switch those conversations to the new rules, select the currently listed endpoint model.
+**Delegation shares the full history for compaction with another provider.** Relay keeps the model ID and uses subscription quota above the reserve, then eligible paid endpoints in priority order, skipping those that also delegate compaction. Charges can apply. If there is no eligible provider, Relay protects the reserve, keeps the compaction item and reports an error. Remote references cannot move automatically.
+
+**Returning to the original endpoint** also works during a tool loop. For example, when you explicitly select a North model, the next inference returns to North. With **automatic continuation**, requests carrying a summary go to other providers based on current quota and availability. The model picker labels these two choices **委托压缩** and **压缩后自动**. With a regular model in Automatic mode, ordinary inference still follows the usual quota and priority rules.
+
+**Upgrades preserve your choices.** The old delegation checkbox alone selects the return option. Checking both delegation and continued Automatic routing, or choosing automatic continuation in 1.22, selects the last option. Conversations using the old **仅本站** entry still use that endpoint exclusively. To apply the new rules in an existing conversation, reselect the currently listed endpoint model.
 
 #### Common compaction errors
 
@@ -303,7 +314,7 @@ Changing the default provider does not migrate conversations that are already lo
 
 For official streams using gzip, zstd, br or deflate, Relay reads quota events as it forwards the original compressed bytes to Codex. Third-party streams pass through directly and do not affect Relay's subscription readings. Servers should honor the client's `Accept-Encoding` header. The Codex build tested here advertises zstd and gzip. Forcing another compression format can trigger client retries.
 
-**Why might I see 426?** This handshake response asks Codex to fall back to HTTP. See [WebSocket and HTTP](#websocket-and-http).
+**Why might I see 426?** Relay can return 426 if WebSocket is off everywhere or the client or protocol cannot be identified. [The tested Codex version](https://github.com/openai/codex/blob/rust-v0.180.0-alpha.5.1/codex-rs/core/src/client.rs#L2236-L2248) can stay on HTTP for the lifetime of that session. Relay leaves incoming HTTP requests on HTTP. For older sessions, let active tasks finish and fully restart Codex before resuming the chat, or start a new chat. See [WebSocket and HTTP](#websocket-and-http).
 
 **How does a pinned endpoint differ from a direct connection?** Relay checks the active sign-in and endpoint settings before it sends inference to the selected endpoint. With delegation off, quota readings never redirect pinned requests. Relay does not import provider-specific headers, query parameters, or retry policies. Use a direct connection if you need them. Codex can also generate different tool descriptions and request metadata for the built-in provider. Relay keeps the actual tool definitions.
 

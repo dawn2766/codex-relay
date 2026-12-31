@@ -109,8 +109,8 @@ export class ModelCatalog {
       const target=!direct && site?.compactTarget
       const suffix=direct?'（仅本站）':target==='auto'?'（压缩后自动）':target==='compact'?'（委托压缩）':''
       list.push({...info,slug,display_name:(site?.id??'官方')+' · '+model+suffix,
-        description:target==='auto'?'先用 '+site.id+'，压缩及携带压缩历史的请求按自动选择计费。':
-          target==='compact'?'推理由 '+site.id+' 处理。仅压缩时将历史发送给自动选择的渠道，可能额外计费。':
+        description:target==='auto'?'先用 '+site.id+'。压缩和带摘要的后续请求由其他渠道处理，消耗订阅额度或按站点计费。':
+          target==='compact'?'仅压缩时将完整历史发给其他渠道，可能额外计费。压缩后回到 '+site.id+' 续聊。':
           site?'仅通过 '+site.id+' 调用 '+model+'，按站点计费。':
           '仅使用 ChatGPT 订阅，额度不足时也不切换到备用站点。',
         priority:++priority,visibility:direct?'hide':'list',supported_in_api:true,upgrade:null,availability_nux:null})

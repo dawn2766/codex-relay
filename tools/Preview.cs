@@ -2,8 +2,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Windows;
+using System.Windows.Controls;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
@@ -49,7 +51,7 @@ namespace CodexRelay {
       foreach(var item in LogicalTreeHelper.GetChildren(panel)) {
         var child=item as DependencyObject;
         if(child==null)continue;
-        var box=child as System.Windows.Controls.TextBox;
+        var box=child as TextBox;
         if(box==null){FillExample(child);continue;}
         switch(System.Windows.Automation.AutomationProperties.GetName(box)) {
           case "站点 ID":box.Text="North";break;
@@ -82,6 +84,7 @@ namespace CodexRelay {
       var models=new SiteModels(cfg.providers[0],cfg);
       models.ShowModels(new[]{"gpt-6.3-astra","vendor/code-large","gpt-6.2-astra","gpt-6.2-sol","vendor/code-fast","vendor/code-mini"});
       Render(models,"models");
+      Render(new ConnectionDialog(cfg.providers[0],cfg),"connection");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};
       var direct=new Dashboard(false);
       var stored=new Site{id="Orbit",baseUrl="https://orbit.example.com/v1",excludeFromAuto=true};
@@ -96,7 +99,10 @@ namespace CodexRelay {
       var example=new Editor(null,new List<Site>());
       FillExample(example.Body);
       Render(example,"endpoint");
-      Render(new Editor(stored,cfg.providers),"edit-site");
+      stored.compactTarget="compact";
+      var edit=new Editor(stored,cfg.providers);
+      edit.Body.Children.OfType<Border>().Select(b=>b.Child).OfType<Expander>().Single().IsExpanded=true;
+      Render(edit,"edit-site");
       Render(new ReserveDialog(cfg),"reserve");
       var version=new Version(Local.Version);
       Render(new UpdateDialog(cfg,new Release{

@@ -80,9 +80,9 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **Labeled models work only while Relay is connected.** Click **Exit Relay** (退出 Relay) to restore direct access. Relay saves your selections for the next time you connect. [Exit and restore direct access](docs/guide.en.md#exit-and-restore-direct-access)
 
-**HTTP streaming is the default.** You can enable WebSocket separately for your subscription and each endpoint. Open **Official models** or an endpoint's **Models** dialog and click **Test connection** (测试连接). If supported, check **Prefer WebSocket** (优先使用 WebSocket) and save. **Latest inference** shows the actual transport. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
+**HTTP streaming is the default.** Click **Connection** (连接) on the subscription card or next to an endpoint, check **Prefer WebSocket** (优先使用 WebSocket) and save. The setting applies to all models on that provider. You can test the connection there. **Latest inference** shows the actual transport. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
 
-**Compaction stays on the endpoint by default.** If it cannot compact but can read other providers’ summaries, click its pencil icon, expand **Long conversations** (长对话) and check **Delegate compaction** (通过其他渠道压缩). Fixed endpoints and explicitly selected endpoint models resume inference on the original endpoint after compaction. The receiving provider may see the full history and bill you or use subscription quota. Each model appears once per endpoint with a label reflecting its current setting. [Setup and troubleshooting](docs/guide.en.md#long-conversations-and-compaction)
+**Compaction stays on the endpoint by default.** Click its pencil icon and expand **Context compaction** (上下文压缩). Choose the standalone endpoint if the provider requires it. If the provider cannot compact, delegate and return when it can read external summaries, or continue with automatic routing when it cannot. Delegation sends the full history to another provider and may consume subscription quota or incur charges. [Compare the four options](docs/guide.en.md#long-conversations-and-compaction)
 
 ## Automatic switching
 
@@ -110,7 +110,7 @@ These modes apply to regular models. Choose a mode from the system tray. It take
 | --- | --- | --- |
 | Use the API only when quota runs low | **Automatic**<br>自动选择 | Switches between the subscription and your fallback APIs |
 | Keep sensitive code away from third parties | **Official only**<br>仅官方 | Sends requests only to OpenAI, even if quota runs out |
-| Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses the chosen API by default. Leave **Delegate compaction** off to keep compaction there too. |
+| Save your subscription quota for other tasks | **Fixed endpoint**<br>固定站点 | Uses the chosen API by default. Choose native or standalone compaction to keep compaction there too. |
 
 ## FAQ
 

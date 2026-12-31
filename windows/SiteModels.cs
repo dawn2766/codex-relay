@@ -15,21 +15,16 @@ namespace CodexRelay {
       public bool Selected {get;set;}
     }
     class Reply {public string[] models {get;set;} public string error {get;set;}}
-    class Probe {public string status {get;set;} public int code {get;set;} public int? ms {get;set;}}
     class NativeModel {public string slug {get;set;} public string visibility {get;set;}}
     class NativeCatalog {public NativeModel[] models {get;set;}}
     readonly List<Choice> choices=new List<Choice>();
     readonly TextBox field=Field(new TextBox());
     readonly TextBlock hint=Txt("",12,Gray),empty=Paragraph("");
     readonly CheckBox selectedOnly=Check("",false);
-    readonly CheckBox preferSocket;
-    readonly TextBlock socketHint=Txt("",12,Gray);
-    public bool WebSocket {get{return preferSocket.IsChecked==true;}}
     readonly ListBox list=new ListBox{Height=224,BorderThickness=new Thickness(0),Background=B(White)};
-    readonly Button add,fetch,test;
+    readonly Button add,fetch;
     readonly Site site;
     readonly Settings settings;
-    string testModel;
     public string[] Result {get{return choices.Where(x=>x.Selected).Select(x=>x.Id).ToArray();}}
 
     // A virtualized list keeps large catalogues cheap. Bind selection to the
@@ -62,7 +57,7 @@ namespace CodexRelay {
       Body.Children.Add(Box(Pair(Gap(identity,0,0,12),fetch),White,14,12));
       Body.Children.Add(Gap(Paragraph(official?
         "选择「官方 · 模型 ID」后，本对话只用订阅。额度耗尽也不切站。":
-        "在 Codex 中指定「"+site.id+"」的模型时，优先于面板的「仅官方」等设置。本站请求单独计费。"),1,10));
+        "选择「"+site.id+"」的模型会覆盖「仅官方」等设置。本站请求单独计费。"),1,10));
 
       var entry=new Grid();
       var placeholder=Gap(Txt("筛选列表或输入完整模型 ID",13,Gray),11);
@@ -99,20 +94,8 @@ namespace CodexRelay {
       empty.IsHitTestVisible=false;
       results.Children.Add(empty);
       Body.Children.Add(Box(results,White,5,12));
-      preferSocket=Check("优先使用 WebSocket",official?cfg.officialWebSocket:site.webSocket);
-      preferSocket.ToolTip=official?"适用于发往官方订阅的推理请求。":
-        "适用于发往该站的推理请求。若关联的 Codex 服务商已禁用 WebSocket，仍使用 HTTP。";
-      test=Btn("测试连接",TestConnection,Mint,Teal,"pulse");
-      test.IsEnabled=fetch.IsEnabled;
-      var transport=new StackPanel();
-      transport.Children.Add(preferSocket);
-      bool delegated=!official && (site.compactTarget=="compact" || site.compactTarget=="auto");
-      transport.Children.Add(Gap(Txt(delegated?"已启用委托压缩，本站请求使用 HTTP。":
-        "默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
-      Body.Children.Add(Gap(Pair(transport,test),1,14));
-      Body.Children.Add(Gap(socketHint,25,4));
-      if(!official)Body.Children.Add(Gap(Paragraph("压缩方式可在「编辑备用站点」的「长对话」中设置。"),1,8));
-      Body.Children.Add(Gap(Paragraph("可单独保存连接设置。模型在 Codex 刷新列表后显示。"),1,10));
+      if(!official)Body.Children.Add(Gap(Paragraph("要更改上下文压缩方式，请点击站点右侧的铅笔。"),1,8));
+      Body.Children.Add(Gap(Paragraph("保存后，Codex 下次刷新列表时会显示所选模型。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();
       FormActions(Btn("保存模型",()=>DialogResult=true,Teal,White),selectedOnly);
       Filter();
@@ -123,15 +106,6 @@ namespace CodexRelay {
       System.Windows.Automation.AutomationProperties.SetName(selectedOnly,label);
       string id=field.Text.Trim();
       add.IsEnabled=Site.ValidModel(id) && !choices.Any(x=>x.Selected && x.Id==id);
-      var target=choices.FirstOrDefault(x=>x.Selected)??choices.FirstOrDefault();
-      string model=target==null?"":target.Id;
-      if(testModel==model)return;
-      testModel=model;
-      test.ToolTip=site!=null && site.disabled?"启用该站点后可测试连接。":
-        model==""?"仅测试 WebSocket 握手。获取列表或添加模型后可测试预热。":
-        "使用首个已选模型，无勾选时使用列表首项。只发送固定测试指令，可能计费。\n"+model;
-      if(site!=null && site.disabled)TestHint("站点已停用，暂时无法测试。");
-      else if(test.IsEnabled)DescribeTest();
     }
     void Filter() {
       string query=field.Text.Trim();
@@ -170,49 +144,9 @@ namespace CodexRelay {
         .Where(m=>m!=null && m.visibility=="list" && Site.ValidModel(m.slug))
         .Select(m=>m.slug).Distinct().ToArray();
     }
-    string Codex() {
-      return System.IO.File.Exists(settings.executable)?settings.executable:Local.FindCodex();
-    }
-    void DescribeTest() {
-      TestHint(testModel==""?"未指定模型，仅测试握手。":"测试不发送对话，可能计费");
-    }
-    void TestHint(string message,string color=Gray) {
-      socketHint.Text=message+(testModel==""?"":" · "+testModel);
-      socketHint.Foreground=B(color);
-      socketHint.ToolTip=socketHint.Text;
-    }
-    async void TestConnection() {
-      string model=testModel;
-      test.IsEnabled=false;
-      TestHint("正在测试 WebSocket…");
-      Probe result=null;
-      try {
-        result=await Task.Run(()=>Local.Parse<Probe>(Local.Run(settings.node,
-          "--use-system-ca \"src\\discover.mjs\" --websocket",28,new {
-            site=site==null?null:site.Worker(),proxy=Local.Proxy(),executable=site==null?Codex():null,model
-          })));
-      } catch { /* Display only local messages, never raw provider errors. */ }
-      test.IsEnabled=true;
-      if(model!=testModel){DescribeTest();return;}
-      string time=result!=null && result.ms.HasValue?" · 握手 "+result.ms+" ms":"";
-      string code=result!=null && result.code>=300?"（HTTP "+result.code+"）":"";
-      switch(result==null?"":result.status) {
-        case "supported":TestHint("支持 WebSocket，预热成功"+time,Teal);break;
-        case "generated":TestHint("支持 WebSocket，但预热也会生成内容，可能计费。");break;
-        case "handshake":TestHint("握手成功，尚未确认预热支持"+time);break;
-        case "unsupported":TestHint("握手被拒绝"+code+"，建议使用 HTTP。",Red);break;
-        case "model":TestHint("握手成功，模型不可用或无权限。",Red);break;
-        case "quota":TestHint("握手成功，额度不足，无法完成预热。",Red);break;
-        case "auth":TestHint(site==null?"请检查 Codex 登录状态。":"访问被拒绝"+code+"，请检查密钥和权限。",Red);break;
-        case "key":TestHint("密钥或站点关联不可用，请检查配置。",Red);break;
-        case "disabled":TestHint("关联的 Codex 服务商已禁用 WebSocket，仍使用 HTTP。");break;
-        case "timeout":TestHint("测试超时，请检查网络后重试。",Red);break;
-        default:TestHint("未能确认支持情况"+code+"，请检查网络和配置。",Red);break;
-      }
-    }
     Reply Query() {
       if(site==null) {
-        return new Reply{models=OfficialIds(Local.Run(Codex(),"debug models",15))};
+        return new Reply{models=OfficialIds(Local.Run(settings.CodexPath(),"debug models",15))};
       }
       return Local.Parse<Reply>(Local.Run(settings.node,"--use-system-ca \"src\\discover.mjs\" --models",13,
         new {site=site.Worker(),proxy=Local.Proxy()}));

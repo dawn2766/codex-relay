@@ -217,7 +217,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   server.listen(0,'127.0.0.1')
   await once(server,'listening')
   t.after(()=>{server.closeTunnels();server.close();ws.close();upstream.close();transportClient.close()})
-  const open=slug=>new Promise((resolve,reject)=>{
+  const open=(slug,local=false)=>new Promise((resolve,reject)=>{
     const client=new WebSocket('ws://127.0.0.1:'+server.address().port+prefix+'/responses',{headers:{
       originator:'Codex Desktop',authorization:'Bearer test-private','chatgpt-account-id':'acct',cookie:'private',
       'x-codex-turn-metadata':JSON.stringify({model:slug}),'x-codex-turn-state':'prior'}})
@@ -225,7 +225,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
     client.once('unexpected-response',(_req,res)=>{res.resume();resolve(res.statusCode)})
     client.once('upgrade',res=>{
       assert.equal(res.headers['set-cookie'],undefined)
-      assert.equal(res.headers['x-codex-turn-state'],'remote')
+      assert.equal(res.headers['x-codex-turn-state'],local?undefined:'remote')
     })
     client.once('open',()=>resolve(client))
   })
@@ -236,7 +236,15 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
     send(client,slug,fields)
     return JSON.parse((await next)[0])
   }
-  assert.equal(await open(model),426,'missing quota cannot open an automatic socket')
+  const localOnly=async slug=>{
+    const count=handshakes.length
+    const client=await open(slug,true)
+    assert.equal(client.readyState,WebSocket.OPEN)
+    assert.equal(handshakes.length,count)
+    client.close()
+    await once(client,'close')
+  }
+  await localOnly(model)
   // Explicit model aliases remain available when a site opts out of auto.
   cfg.providers=[{...site,excludeFromAuto:true}]
   const first=await open(north)
@@ -272,12 +280,12 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   await rotated
   assert.equal(calls.length,3)
   refuse=true
-  assert.equal(await open(north),426)
+  await localOnly(north)
   assert.equal(handshakes.length,3)
   const failed=attempts
   refuse=false
   now+=59
-  assert.equal(await open(north),426)
+  await localOnly(north)
   assert.equal(attempts,failed,'skip a failing handshake for the same site')
   now++
   const recovered=await open(north)
@@ -285,9 +293,9 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   await once(recovered,'close')
   assert.equal(attempts,failed+1)
   cfg.providers=[{...site,webSocket:false}]
-  assert.equal(await open(north),426)
+  await localOnly(north)
   cfg.mode=site.id
-  assert.equal(await open(model),426)
+  await localOnly(model)
   cfg.mode='official'
   const plain=await open(model)
   const idle=once(plain,'close')
@@ -326,7 +334,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   assert.equal(handshakes.at(-1)['chatgpt-account-id'],undefined)
   upstreamPeer.send(JSON.stringify({type:'error',status:401,error:{message:site.key,code:'usage_limit_reached'}}))
   const response=await error
-  assert.equal(response.status,403)
+  assert.equal(response.status,400)
   assert.equal(response.error.code,'provider_error')
   assert.ok(!JSON.stringify(response).includes(site.key))
   cfg.mode='auto'
@@ -334,7 +342,7 @@ test('WSS isolates site keys, rewrites labels, retains deltas and rejects stale 
   send(pinned,model)
   await unpinned
   cfg.providers=[{...site,webSocket:false}]
-  assert.equal(await open(model),426)
+  await localOnly(model)
   assert.equal(calls.length,5)
 })
 
