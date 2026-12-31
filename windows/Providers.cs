@@ -136,6 +136,52 @@ namespace CodexRelay {
   }
   class Editor : Ui {
     public Site Result;
+    readonly CheckBox delegateCompact=Check("通过其他渠道压缩",false);
+    readonly CheckBox continueAuto=Check("压缩后继续自动选择",false);
+    readonly CheckBox standalone=Check("使用本站独立压缩接口",false);
+    Expander LongConversations(Site old,TextBox address) {
+      if(old!=null) {
+        standalone.IsChecked=old.compactEndpoint;
+        delegateCompact.IsChecked=!old.compactEndpoint && (old.compactTarget=="auto" || old.compactTarget=="compact");
+        continueAuto.IsChecked=delegateCompact.IsChecked==true && old.compactTarget=="auto";
+      }
+      var summary=Txt("",13,Teal);
+      var options=new StackPanel();
+      options.Children.Add(delegateCompact);
+      options.Children.Add(Gap(standalone,0,10));
+      options.Children.Add(Gap(continueAuto,24,10));
+      var note=Paragraph("");
+      note.TextTrimming=TextTrimming.None;
+      options.Children.Add(Gap(note,24,6));
+      var section=new Expander{Header=Row(Txt("长对话",14,Ink,true),Gap(summary,12)),Content=Gap(options,3,12),
+        HorizontalContentAlignment=HorizontalAlignment.Stretch};
+      System.Windows.Automation.AutomationProperties.SetName(section,"长对话");
+      Action update=()=>{
+        bool delegated=delegateCompact.IsChecked==true,follow=continueAuto.IsChecked==true;
+        bool replaced=old!=null && address.Text.Trim().TrimEnd('/')!=old.baseUrl;
+        section.IsEnabled=!replaced;
+        if(replaced)section.IsExpanded=false;
+        standalone.Visibility=delegated?Visibility.Collapsed:Visibility.Visible;
+        continueAuto.Visibility=delegated?Visibility.Visible:Visibility.Collapsed;
+        summary.Text=replaced?"新地址默认由本站压缩，保存后可修改":
+          delegated?(follow?"委托压缩，后续自动选择":"委托压缩，完成后回本站"):
+          standalone.IsChecked==true?"本站独立压缩接口":"本站压缩";
+        System.Windows.Automation.AutomationProperties.SetHelpText(section,summary.Text);
+        note.Text=delegated?
+          "所有模型共用。压缩时按预留设置将完整历史发给官方或备用站点，消耗订阅额度或按站计费。"+
+          (follow?"即使指定本站，带压缩摘要的后续请求也按「自动选择」发送。":
+            "固定本站或指定本站模型时，压缩后回本站。请确认本站能读取其他渠道的摘要。"):
+          "所有模型共用。仅当本站要求使用 /responses/compact 时勾选独立接口。";
+      };
+      delegateCompact.Checked+=(s,e)=>standalone.IsChecked=false;
+      delegateCompact.Unchecked+=(s,e)=>continueAuto.IsChecked=false;
+      RoutedEventHandler changed=(s,e)=>update();
+      options.AddHandler(CheckBox.CheckedEvent,changed);
+      options.AddHandler(CheckBox.UncheckedEvent,changed);
+      if(old!=null)address.TextChanged+=(s,e)=>update();
+      update();
+      return section;
+    }
     static void Section(Panel group,string label,Control field,string hint,int gap=12) {
       System.Windows.Automation.AutomationProperties.SetName(field,label);
       System.Windows.Automation.AutomationProperties.SetHelpText(field,hint);
@@ -195,6 +241,7 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Paragraph("请核对地址。该站单独计费，可能收到完整对话、代码和工具结果。"),24,4));
       if(add)Body.Children.Add(Gap(Paragraph("保存后，在「模型」中选择模型或测试 WebSocket。"),24,4));
       if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
+      Body.Children.Add(Gap(Box(LongConversations(old,url),White,12,12),0,14));
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         if(!Site.ValidId(name)) {
@@ -210,8 +257,14 @@ namespace CodexRelay {
         var site=new Site{id=name,baseUrl=endpoint,envKey=variable,disabled=enabled.IsChecked!=true,excludeFromAuto=exclude.IsChecked==true};
         var error=Credentials(site,original,token);
         if(error!=null){Warn(error);if(variable!="")env.Focus();else key.Focus();return;}
-        if(site.baseUrl==original.baseUrl)site.CopyModelSettings(original);
-        else if((original.models.Length>0 || original.webSocket || original.compactEndpoint || original.compactTarget=="auto") &&
+        if(add || site.baseUrl==original.baseUrl) {
+          site.models=original.models;
+          site.webSocket=original.webSocket;
+          bool delegated=delegateCompact.IsChecked==true;
+          site.compactEndpoint=!delegated && standalone.IsChecked==true;
+          site.compactTarget=delegated?(continueAuto.IsChecked==true?"auto":"compact"):null;
+        }
+        else if((original.models.Length>0 || original.webSocket || original.compactEndpoint || original.compactTarget!=null) &&
           MessageBox.Show(this,"更换地址会清空该站模型列表，恢复 HTTP 和默认压缩方式。使用该站模型的旧对话需重新选模型。继续保存？",
           Title,MessageBoxButton.OKCancel,MessageBoxImage.Warning,MessageBoxResult.Cancel)!=MessageBoxResult.OK)return;
         Result=site;DialogResult=true;

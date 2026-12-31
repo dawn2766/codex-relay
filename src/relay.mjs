@@ -21,7 +21,8 @@ const isSSE=h=>/^text\/event-stream\b/i.test(h['content-type']||'')
 const signedOut=s=>s.login==='api' || s.login==='signedOut'
 const independent=(site,token)=>!site.disabled && site.key && site.key!==token
 const backup=(site,token)=>!site.excludeFromAuto && independent(site,token)
-const delegates=site=>site?.compactTarget==='auto'
+const delegates=(site,compacting,packed)=>site?.compactTarget &&
+  (compacting || (packed && site.compactTarget==='auto'))
 const routeLabel=(mode,alias)=>alias?'model':(mode==='auto' || mode==='official')?mode:'fixed'
 const localError=(res,status,message)=>{
   if(res.destroyed)return
@@ -172,8 +173,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     headers[name]=catalog.tag(headers[name])
   }
 
-  function autoRoute(cfg,account,model,hasSite) {
-    if(!cfg.strictReserve && !hasSite)return 'official'
+  function autoRoute(account,model,hasSite) {
     if(!quota.canRoute(account,model))return 'pending'
     if(!quota.decision(account,model))return 'official'
     return hasSite?'paid':'reserve'
@@ -419,21 +419,24 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     const scope=path==='/responses' && Array.isArray(body.input) && body.input.at(-1)?.type==='compaction_trigger'?
       '/responses/compact':path
-    // An opt-in applies to this full window, never the whole thread or the
-    // global mode. A separate direct alias lets the user return to the site.
+    // A normal turn can carry the last compaction without requesting a new
+    // one. Only the explicit continuation option delegates that turn too.
     const source=route?.site??(mode!=='auto'?selected[0]:undefined)
     const nativeAuto=!alias && mode==='auto'
-    const checkWindow=!route?.direct && (delegates(source) || (nativeAuto && selected.some(delegates)))
-    const window=checkWindow && (scope==='/responses/compact' || (Array.isArray(body.input) && body.input.some(isCompact)))
-    const handoff=window && delegates(source)
-    const auto=nativeAuto || handoff
+    const compacting=scope==='/responses/compact'
+    const packed=!compacting && (nativeAuto || source?.compactTarget==='auto') &&
+      Array.isArray(body.input) && body.input.some(isCompact)
+    const handoff=!route?.direct && delegates(source,compacting,packed)
+    const auto=nativeAuto || !!handoff
+    const label=handoff?(source.compactTarget==='compact'?'compact':'handoff'):routeLabel(mode,alias)
     if(handoff && !canReplay(body)) {
       report('local','context',0)
       return localError(res,400,'This history references remote data. Select the original provider.')
     }
-    if(window && auto)selected=providers.filter(p=>backup(p,token) && !delegates(p))
+    if(auto && (compacting || packed))
+      selected=providers.filter(p=>backup(p,token) && !delegates(p,compacting,packed))
     const sameSource=s=>!source || s.providers.some(p=>p.id===source.id && p.baseUrl===source.baseUrl &&
-      p.key===source.key && !p.disabled && delegates(p)===delegates(source) && (!alias || p.models?.includes(model)))
+      p.key===source.key && !p.disabled && p.compactTarget===source.compactTarget && (!alias || p.models?.includes(model)))
     await active(account,auto,model,scope)
     if(signal.aborted)return
     const current=settings()
@@ -441,8 +444,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     if(current.mode!==mode || !sameSource(current))return changedRoute(res)
     // Never spend a protected reserve just because all compact-capable
     // alternatives have disappeared from a delegated route.
-    const requireQuota=handoff || (window && providers.some(eligible))
-    const target=auto && autoRoute(requireQuota?{...current,strictReserve:true}:current,account,model,selected.length)
+    const target=auto && autoRoute(account,model,selected.length)
     if(target==='pending') {
       report('local','pending',0)
       return localError(res,503,'Waiting for current subscription limits. No inference was sent.')
@@ -455,7 +457,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
         return canUseOfficial(s) && sameSource(s) && s.mode===mode && (!handoff || headers.originator!=='codex-im' || s.codexIm) &&
           quota.canRoute(account,model) && !quota.decision(account,model)
       },{alias,model,data:body})
-      if(!await checkOfficial(remote,headers,model,handoff?'handoff':'auto',selected.length>0))return forward(res,remote,true)
+      if(!await checkOfficial(remote,headers,model,label,selected.length>0))return forward(res,remote,true)
       const latest=settings()
       if(!canUseOfficial(latest) || latest.mode!==mode)return forward(res,remote,true)
       report('official','quota',remote.status)
@@ -486,18 +488,18 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     // An official attempt may have already repaired IDs. Reuse the pristine
     // input on this rare transition so the site's own encoding is independent.
     const data=refusal?parseJSON(decoded):body
-    return paid(res,{client:headers,mode,auto,selected,turn,thread,model,path,scope,signal,handoff,window,sameSource,
-      headers:relayHeaders(headers,providers,alias,model),body:relayBody(data,decoded,model),data,alias})
+    return paid(res,{client:headers,mode,auto,selected,turn,thread,model,path,scope,signal,label,packed,sameSource,
+      headers:relayHeaders(headers,providers,alias,model),body:relayBody(data,decoded,model),data})
   }
 
-  async function paid(res,{client,mode,auto,selected,turn,thread,model,path,scope,signal,headers,body,data,alias,handoff,window,sameSource}) {
+  async function paid(res,{client,mode,auto,selected,turn,thread,model,path,scope,signal,headers,body,data,label,packed,sameSource}) {
     const account=client['chatgpt-account-id'],im=client.originator==='codex-im'
     const standalone=path==='/responses' && compactRequest(data)
     if(auto) {
       selected=readySites(selected,model,scope)
       // A site just skipped during compaction should not immediately get
       // the replacement window. Unrelated, uncompressed turns keep priority.
-      if(scope==='/responses' && selected.length>1 && Array.isArray(data.input) && (window || data.input.some(isCompact)))
+      if(packed && selected.length>1)
         selected=readySites(selected,model,'/responses/compact')
     }
     for(const [index,site] of selected.entries()) {
@@ -509,7 +511,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
           s.mode===mode && sameSource(s) && (!auto || !!quota.decision(account,model)) &&
           s.providers.some(p=>p.id===site.id && !p.disabled && (!auto || !p.excludeFromAuto) &&
             p.baseUrl===site.baseUrl && p.key===site.key && (!standalone || !!p.compactEndpoint===!!site.compactEndpoint) &&
-            (!auto || !window || !delegates(p)) && (!alias || handoff || p.models?.includes(model)))
+            p.compactTarget===site.compactTarget)
       }
       if(!allowed())return changedRoute(res)
       const next=auto && index+1<selected.length
@@ -543,7 +545,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
           report(site.id,'compact',status)
           return localError(res,400,'No valid compaction item. Check the site compaction setting or choose a compatible provider.')
         }
-        report(site.id,'http',status,handoff?'handoff':routeLabel(mode,alias))
+        report(site.id,'http',status,label)
         if(standalone && !remote.bytes && isSSE(remote.headers)) {
           remote.stream=observeFrames(remote.stream,checkCompaction(()=>report(site.id,'compact',status)),
             remote.headers['content-encoding'])
@@ -625,7 +627,8 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       if(s.mode!==mode)return
       if(!auto)return s.mode==='official'?null:s.providers.find(p=>p.id===s.mode)
       const sites=backups(s)
-      switch(autoRoute(s,account,model,sites.length)) {
+      if(!s.strictReserve && !sites.length)return null
+      switch(autoRoute(account,model,sites.length)) {
         case 'official':return null
         case 'paid': {
           const first=readySites(sites,model,path)[0]
@@ -656,7 +659,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
     }
     const site=destination(cfg)
     if(site===undefined)return reject(426)
-    if(delegates(site) && !route?.direct)return reject(426)
+    if(site?.compactTarget && !route?.direct)return reject(426)
     if(site && retrySocket.get(site)>quota.now())return reject(426)
     const allowed=(retry=false)=>{
       const s=settings()
@@ -665,7 +668,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       if(!site)return s.officialWebSocket===true && (alias?s.officialModels?.includes(model):destination(s)===null)
       const p=alias?s.providers.find(p=>p.id===site.id):destination(s)
       return p && p.id===site.id && p.baseUrl===site.baseUrl && p.key===site.key &&
-        delegates(p)===delegates(site) && !!p.compactEndpoint===!!site.compactEndpoint &&
+        p.compactTarget===site.compactTarget && !!p.compactEndpoint===!!site.compactEndpoint &&
         (!retry || s.login!=='chatgpt' || quota.verified(account)) &&
         independent(p,token) && p.webSocket===true && (!alias || p.models?.includes(model))
     }

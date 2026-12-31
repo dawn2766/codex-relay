@@ -23,11 +23,8 @@ namespace CodexRelay {
     readonly TextBlock hint=Txt("",12,Gray),empty=Paragraph("");
     readonly CheckBox selectedOnly=Check("",false);
     readonly CheckBox preferSocket;
-    readonly ComboBox compact;
     readonly TextBlock socketHint=Txt("",12,Gray);
     public bool WebSocket {get{return preferSocket.IsChecked==true;}}
-    public bool CompactEndpoint {get{return compact!=null && compact.SelectedIndex==1;}}
-    public string CompactTarget {get{return compact!=null && compact.SelectedIndex==2?"auto":null;}}
     readonly ListBox list=new ListBox{Height=224,BorderThickness=new Thickness(0),Background=B(White)};
     readonly Button add,fetch,test;
     readonly Site site;
@@ -109,27 +106,12 @@ namespace CodexRelay {
       test.IsEnabled=fetch.IsEnabled;
       var transport=new StackPanel();
       transport.Children.Add(preferSocket);
-      transport.Children.Add(Gap(Txt("默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
+      bool delegated=!official && (site.compactTarget=="compact" || site.compactTarget=="auto");
+      transport.Children.Add(Gap(Txt(delegated?"已启用委托压缩，本站请求使用 HTTP。":
+        "默认使用 HTTP。WebSocket 握手失败时回退 HTTP。",12,Gray),24,4));
       Body.Children.Add(Gap(Pair(transport,test),1,14));
       Body.Children.Add(Gap(socketHint,25,4));
-      if(!official) {
-        compact=new ComboBox{Width=208,Height=32,FontSize=13,Padding=new Thickness(9,3,8,3),
-          VerticalContentAlignment=VerticalAlignment.Center,Background=B(White),BorderBrush=B(Soft),
-          ItemsSource=new[]{"原生压缩","独立压缩接口","压缩后自动接续"}};
-        System.Windows.Automation.AutomationProperties.SetName(compact,"上下文压缩");
-        Body.Children.Add(Gap(Pair(Txt("上下文压缩",13,Ink,true),compact),1,10));
-        var note=Paragraph("");
-        note.TextTrimming=TextTrimming.None;
-        Body.Children.Add(Gap(note,1,5));
-        compact.SelectionChanged+=(s,e)=>{
-          note.Text=CompactTarget=="auto"?
-            "固定本站或指定本站模型时使用 HTTP。触发压缩或已有压缩项时，历史和后续请求按「自动选择」发送，遵守预留设置，备用站点可能计费。可在 Codex 模型列表选「仅本站」切回。":
-            CompactEndpoint?"使用本站 /responses/compact。请先确认该模型支持独立压缩接口。":
-            "由本站按 Codex 原生方式压缩。";
-        };
-        compact.SelectedIndex=site.compactEndpoint?1:site.compactTarget=="auto"?2:0;
-        list.Height=160;
-      }
+      if(!official)Body.Children.Add(Gap(Paragraph("压缩方式可在「编辑备用站点」的「长对话」中设置。"),1,8));
       Body.Children.Add(Gap(Paragraph("可单独保存连接设置。模型在 Codex 刷新列表后显示。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();
       FormActions(Btn("保存模型",()=>DialogResult=true,Teal,White),selectedOnly);

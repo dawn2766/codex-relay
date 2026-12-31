@@ -35,11 +35,13 @@ export class ModelCatalog {
       for(const model of site.models??[]) {
         const slug='relay-'+digest([site.id,site.baseUrl,model])
         this.routes.set(slug,{site,model})
-        if(site.compactTarget==='auto')
+        // Keep old "only this site" threads usable without offering a
+        // second picker entry or widening their routing permission.
+        if(site.compactTarget)
           this.routes.set('relay-'+digest([site.id,site.baseUrl,model,'direct']),{site,model,direct:true})
       }
     }
-    const revision=this.routes.size?digest([...this.routes.keys()]):''
+    const revision=this.routes.size?digest([...this.routes].map(([slug,r])=>[slug,r.site?.compactTarget])):''
     if(revision!==this.revision) {
       this.revision=revision
       this.tags.clear()
@@ -104,13 +106,14 @@ export class ModelCatalog {
         supports_reasoning_summaries:false,support_verbosity:false,supports_parallel_tool_calls:true,
         truncation_policy:{mode:'tokens',limit:10000},experimental_supported_tools:[]
       }
-      const handoff=site?.compactTarget==='auto' && !direct
-      list.push({...info,slug,display_name:(site?.id??'官方')+' · '+model+(direct?'（仅本站）':handoff?'（压缩后自动）':''),
-        description:handoff?'先用 '+site.id+'，压缩及携带压缩历史的请求按自动选择计费。':
-          direct?'始终使用 '+site.id+'，包括压缩。该站可能无法读取其他渠道的历史。':
+      const target=!direct && site?.compactTarget
+      const suffix=direct?'（仅本站）':target==='auto'?'（压缩后自动）':target==='compact'?'（委托压缩）':''
+      list.push({...info,slug,display_name:(site?.id??'官方')+' · '+model+suffix,
+        description:target==='auto'?'先用 '+site.id+'，压缩及携带压缩历史的请求按自动选择计费。':
+          target==='compact'?'推理由 '+site.id+' 处理。仅压缩时将历史发送给自动选择的渠道，可能额外计费。':
           site?'仅通过 '+site.id+' 调用 '+model+'，按站点计费。':
           '仅使用 ChatGPT 订阅，额度不足时也不切换到备用站点。',
-        priority:++priority,visibility:'list',supported_in_api:true,upgrade:null,availability_nux:null})
+        priority:++priority,visibility:direct?'hide':'list',supported_in_api:true,upgrade:null,availability_nux:null})
     }
     if(list.length===count)return
     const h=remote.headers

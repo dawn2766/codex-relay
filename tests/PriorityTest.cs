@@ -82,19 +82,8 @@ namespace CodexRelay {
         CheckProbe(panel);
         ws.IsChecked=true;
         Check(panel.WebSocket && !site.webSocket,"WebSocket changes remain local until saved");
-        var compact=Find<ComboBox>(panel).Single();
-        Check(compact.SelectedIndex==0 && !panel.CompactEndpoint && panel.CompactTarget==null,
-          "use native compaction by default");
-        compact.SelectedItem="独立压缩接口";
-        Check(panel.CompactEndpoint && panel.CompactTarget==null && !site.compactEndpoint,
-          "compaction preference stays local to the editor");
-        compact.SelectedItem="压缩后自动接续";
-        Check(!panel.CompactEndpoint && panel.CompactTarget=="auto" && site.compactTarget==null && panel.WebSocket &&
-          Find<TextBlock>(panel).Any(t=>t.Text.Contains("HTTP") && t.Text.Contains("预留") &&
-            t.Text.Contains("计费") && t.Text.Contains("仅本站") && t.TextWrapping==TextWrapping.Wrap),
-          "automatic handoff explains billing and overrides standalone compaction without resetting WebSocket");
-        compact.SelectedItem="原生压缩";
-        Check(!panel.CompactEndpoint && panel.CompactTarget==null,"return to native compaction");
+        Check(!Find<ComboBox>(panel).Any() && !Find<Expander>(panel).Any() &&
+          Find<TextBlock>(panel).Any(t=>t.Text.Contains("长对话")),"model dialog links to site-wide settings");
         var list=Find<ListBox>(panel).Single();
         var field=Find<TextBox>(panel).Single();
         Func<string,Button> action=name=>Find<Button>(panel).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)==name);
@@ -135,8 +124,8 @@ namespace CodexRelay {
       }}));
       var subscription=new SiteModels(null,cfg);
       try {
-        Check(!subscription.WebSocket && !subscription.CompactEndpoint && subscription.CompactTarget==null &&
-          !Find<ComboBox>(subscription).Any(),"official uses native compaction and defaults to HTTP");
+        Check(!subscription.WebSocket && !Find<ComboBox>(subscription).Any() &&
+          !Find<Expander>(subscription).Any(),"official uses native compaction and defaults to HTTP");
         CheckProbe(subscription);
         Check(subscription.Result.SequenceEqual(new[]{"gpt-6"}) && cfg.HasModels(),
           "subscription dialog keeps only unique native visible models and excludes Relay entries");
@@ -153,9 +142,9 @@ namespace CodexRelay {
       empty.models=new string[0];
       var handshake=new SiteModels(empty,restored);
       try {
-        Check(handshake.CompactEndpoint && handshake.CompactTarget==null,"old standalone settings restore correctly");
         InvokeAndWait(handshake,"测试连接");
-        Check(handshake.WebSocket && Find<TextBlock>(handshake).Any(t=>t.Text.Contains("握手成功") && t.Text.Contains("尚未确认")),
+        Check(handshake.WebSocket && empty.compactEndpoint && empty.compactTarget==null &&
+          Find<TextBlock>(handshake).Any(t=>t.Text.Contains("握手成功") && t.Text.Contains("尚未确认")),
           "without a model the test confirms the handshake only");
       } finally {handshake.Close();}
       empty.disabled=true;
@@ -175,13 +164,91 @@ namespace CodexRelay {
       var handed=Local.Parse<Site>(Local.Serialize(sites[0].Worker()));
       var editor=new SiteModels(handed,restored);
       try {
-        Check(editor.CompactTarget=="auto" && !editor.CompactEndpoint && handed.compactTarget=="auto" &&
-          handed.excludeFromAuto && handed.webSocket,"handoff survives same-address import, worker transfer and reopening");
+        editor.ShowModels(new[]{"fresh"});
+        Check(!handed.compactEndpoint && handed.compactTarget=="auto" &&
+          handed.excludeFromAuto && handed.webSocket,"handoff survives same-address import, worker transfer and model refresh");
       } finally {editor.Close();}
       ImportDialog.Apply(sites,new List<Site>{new Site{id=site.id,baseUrl="https://other.example.org/v1"}});
       Check(sites[0].excludeFromAuto && !sites[0].webSocket && !sites[0].compactEndpoint &&
         sites[0].compactTarget==null && sites[0].models.Length==0,
         "a replacement endpoint remains manual-only without inheriting models, transport or handoff");
+    }
+    static T Named<T>(DependencyObject parent,string name) where T:DependencyObject {
+      return Find<T>(parent).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c)==name);
+    }
+    static Site SaveSite(Editor editor) {
+      var save=Named<Button>(editor,"保存站点");
+      editor.ShowInTaskbar=false;
+      editor.WindowStartupLocation=WindowStartupLocation.Manual;
+      editor.Left=editor.Top=-5000;
+      editor.Dispatcher.BeginInvoke(new Action(()=>{
+        save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        if(editor.IsVisible)editor.Close();
+      }));
+      if(editor.ShowDialog()!=true)throw new Exception("unable to save site");
+      return Local.Parse<Site>(Local.Serialize(editor.Result));
+    }
+    static void CheckLongConversations() {
+      var sites=new List<Site>();
+      var add=new Editor(null,sites);
+      Named<TextBox>(add,"站点 ID").Text="north";
+      Named<TextBox>(add,"HTTPS 根地址").Text="https://north.example.org/v1";
+      Named<PasswordBox>(add,"独立 API Key").Password="picker-test";
+      const string via="通过其他渠道压缩",follow="压缩后继续自动选择",standalone="使用本站独立压缩接口";
+      var section=Named<Expander>(add,"长对话");
+      var cross=Named<CheckBox>(section,via);
+      var keep=Named<CheckBox>(section,follow);
+      var local=Named<CheckBox>(section,standalone);
+      Check(!section.IsExpanded && cross.IsChecked==false && local.IsChecked==false &&
+        keep.Visibility==Visibility.Collapsed && System.Windows.Automation.AutomationProperties.GetHelpText(section)=="本站压缩",
+        "new sites default to native compaction in a collapsed section");
+      section.IsExpanded=true;
+      local.IsChecked=true;
+      cross.IsChecked=true;
+      Check(local.Visibility==Visibility.Collapsed && local.IsChecked==false && keep.Visibility==Visibility.Visible &&
+        keep.IsChecked==false && Find<TextBlock>(section).Any(t=>t.Text.Contains("完整历史") && t.Text.Contains("预留") &&
+          t.Text.Contains("计费") && t.Text.Contains("回本站") && t.TextWrapping==TextWrapping.Wrap),
+        "delegation defaults to returning after compaction and explains billing");
+      var site=SaveSite(add);
+      Check(site.compactTarget=="compact" && !site.compactEndpoint &&
+        Local.Parse<Site>(Local.Serialize(site.Worker())).compactTarget=="compact","new site delegates only compaction");
+      site.models=new[]{"saved"};
+      site.excludeFromAuto=site.webSocket=true;
+      sites.Add(site);
+      var edit=new Editor(site,sites);
+      section=Named<Expander>(edit,"长对话");
+      keep=Named<CheckBox>(section,follow);
+      Check(Named<CheckBox>(section,via).IsChecked==true && keep.IsChecked==false &&
+        System.Windows.Automation.AutomationProperties.GetHelpText(section).Contains("回本站"),"reopen compact-only choice");
+      keep.IsChecked=true;
+      Check(site.compactTarget=="compact" && Find<TextBlock>(section).Any(t=>t.Text.Contains("后续请求")),
+        "subsequent routing is explained and stays local until save");
+      site=SaveSite(edit);
+      sites[0]=site;
+      Check(site.compactTarget=="auto" && !site.compactEndpoint && site.webSocket && site.excludeFromAuto &&
+        site.models.Single()=="saved","saving automatic continuation preserves other site options");
+      edit=new Editor(site,sites);
+      section=Named<Expander>(edit,"长对话");
+      Check(Named<CheckBox>(section,follow).IsChecked==true && Named<CheckBox>(section,via).IsChecked==true,
+        "existing automatic continuation is restored");
+      var url=Named<TextBox>(edit,"HTTPS 根地址");
+      section.IsExpanded=true;
+      url.Text="https://changed.example.org/v1";
+      Check(!section.IsEnabled && !section.IsExpanded && System.Windows.Automation.AutomationProperties.GetHelpText(section).Contains("新地址"),
+        "editing a replacement address disallows inheriting delegation");
+      url.Text=site.baseUrl;
+      Named<CheckBox>(section,via).IsChecked=false;
+      Named<CheckBox>(section,standalone).IsChecked=true;
+      site=SaveSite(edit);
+      sites[0]=site;
+      Check(site.compactEndpoint && site.compactTarget==null,"standalone compaction clears cross-provider routing");
+      edit=new Editor(site,sites);
+      section=Named<Expander>(edit,"长对话");
+      Check(Named<CheckBox>(section,standalone).IsChecked==true && Named<CheckBox>(section,via).IsChecked==false,
+        "existing standalone setting is restored");
+      Named<CheckBox>(section,standalone).IsChecked=false;
+      site=SaveSite(edit);
+      Check(!site.compactEndpoint && site.compactTarget==null,"native compaction can be restored");
     }
     static void CheckForms() {
       foreach(bool enabled in new[]{false,true}) {
@@ -257,6 +324,7 @@ namespace CodexRelay {
         CheckCaption(false);
         CheckCaption(true);
         CheckForms();
+        CheckLongConversations();
         CheckModels();
         Check(Site.ValidId("site-A_1") && !Site.ValidId("Official") && !Site.ValidId(new string('a',33)) &&
           !Site.ValidEndpoint("https://north.example.com/v1/responses/") &&

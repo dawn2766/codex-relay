@@ -485,7 +485,8 @@ namespace CodexRelay {
         a.kind=="connection"?"上游连接中断":a.kind=="pending"?"等待额度确认，未转发":
         a.kind=="login"?"请使用 ChatGPT 登录":a.kind=="account"?"账号未确认":a.kind=="redirect"?"已阻止跳转":"连接异常";
       string route=a==null?"":a.route=="auto"?"自动选择":a.route=="model"?"对话指定":
-        a.route=="handoff"?"压缩接续":a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
+        a.route=="compact"?"委托压缩":a.route=="handoff"?"压缩接续":
+        a.route=="fixed"?"固定站点":a.route=="official"?"仅官方":"";
       recent.Text=a==null?"等待首次推理":"最近推理    "+Clock(a.at,"HH:mm:ss")+"    "+
         (a.site=="official"?"官方":a.site=="local"?"本机":a.site)+"    "+msg+(route==""?"":"  ·  "+route);
       recent.ToolTip=recent.Text+"\n显示所有对话（含子任务）中最近一次推理。";
@@ -519,12 +520,12 @@ namespace CodexRelay {
         badge.ToolTip=pause!=null?"当前模型或接口暂时不可用。若所有候选站点均在冷却，将按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
+        edit.ToolTip="编辑站点和长对话设置";
         var models=Btn(p.models.Length==0?"模型":"模型 · "+p.models.Length,()=>EditModels(p),
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
-        models.ToolTip="配置模型和上下文压缩方式，或测试 WebSocket。当前"+
-          (p.compactTarget=="auto"?"启用压缩后自动接续":p.webSocket?"优先使用 WebSocket":"使用 HTTP");
+        models.ToolTip="配置模型或测试 WebSocket";
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
         var actions=Row(Gap(badge,0,0,4),models,edit);
         if(p.excludeFromAuto && !p.disabled) {
@@ -751,7 +752,6 @@ namespace CodexRelay {
       if(dialog.DialogResult!=true)return;
       var picked=dialog.Result;
       if(dialog.WebSocket==(site==null?cfg.officialWebSocket:site.webSocket) &&
-        (site==null || (dialog.CompactEndpoint==site.compactEndpoint && dialog.CompactTarget==site.compactTarget)) &&
         picked.SequenceEqual(site==null?cfg.officialModels:site.models))return;
       Save(c=>{
         if(site==null) {
@@ -762,8 +762,6 @@ namespace CodexRelay {
           var saved=c.providers.Single(site.Matches);
           saved.models=picked;
           saved.webSocket=dialog.WebSocket;
-          saved.compactEndpoint=dialog.CompactEndpoint;
-          saved.compactTarget=dialog.CompactTarget;
         }
       });
     }

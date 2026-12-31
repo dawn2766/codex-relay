@@ -49,7 +49,7 @@ export function parseProviders(entries) {
     seen.add(id.toLowerCase())
     return {id,baseUrl:u.href.replace(/\/+$/, ''),key:key||'',models:modelIds(models),
       webSocket:webSocket===true,excludeFromAuto:excludeFromAuto===true,compactEndpoint:compactEndpoint===true,
-      ...(compactTarget==='auto' && compactEndpoint!==true?{compactTarget}:{})}
+      ...((compactTarget==='compact' || compactTarget==='auto') && compactEndpoint!==true?{compactTarget}:{})}
   })
 }
 

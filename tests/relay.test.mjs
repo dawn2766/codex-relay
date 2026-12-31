@@ -1218,6 +1218,7 @@ test('a delegated picker model follows automatic rules only on compaction and ca
   const [delegated,direct]=models.slice(2)
   assert.match(delegated.display_name,/压缩后自动/)
   assert.match(direct.display_name,/仅本站/)
+  assert.equal(direct.visibility,'hide')
   assert.deepEqual(delegated.experimental_supported_tools,upstreamModels.models[0].experimental_supported_tools)
   r.quota.configure()
   const submit=async(alias,items,extra={})=>{
@@ -1244,6 +1245,75 @@ test('a delegated picker model follows automatic rules only on compaction and ca
     assert.equal(JSON.parse(JSON.parse(req.body).client_metadata['x-codex-turn-metadata']).model,prompt.model)
     if(!req.url.includes('chatgpt.com'))assert.ok(!req.headers.cookie)
   }
+})
+
+test('compaction-only aliases return immediately, preserve the window and leave legacy direct calls pinned',async t=>{
+  const r=await setup(t,withList(success))
+  r.config.mode='official'
+  const source={...sites[0],excludeFromAuto:true,models:[prompt.model],compactTarget:'auto'}
+  r.config.providers=parseProviders([source,sites[2]])
+  const old=await r.models()
+  const [prior,direct]=(await old.json()).models.slice(2)
+  r.config.providers=parseProviders([{...source,compactTarget:'compact'},sites[2]])
+  const current=await r.models()
+  assert.notEqual(current.headers.get('etag'),old.headers.get('etag'))
+  const [model,legacy]=(await current.json()).models.slice(2)
+  assert.equal(model.slug,prior.slug)
+  assert.deepEqual([model.visibility,legacy.visibility,legacy.slug],['list','hide',direct.slug])
+  assert.match(model.display_name,/委托压缩/)
+  const items=[windowItem,...input]
+  async function post(data,alias=model.slug,path='/responses'){
+    const result=await r.request(path,{...prompt,model:alias,input:data})
+    await result.text()
+    assert.equal(result.status,200)
+    const body=JSON.parse(r.calls.at(-1).body)
+    assert.equal(body.model,prompt.model)
+    assert.deepEqual(body.input[0],windowItem)
+  }
+  r.quota.configure()
+  r.quota.update(rate(10,12,true))
+  await post([...items,trigger])
+  assert.equal(r.events.at(-1)[3],'compact')
+  await post(items)
+  r.quota.update(rate(99,99,true))
+  await post(items,model.slug,'/responses/compact')
+  assert.equal(r.events.at(-1)[3],'compact')
+  await post(items)
+  await post([...items,trigger],direct.slug)
+  assert.deepEqual(r.targets().slice(2),['chatgpt.com','a.test','c.test','a.test','a.test'])
+})
+
+test('automatic routing distinguishes compact requests, readable windows and ordinary turns',async t=>{
+  const r=await setup(t)
+  const source={...sites[0],compactTarget:'compact'}
+  const other={...sites[2],compactTarget:'auto'}
+  r.config.providers=[other,source]
+  r.quota.update(rate(100,50))
+  const packed=[{...windowItem,type:'compaction_summary'},...input]
+  assert.equal((await r.request('/responses',{...prompt,input:[...packed,trigger]})).status,400)
+  assert.equal(r.calls.length,0)
+  await (await r.request('/responses',{...prompt,input:packed})).text()
+  await (await r.request()).text()
+  r.config.providers=[source,sites[2]]
+  await (await r.request('/responses',{...prompt,input:[...packed,trigger]})).text()
+  await (await r.request('/responses',{...prompt,input:packed})).text()
+  assert.deepEqual(r.targets(),['a.test','c.test','c.test','a.test'])
+})
+
+test('a changed handoff policy blocks an in-flight dispatch, and an unreadable window never sends a second generation',async t=>{
+  const source={...sites[0],compactTarget:'auto'}
+  const r=await setup(t,()=>response(400,{error:{code:'invalid_encrypted_content',message:'Invalid compaction cmp_prior'}}),
+    async()=>{r.config.providers=[{...source,compactTarget:'compact'},sites[2]];return true})
+  r.config.mode=source.id
+  r.config.providers=[source,sites[2]]
+  r.quota.configure()
+  r.quota.update(rate(99,99,true))
+  const data={...prompt,input:[windowItem,encrypted,...input]}
+  assert.equal((await r.request('/responses',data)).status,503)
+  assert.equal(r.calls.length,0)
+  assert.equal((await r.request('/responses',data)).status,400)
+  assert.deepEqual(r.targets(),['a.test'])
+  assert.deepEqual(JSON.parse(r.calls[0].body).input[0],windowItem)
 })
 
 test('delegation respects reserve, disabled or manual targets, remote references and live changes',async t=>{

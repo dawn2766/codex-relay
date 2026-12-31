@@ -65,6 +65,8 @@ function checkHistory(thread) {
   }
 }
 const ws=process.argv.includes('--ws')?new WebSocketServer({host:'127.0.0.1',port:0}):null
+// The native picker should hide the legacy direct alias on delegated sites.
+if(!ws)cfg.providers[1].compactTarget='compact'
 let connections=0,attempts=0,expired=false
 if(ws) {
   await once(ws,'listening')
@@ -194,8 +196,9 @@ try {
     if(id===1){rpc('initialized');rpc('model/list',2,{})}
     if(id===2 || id===5) {
       const list=result.data
+      const suffix=ws?'':'（委托压缩）'
       assert.deepEqual(list.map(m=>m.displayName),['Official','官方 · '+ordinary,'North · '+ordinary,'North · '+custom,
-        'South · '+ordinary,'South · '+custom])
+        'South · '+ordinary+suffix,'South · '+custom+suffix])
       assert.deepEqual(list.filter(m=>m.isDefault).map(m=>m.id),[ordinary])
       if(id===2) {
         const before=listings.length

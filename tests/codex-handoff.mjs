@@ -9,15 +9,14 @@ import {Quota} from '../src/quota.mjs'
 
 const prefix='/12345678123456781234567812345678/codex',model='gpt-6.3-astra'
 const first={id:'first',baseUrl:'https://first.test/v1',key:'fixture-first',models:[model],
-  excludeFromAuto:true,compactTarget:'auto'}
+  excludeFromAuto:true}
 const second={id:'second',baseUrl:'https://second.test/v1',key:'fixture-second',models:[model]}
-const cfg={mode:'first',login:'chatgpt',providers:[first,second]}
 const tool={name:'fixture_progress',contentItems:[{type:'inputText',text:'progress-C91'}]}
-const state='x-codex-turn-state',calls=[]
+const state='x-codex-turn-state'
 const reply=(type,text,headers={})=>({status:200,headers:{'content-type':type,...headers},
   stream:Readable.from([Buffer.from(text)])})
 
-async function send({url,headers,body}) {
+async function send(calls,{url,headers,body}) {
   if(url.endsWith('/models'))return reply('application/json','{"models":[]}')
   const meta=JSON.parse(headers['x-codex-turn-metadata']??'{}')
   const main=meta.request_kind==='turn' || meta.request_kind==='compaction'
@@ -38,38 +37,46 @@ async function send({url,headers,body}) {
     {[state]:url.startsWith(first.baseUrl)?'first-state':'second-state'})
 }
 
-const quota=new Quota()
-quota.configure({fiveHour:5,week:2})
-quota.update({accountId:'fixture-account',ordinaryUsageAllowed:true,rateLimits:{limitId:'codex',
-  primary:{usedPercent:96,windowDurationMins:300,resetsAt:quota.now()+600},
-  secondary:{usedPercent:15,windowDurationMins:10080,resetsAt:quota.now()+7200}}})
-const server=createRelay({prefix,settings:()=>cfg,quota,send})
-emulateDesktop(server)
-server.listen(0,'127.0.0.1')
-await once(server,'listening')
-try {
-  let thread
-  const turns=await runClient('http://127.0.0.1:'+server.address().port+prefix,2,(_,id)=>{thread=id},
-    {tool,autoCompactLimit:50000})
-  assert.deepEqual(turns.map(t=>t.status),['completed','completed'])
-  const a=first.baseUrl+'/responses',b=second.baseUrl+'/responses'
-  assert.deepEqual(calls.map(c=>c.url),[a,b,b,b,b,b])
-  for(const [index,{data,meta,headers}] of calls.entries()) {
-    assert.equal(data.model,model)
-    assert.equal(data.prompt_cache_key,thread)
-    assert.equal(headers.authorization,'Bearer '+(index?second:first).key)
-    assert.equal(headers[state],index>=2 && index<5?'second-state':undefined)
-    assert.ok(JSON.stringify(data.input).includes('user-test-1'))
-    if(index===1 || index===3) {
-      assert.equal(meta.compaction.phase,'mid_turn')
-      assert.equal(data.input.at(-1).type,'compaction_trigger')
-      const result=data.input.find(i=>i.type==='function_call_output' && i.call_id==='call_'+index)
-      assert.equal(result?.output,'progress-C91')
-      assert.ok(data.input.some(i=>i.type==='function_call' && i.call_id===result.call_id && i.name===tool.name))
+async function check(compactTarget,expected) {
+  const cfg={mode:'first',login:'chatgpt',providers:[{...first,compactTarget},second]}
+  const calls=[]
+  const quota=new Quota()
+  quota.configure({fiveHour:5,week:2})
+  quota.update({accountId:'fixture-account',ordinaryUsageAllowed:true,rateLimits:{limitId:'codex',
+    primary:{usedPercent:96,windowDurationMins:300,resetsAt:quota.now()+600},
+    secondary:{usedPercent:15,windowDurationMins:10080,resetsAt:quota.now()+7200}}})
+  const server=createRelay({prefix,settings:()=>cfg,quota,send:req=>send(calls,req)})
+  emulateDesktop(server)
+  server.listen(0,'127.0.0.1')
+  await once(server,'listening')
+  try {
+    let thread
+    const turns=await runClient('http://127.0.0.1:'+server.address().port+prefix,2,(_,id)=>{thread=id},
+      {tool,autoCompactLimit:50000})
+    assert.deepEqual(turns.map(t=>t.status),['completed','completed'])
+    assert.deepEqual(calls.map(c=>c.url),expected.map(site=>site.baseUrl+'/responses'))
+    for(const [index,{data,meta,headers}] of calls.entries()) {
+      assert.equal(data.model,model)
+      assert.equal(data.prompt_cache_key,thread)
+      const site=expected[index]
+      assert.equal(headers.authorization,'Bearer '+site.key)
+      assert.equal(headers[state],index>=2 && index<5?site.id+'-state':undefined)
+      assert.ok(JSON.stringify(data.input).includes('user-test-1'))
+      if(index===1 || index===3) {
+        assert.equal(meta.compaction.phase,'mid_turn')
+        assert.equal(data.input.at(-1).type,'compaction_trigger')
+        const result=data.input.find(i=>i.type==='function_call_output' && i.call_id==='call_'+index)
+        assert.equal(result?.output,'progress-C91')
+        assert.ok(data.input.some(i=>i.type==='function_call' && i.call_id===result.call_id && i.name===tool.name))
+      }
+      const history=data.input.filter(i=>i.type==='compaction').map(i=>i.encrypted_content)
+      assert.deepEqual(history,index<2?[]:[index<4?'opaque-2':'opaque-4'])
     }
-    if(index>=2)assert.equal(data.input.find(i=>i.type==='compaction')?.encrypted_content,index<4?'opaque-2':'opaque-4')
-  }
-  assert.ok(JSON.stringify(calls.at(-1).data.input).includes('user-test-2'))
-  assert.equal(cfg.mode,'first')
-  console.log('Codex kept the model, tool results and cache key across two mid-turn compactions and the next turn')
-} finally {server.close();server.closeAllConnections()}
+    assert.ok(JSON.stringify(calls.at(-1).data.input).includes('user-test-2'))
+    assert.equal(cfg.mode,'first')
+    console.log('Codex kept the model, tool results and cache key across two mid-turn compactions and the next turn ('+compactTarget+')')
+  } finally {server.close();server.closeAllConnections()}
+}
+
+await check('auto',[first,second,second,second,second,second])
+await check('compact',[first,second,first,second,first,first])
