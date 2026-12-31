@@ -51,7 +51,7 @@ Download the [Windows x64 installer](https://github.com/dawn2766/codex-relay/rel
 
 Connect before you run out of quota. If Codex has disabled the Send button, Relay receives no request and cannot re-enable it.
 
-**Using [Codex IM](https://github.com/dawn2766/codex-im)?** In **Reserves and alerts** (预留与提醒), enable **让 Codex IM 使用面板所选的推理方式**, save, and select **Automatic**. Turn off **Follow Codex** to keep Relay running after you quit the desktop app. [IM setup and data sharing](docs/guide.en.md#codex-im)
+**Using [Codex IM](https://github.com/dawn2766/codex-im)?** In **Inference settings** (推理设置), enable **让 Codex IM 使用面板所选的推理方式**, save, and select **Automatic**. Turn off **Follow Codex** to keep Relay running after you quit the desktop app. [IM setup and data sharing](docs/guide.en.md#codex-im)
 
 <details>
 <summary>Example fallback endpoint</summary>
@@ -80,7 +80,7 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **Labeled models work only while Relay is connected.** Click **Exit Relay** (退出 Relay) to restore direct access. Relay saves your selections for the next time you connect. [Exit and restore direct access](docs/guide.en.md#exit-and-restore-direct-access)
 
-**HTTP streaming is the default.** Click **Connection** (连接) on the subscription card or next to an endpoint, check **Prefer WebSocket** (优先使用 WebSocket) and save. The setting applies to all models on that provider. You can test the connection there. **Latest inference** shows the actual transport. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
+**HTTP streaming is the default.** To prefer WebSocket, open **Inference settings** (推理设置) for your subscription or click the pencil next to an endpoint. Check the WebSocket option and save. All models on that provider share the preference. Expand the optional test to check compatibility. **Latest inference** shows the actual upstream protocol. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
 
 **Compaction stays on the endpoint by default.** Click its pencil icon and expand **Context compaction** (上下文压缩). Choose the standalone endpoint if the provider requires it. If the provider cannot compact, delegate and return when it can read external summaries, or continue with automatic routing when it cannot. Delegation sends the full history to another provider and may consume subscription quota or incur charges. [Compare the four options](docs/guide.en.md#long-conversations-and-compaction)
 
@@ -98,7 +98,7 @@ In this example, the five-hour quota drops from **8%** to **5%**. Relay sends th
 | Five-hour quota falls to **5%** or below, or weekly quota to **2%** or below | Tries available fallback endpoints in priority order |
 | The five-hour quota has reset, but weekly quota is still at **2%** | Stays on the API until both quotas exceed their reserves |
 
-Set each threshold under **Reserves and alerts** (预留与提醒). A value of **0** disables early switching for that window. Relay can still try a fallback if OpenAI explicitly reports that quota is exhausted.
+Set each threshold under **Inference settings** (推理设置). A value of **0** disables early switching for that window. Relay can still try a fallback if OpenAI explicitly reports that quota is exhausted.
 
 **An ordinary rate limit or network failure won't trigger a switch to a paid API.** Once a reply starts streaming, Relay keeps it with the same provider. [Full switching rules](docs/guide.en.md#automatic-switching)
 
@@ -128,7 +128,7 @@ Dot, voice, and remote connections still use OpenAI services and remain subject 
 
 Check the timestamp under **Latest inference**. A chat opened before Relay connected may still be using a direct connection. Try a new local chat once Relay is ready. If a request relies on a file or conversation ID held by the original provider, Relay cannot switch automatically. Select the provider that holds the data.
 
-If no endpoint is eligible for automatic switching, Relay stays on the subscription by default. You can choose to pause inference instead under **Reserves and alerts**. [Troubleshoot connections and quota](docs/guide.en.md#limitations-and-troubleshooting)
+If no endpoint is eligible for automatic switching, Relay stays on the subscription by default. You can choose to pause inference instead under **Inference settings**. [Troubleshoot connections and quota](docs/guide.en.md#limitations-and-troubleshooting)
 
 </details>
 

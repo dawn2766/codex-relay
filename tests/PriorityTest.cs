@@ -64,9 +64,16 @@ namespace CodexRelay {
       } while(!button.IsEnabled && timer.ElapsedMilliseconds<4000);
       Check(button.IsEnabled,"dialog action completed: "+label);
     }
-    static void CheckProbe(ConnectionDialog dialog) {
+    static void ExpandTest(Ui dialog) {
+      var toggle=Named<Button>(dialog,"展开测试");
+      Check(toggle.IsEnabled && !Find<Button>(dialog).Any(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="测试连接"),
+        "opening settings does not build or run a connection test");
+      toggle.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+    }
+    static void CheckProbe(Ui dialog) {
       InvokeAndWait(dialog,"测试连接");
-      Check(!dialog.WebSocket && Find<TextBlock>(dialog).Any(t=>t.Text.Contains("预热成功") && t.Text.Contains("42 ms")),
+      Check(!Find<WebSocketOption>(dialog).Single().Preferred &&
+        Find<TextBlock>(dialog).Any(t=>t.Text.Contains("预热成功") && t.Text.Contains("42 ms")),
         "WebSocket probe uses the selected model without changing the preference");
     }
     static void CheckModels() {
@@ -130,8 +137,9 @@ namespace CodexRelay {
         subscription.ShowModels(new[]{"gpt-other"});
         Check(subscription.Result.SequenceEqual(cfg.officialModels),"official refresh preserves the saved selection");
       } finally {subscription.Close();}
-      var connection=new ConnectionDialog(site,cfg);
+      var connection=new Editor(site,cfg);
       try {
+        ExpandTest(connection);
         var ws=Named<CheckBox>(connection,"优先使用 WebSocket");
         var field=Named<TextBox>(connection,"测试模型 ID");
         var test=Named<Button>(connection,"测试连接");
@@ -145,15 +153,36 @@ namespace CodexRelay {
         field.Text=" manual/model-v2:free ";
         InvokeAndWait(connection,"测试连接");
         Check(Find<TextBlock>(connection).Any(t=>t.Text.Contains("预热成功")) &&
-          connection.WebSocket && !site.webSocket && site.models.Single()=="saved",
+          ws.IsChecked==true && !site.webSocket && site.models.Single()=="saved",
           "a one-time model override tests the endpoint without changing the saved picker or preference");
         field.Clear();
         Check(test.IsEnabled && Find<TextBlock>(connection).Any(t=>t.Text.Contains("仅测试握手")),
           "clearing the probe model enables handshake-only testing");
+        var address=Named<TextBox>(connection,"HTTPS 根地址");
+        var key=Named<PasswordBox>(connection,"独立 API Key");
+        var variable=Named<TextBox>(connection,"环境变量名");
+        var enabled=Named<CheckBox>(connection,"启用此站点");
+        address.Text="https://changed.example.org/v1";
+        Check(!Named<Button>(connection,"新地址默认使用 HTTP").IsEnabled && !ws.IsEnabled && ws.IsChecked==false,
+          "a replacement address cannot use the saved test or preference");
+        address.Text=site.baseUrl+"/";
+        Check(Named<Button>(connection,"展开测试").IsEnabled && ws.IsEnabled && ws.IsChecked==true,
+          "restoring the saved address preserves the draft preference");
+        key.Password="different";
+        Check(!Named<Button>(connection,"保存并启用后可测试").IsEnabled,"unsaved key blocks the test");
+        key.Clear();
+        variable.Text="TEMPORARY_API_KEY";
+        Check(!Named<Button>(connection,"保存并启用后可测试").IsEnabled,"unsaved credential source blocks the test");
+        variable.Clear();
+        enabled.IsChecked=false;
+        Check(!Named<Button>(connection,"保存并启用后可测试").IsEnabled,"disabling the endpoint blocks the test immediately");
+        enabled.IsChecked=true;
+        Check(Named<Button>(connection,"展开测试").IsEnabled,"saved endpoint and credentials can be tested again");
       } finally {connection.Close();}
-      var official=new ConnectionDialog(null,cfg);
+      var official=new InferenceDialog(cfg);
       try {
-        Check(!official.WebSocket && Named<TextBox>(official,"测试模型 ID").Text=="gpt-6","subscription has its own HTTP default and model");
+        ExpandTest(official);
+        Check(!Find<WebSocketOption>(official).Single().Preferred && Named<TextBox>(official,"测试模型 ID").Text=="gpt-6","subscription has its own HTTP default and model");
         CheckProbe(official);
       } finally {official.Close();}
       site.webSocket=cfg.officialWebSocket=site.compactEndpoint=true;
@@ -164,18 +193,20 @@ namespace CodexRelay {
       var empty=restored.providers.Last();
       Check(Local.Parse<Site>(Local.Serialize(empty.Worker())).compactEndpoint,"worker receives the compaction preference");
       empty.models=new string[0];
-      var handshake=new ConnectionDialog(empty,restored);
+      var handshake=new Editor(empty,restored);
       try {
+        ExpandTest(handshake);
         InvokeAndWait(handshake,"测试连接");
-        Check(handshake.WebSocket && empty.compactEndpoint && empty.compactTarget==null &&
+        Check(Find<WebSocketOption>(handshake).Single().Preferred && empty.compactEndpoint && empty.compactTarget==null &&
           Find<TextBlock>(handshake).Any(t=>t.Text.Contains("握手成功") && t.Text.Contains("未发送预热")),
           "without a model the test confirms the handshake only");
       } finally {handshake.Close();}
       empty.disabled=true;
-      var disabled=new ConnectionDialog(empty,restored);
+      var disabled=new Editor(empty,restored);
       try {
-        Check(!Named<Button>(disabled,"测试连接").IsEnabled && !Named<TextBox>(disabled,"测试模型 ID").IsEnabled &&
-          disabled.WebSocket,"a disabled endpoint keeps its preference but cannot be probed");
+        Named<CheckBox>(disabled,"启用此站点").IsChecked=true;
+        Check(!Named<Button>(disabled,"保存并启用后可测试").IsEnabled && Find<WebSocketOption>(disabled).Single().Preferred,
+          "disabled endpoints retain their preference and cannot be tested before saving");
       } finally {disabled.Close();}
       site.excludeFromAuto=true;
       var sites=new List<Site>{site};
@@ -206,6 +237,7 @@ namespace CodexRelay {
       var cfg=Local.Load();
       var site=new Site{id="test",baseUrl="https://north.example.org/v1",models=new[]{"saved"},
         compactTarget="compact",excludeFromAuto=true};
+      site.Protect("picker-test");
       cfg.providers=new List<Site>{site};
       cfg.mode=site.id;
       cfg.officialModels=new[]{"official-model"};
@@ -231,30 +263,50 @@ namespace CodexRelay {
           }));
           button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         };
+        Check(!Find<Button>(panel).Any(b=>System.Windows.Automation.AutomationProperties.GetName(b).Contains("连接")),
+          "no separate connection buttons on the dashboard");
         Action<Ui> toggle=d=>{
-          var box=Named<CheckBox>(d,"优先使用 WebSocket");
-          box.IsChecked=!box.IsChecked;
+          var option=Find<WebSocketOption>(d).Single();
+          option.Preferred=!option.Preferred;
+          ExpandTest(d);
           Named<TextBox>(d,"测试模型 ID").Text="temporary";
         };
-        open("test 连接设置",toggle,"取消");
-        open("官方订阅连接设置",d=>{},"保存连接");
+        open("编辑 test",toggle,"取消");
+        open("编辑 test",ExpandTest,"保存站点");
+        open("推理设置",d=>{},"保存");
         Check(!changed.WaitOne(0) && !Local.Load().providers[0].webSocket,"cancel and unchanged connection do not reconfigure");
-        open("test 连接设置",toggle,"保存连接");
+        open("编辑 test",toggle,"保存站点");
         var saved=Local.Load();
         Check(changed.WaitOne(0) && saved.providers[0].webSocket && saved.officialWebSocket &&
           saved.providers[0].models.Single()=="saved" && saved.providers[0].compactTarget=="compact" &&
-          saved.providers[0].excludeFromAuto && saved.mode==site.id,"saving a connection changes only its own transport");
-        open("官方订阅连接设置",toggle,"保存连接");
+          saved.providers[0].secret==site.secret && saved.providers[0].excludeFromAuto && saved.mode==site.id,
+          "site preference leaves the credential, compaction, models and route intact");
+        open("推理设置",d=>{
+          toggle(d);
+          Local.Change(c=>c.weekReserve=17);
+        },"保存");
         saved=Local.Load();
         Check(changed.WaitOne(0) && !saved.officialWebSocket && saved.providers[0].webSocket &&
-          saved.officialModels.Single()=="official-model","official connection saves independently");
+          saved.weekReserve==17 && saved.officialModels.Single()=="official-model","official preference preserves reserve and model edits");
+        open("编辑 test",d=>{
+          toggle(d);
+          Local.Change(c=>{
+            c.providers[0].models=new[]{"kept"};
+            c.providers[0].compactTarget="auto";
+            c.providers[0].Protect("rotated");
+          });
+        },"保存站点");
+        saved=Local.Load();
+        Check(!saved.providers[0].webSocket && saved.providers[0].models.Single()=="kept" &&
+          saved.providers[0].compactTarget=="auto" && saved.providers[0].ReadKey()=="rotated",
+          "a transport edit preserves concurrent model, compaction and key changes");
         open("配置 test 的模型，已选 1 个",d=>{
           Named<TextBox>(d,"筛选列表或输入完整模型 ID").Text="extra";
           Named<Button>(d,"添加").RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-          Local.Change(c=>c.providers[0].webSocket=false);
+          Local.Change(c=>c.providers[0].webSocket=true);
         },"保存模型");
         saved=Local.Load();
-        Check(saved.providers[0].models.SequenceEqual(new[]{"extra","saved"}) && !saved.providers[0].webSocket,
+        Check(saved.providers[0].models.SequenceEqual(new[]{"extra","kept"}) && saved.providers[0].webSocket,
           "saving models cannot overwrite an intervening connection change");
       } finally {panel.Close();System.IO.File.Delete(Local.Status);}
     }
@@ -272,7 +324,12 @@ namespace CodexRelay {
     }
     static void CheckCompaction() {
       var sites=new List<Site>();
-      var add=new Editor(null,sites);
+      var cfg=new Settings{providers=sites};
+      var add=new Editor(null,cfg);
+      var preference=Named<CheckBox>(add,"优先使用 WebSocket");
+      Check(preference.IsChecked==false && !Named<Button>(add,"保存并启用后可测试").IsEnabled,
+        "a new endpoint defaults to HTTP and cannot be probed before save");
+      preference.IsChecked=true;
       Named<TextBox>(add,"站点 ID").Text="north";
       Named<TextBox>(add,"HTTPS 根地址").Text="https://north.example.org/v1";
       Named<PasswordBox>(add,"独立 API Key").Password="picker-test";
@@ -294,12 +351,12 @@ namespace CodexRelay {
           t.Text.Contains("计费") && t.Text.Contains("只有压缩") && t.TextWrapping==TextWrapping.Wrap),
         "compact-only delegation explains the return route, history sharing and billing");
       var site=SaveSite(add);
-      Check(site.compactTarget=="compact" && !site.compactEndpoint &&
+      Check(site.webSocket && site.compactTarget=="compact" && !site.compactEndpoint &&
         Local.Parse<Site>(Local.Serialize(site.Worker())).compactTarget=="compact","new site delegates only compaction");
       site.models=new[]{"saved"};
       site.excludeFromAuto=site.webSocket=true;
       sites.Add(site);
-      var edit=new Editor(site,sites);
+      var edit=new Editor(site,cfg);
       section=Named<Expander>(edit,group);
       Check(selected(section,via),"reopen compact-only choice");
       Named<RadioButton>(section,follow).IsChecked=true;
@@ -310,7 +367,7 @@ namespace CodexRelay {
       sites[0]=site;
       Check(site.compactTarget=="auto" && !site.compactEndpoint && site.webSocket && site.excludeFromAuto &&
         site.models.Single()=="saved","saving automatic continuation preserves other site options");
-      edit=new Editor(site,sites);
+      edit=new Editor(site,cfg);
       section=Named<Expander>(edit,group);
       Check(selected(section,follow),"existing automatic continuation is restored");
       var url=Named<TextBox>(edit,"HTTPS 根地址");
@@ -324,7 +381,7 @@ namespace CodexRelay {
       site=SaveSite(edit);
       sites[0]=site;
       Check(site.compactEndpoint && site.compactTarget==null,"standalone compaction clears cross-provider routing");
-      edit=new Editor(site,sites);
+      edit=new Editor(site,cfg);
       section=Named<Expander>(edit,group);
       Check(selected(section,standalone),"existing standalone setting is restored");
       Named<RadioButton>(section,native).IsChecked=true;
@@ -333,10 +390,11 @@ namespace CodexRelay {
     }
     static void CheckForms() {
       foreach(bool enabled in new[]{false,true}) {
-        var reserve=new ReserveDialog(enabled?new Settings{codexIm=true}:Local.Parse<Settings>("{}"));
+        var reserve=new InferenceDialog(enabled?new Settings{codexIm=true,officialWebSocket=true}:Local.Parse<Settings>("{}"));
         try {
           var im=Find<CheckBox>(reserve).Single(c=>System.Windows.Automation.AutomationProperties.GetName(c).Contains("Codex IM"));
-          Check(im.IsChecked==enabled,"IM routing preference in reserve dialog: "+enabled);
+          var official=Named<CheckBox>(reserve,"官方订阅优先使用 WebSocket");
+          Check(im.IsChecked==enabled && official.IsChecked==enabled,"IM and subscription preferences in inference settings: "+enabled);
           var input=Find<TextBox>(reserve).First();
           var save=Find<Button>(reserve).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="保存");
           input.Text="100";
@@ -347,13 +405,13 @@ namespace CodexRelay {
           Check(save.IsEnabled && reserve.FiveHour==0,"zero switches off one reserve window");
           var reset=Find<Button>(reserve).Single(b=>System.Windows.Automation.AutomationProperties.GetName(b)=="恢复默认");
           reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-          Check(im.IsChecked==false && reserve.FiveHour==Settings.DefaultFiveHour,"restore defaults resets reserve and disables IM fallback");
+          Check(im.IsChecked==false && official.IsChecked==false && reserve.FiveHour==Settings.DefaultFiveHour,"defaults restore reserve, HTTP and IM opt-out");
         } finally {reserve.Close();}
       }
       var site=new Site{id="North",baseUrl="https://north.example.com/v1",inline=true,imported=true};
       var sites=new List<Site>{site};
       foreach(var old in new[]{site,null}) {
-        var editor=new Editor(old,sites,old!=null);
+        var editor=new Editor(old,new Settings{providers=sites,mode=old==null?"auto":old.id});
         try {
           var root=(FrameworkElement)editor.Content;
           var size=new Size(editor.Width,330);

@@ -43,11 +43,11 @@ Click **Import from Codex** and confirm the link. After changing the variable's 
 </details>
 
 <details>
-<summary>Installer, endpoint editor, and reserve settings</summary>
+<summary>Installer, endpoint editor, and inference settings</summary>
 
 <p align="center"><img src="../assets/setup.png" width="550" alt="Reviewing individual fallback endpoints during installation"></p>
 <p align="center"><img src="../assets/direct.png" width="565" alt="Direct mode showing the default Codex provider, gateway status, and the key source for each fallback endpoint"></p>
-<p align="center"><img src="../assets/reserve.png" width="460" alt="Separate reserve thresholds for the two quota windows"></p>
+<p align="center"><img src="../assets/reserve.png" width="460" alt="Inference settings for quota reserves, notifications, subscription WebSocket and Codex IM"></p>
 <p align="center"><img src="../assets/import.png" width="490" alt="Choosing which Codex providers to link"></p>
 <p align="center"><img src="../assets/editor.png" width="490" alt="Adding a Responses API-compatible endpoint"></p>
 <p align="center"><img src="../assets/edit-site.png" width="490" alt="Editing a saved endpoint with the four context compaction options expanded"></p>
@@ -111,13 +111,16 @@ With **Follow Codex** enabled, exiting pauses Follow until you next launch Codex
 
 ### WebSocket and HTTP
 
-**Your subscription and each endpoint default to HTTP streaming.** All models on the same provider share its connection preference. Upgrades keep your existing choices. Save a new endpoint before testing it.
+**Your subscription and each endpoint default to HTTP streaming.** All models on the same provider share its WebSocket preference. Upgrades keep your choices. You can save without selecting a model or running a test.
 
-1. Click **Connection** (连接) on the ChatGPT quota card or beside the endpoint.
-2. Optionally click **Test connection** (测试连接). The test model ID defaults to the first saved model for this provider. You can enter another ID for this test or leave it blank to check only the handshake. With an ID, Relay sends a fixed warmup instruction with `generate: false`. It sends no conversation history or tool results. A provider that generates output despite the warmup flag may charge for it.
-3. Check **Prefer WebSocket** (优先使用 WebSocket) and click **Save connection** (保存连接). You can save without picking a model or running a test. Testing leaves the preference unchanged, and saving a connection leaves your model list intact. After sending a message, check the upstream protocol under **Latest inference**.
+- For your **subscription**, open **Inference settings** (推理设置), check **官方订阅优先使用 WebSocket** and save. Restoring defaults and saving also resets the subscription to HTTP.
+- For a **fallback endpoint**, add it or click the pencil next to its name. Check **Prefer WebSocket** (优先使用 WebSocket) and click **Save endpoint** (保存站点). Changing an existing address resets the transport to HTTP. You can enable WebSocket again after saving the new address.
 
-<p align="center"><img src="../assets/connection.png" width="470" alt="Connection settings for North with a WebSocket preference, optional test model and test button"></p>
+To **test the connection**, expand **展开测试**. Only **Test connection** (测试连接) sends a request. After adding an endpoint or changing its address or credentials, save and enable the endpoint first.
+
+The test model ID defaults to the first saved model for this provider. You can enter another ID for this test or leave it blank to check only the handshake. With an ID, Relay sends a fixed warmup instruction with `generate: false`. It sends no conversation history or tool results. A provider that generates output despite the warmup flag may charge for it. Testing leaves the preference and model list unchanged. After sending a message, check the upstream protocol under **Latest inference**.
+
+<p align="center"><img src="../assets/connection.png" width="500" alt="Optional WebSocket test expanded while editing the North endpoint"></p>
 
 A successful handshake confirms the connection. A successful warmup also shows that the selected model accepts the tested Responses message. The handshake time cannot predict time to first token, long-running task reliability, or compatibility with other models. If the handshake is rejected, keep HTTP. For authentication errors or unavailable models, check your sign-in, endpoint key and model permissions.
 
@@ -203,7 +206,7 @@ By default, **Automatic** switches to a third-party API when **5% of five-hour q
 | 100% | **2%** | Five-hour quota has reset but weekly quota is still low; continues using the API |
 | 76% | 100% | Both windows have recovered; returns to the subscription |
 
-To use more of your subscription quota before switching, open **Reserves and alerts** (预留与提醒). Each threshold can be set to **0–99%**. Setting a window to **0** disables early switching for that window. Even with both thresholds at zero, Relay still tries a fallback API if OpenAI explicitly reports that quota is exhausted. **An ordinary rate limit or network failure does not trigger a switch from the subscription to a paid API.**
+To use more of your subscription quota before switching, open **Inference settings** (推理设置). Each threshold can be set to **0–99%**. Setting a window to **0** disables early switching for that window. Even with both thresholds at zero, Relay still tries a fallback API if OpenAI explicitly reports that quota is exhausted. **An ordinary rate limit or network failure does not trigger a switch from the subscription to a paid API.**
 
 <details>
 <summary>What if a quota reading is stale, a reply has started, or no fallback endpoint is eligible?</summary>
@@ -211,8 +214,8 @@ To use more of your subscription quota before switching, open **Reserves and ale
 - **Stale reading.** With a reserve enabled, Automatic mode waits up to 10 seconds for a quota refresh if there is an eligible endpoint or you chose to pause when none is available. Relay routes the request as soon as it confirms the quota. If the reading still cannot be confirmed, the panel shows **Waiting for quota confirmation** (等待确认额度). The request stays on your machine, and Codex decides whether to retry.
 - **Reply already underway.** Relay reads quota from official response headers and streaming events. It switches the current request to a fallback endpoint only after an explicit quota rejection with no sign of output or billing. Once output starts, Relay never initiates failover or replay. If Codex retries a dropped connection, current quota and endpoint settings apply to the new request.
 - **Model-specific limits.** When the official service identifies a separate limit for a model, a rejection affects only that model even if the response omits usage percentages. Account-wide limits still apply to all models.
-- **No eligible endpoint.** When every endpoint is manual-only, disabled, or missing a key, Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Reserves and alerts**.
-- **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Reserves and alerts** without affecting automatic switching.
+- **No eligible endpoint.** When every endpoint is manual-only, disabled, or missing a key, Relay keeps using the subscription by default. To protect your remaining quota, choose to pause inference under **Inference settings**.
+- **Quota notifications.** When a reserve threshold is reached, Relay sends a Windows notification. Click it to open the panel. You can disable just these notifications in **Inference settings** without affecting automatic switching.
 - **Background checks.** Relay checks less often in pinned and official-only modes and after a minute of inactivity in Automatic mode. After 10 minutes without inference requests, background checks pause. You can still open the panel to check your quota.
 
 </details>
@@ -223,7 +226,7 @@ To use more of your subscription quota before switching, open **Reserves and ale
 
 [Codex IM](https://github.com/dawn2766/codex-im) runs a separate local Codex process for QQ and WeChat. **IM routing is off by default on new installations and upgrades from older versions.** While off, IM requests that reach Relay stay on the official service.
 
-1. Open **Reserves and alerts** (预留与提醒), check **让 Codex IM 使用面板所选的推理方式**, and save. The panel will show **含 Codex IM**.
+1. Open **Inference settings** (推理设置), check **让 Codex IM 使用面板所选的推理方式**, and save. The panel will show **含 Codex IM**.
 2. Select **Automatic**. IM shares the desktop app’s reserves, endpoint order, and mode. **Official only** and pinned endpoints also apply to both. Providers can receive full IM history, attachment contents, and tool results and charge their own rates.
 3. To keep switching after quitting the desktop app, turn off **Follow Codex**. Leave Relay and the Codex IM listener running and keep the PC awake and online.
 4. In a private QQ or WeChat chat, select the local engine with `/engine codex`, send a normal message, and check the time and destination under **Latest inference**. A session loaded before setup can retain its previous URL. In that case, restart the account’s listener after its current work finishes.
@@ -348,7 +351,7 @@ Check **Latest inference** at the bottom of the Relay panel. If the timestamp ha
 
 If you changed the default provider, you can branch a conversation from history under the target provider and continue with the earlier context. See [how Codex starts or resumes a thread](https://learn.chatgpt.com/docs/app-server#start-or-resume-a-thread).
 
-**Why can quota run out even with a reserve?** The threshold determines where the *next* inference request goes. Requests already in flight, concurrent tasks, older conversations not using Relay, and delayed quota readings can all take usage past the reserve. With no usable fallback key, Relay keeps using OpenAI by default. To pause instead, choose that option under **Reserves and alerts**. If Codex has already disabled sending, no request reaches Relay and it cannot re-enable the composer.
+**Why can quota run out even with a reserve?** The threshold determines where the *next* inference request goes. Requests already in flight, concurrent tasks, older conversations not using Relay, and delayed quota readings can all take usage past the reserve. With no usable fallback key, Relay keeps using OpenAI by default. To pause instead, choose that option under **Inference settings**. If Codex has already disabled sending, no request reaches Relay and it cannot re-enable the composer.
 
 </details>
 

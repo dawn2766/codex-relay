@@ -5,9 +5,9 @@ using System.Windows;
 using System.Windows.Controls;
 
 namespace CodexRelay {
-  class ReserveDialog : Ui {
+  class InferenceDialog : Ui {
     public int FiveHour,Week;
-    public bool Strict,Alerts,CodexIm;
+    public bool Strict,Alerts,CodexIm,OfficialWebSocket;
     static Border Amount(TextBox input,string label,string color) {
       var stack=new StackPanel();
       stack.Children.Add(Row(new Border{Width=7,Height=7,CornerRadius=new CornerRadius(4),Background=B(color)},
@@ -27,7 +27,7 @@ namespace CodexRelay {
       input.BorderBrush=B(valid?"#CED8E3":Red);
       return valid;
     }
-    public ReserveDialog(Settings config):base("预留与提醒",510,true) {
+    public InferenceDialog(Settings config):base("推理设置",510,true) {
       Body.Children.Add(Paragraph("「自动选择」下，任一额度降至预留值，下次推理就尝试付费站点。两项均高于预留值后切回官方。"));
       var five=Field(new TextBox{Text=config.fiveHourReserve.ToString()});
       var week=Field(new TextBox{Text=config.weekReserve.ToString()});
@@ -44,6 +44,9 @@ namespace CodexRelay {
       options.Children.Add(Gap(Separator(),0,12,0,12));
       options.Children.Add(strict);
       options.Children.Add(Gap(Paragraph("自动切换会跳过「仅手动」站点。未勾选时继续使用订阅。"),24,4));
+      var socket=new WebSocketOption(config);
+      options.Children.Add(Gap(Separator(),0,12,0,8));
+      options.Children.Add(socket);
       var im=Check("让 Codex IM 使用面板所选的推理方式",config.codexIm);
       im.ToolTip="仅适用于本机 Codex 引擎。";
       options.Children.Add(Gap(Separator(),0,12,0,12));
@@ -56,6 +59,7 @@ namespace CodexRelay {
         Strict=strict.IsChecked==true;
         Alerts=alerts.IsChecked==true;
         CodexIm=im.IsChecked==true;
+        OfficialWebSocket=socket.Preferred;
         DialogResult=true;
       },Teal,White);
       // Validate the entire paste. A two-character limit would turn 100 into 10.
@@ -70,7 +74,7 @@ namespace CodexRelay {
       validate();
       FormActions(save,Btn("恢复默认",()=>{
         five.Text=Settings.DefaultFiveHour.ToString();week.Text=Settings.DefaultWeek.ToString();
-        strict.IsChecked=false;alerts.IsChecked=true;im.IsChecked=false;
+        strict.IsChecked=false;alerts.IsChecked=true;im.IsChecked=false;socket.Preferred=false;
       },"Transparent",Gray,"refresh"));
     }
   }
@@ -183,6 +187,8 @@ namespace CodexRelay {
           "固定本站或指定本站模型时，压缩和续聊都由本站处理。");
         if(current==delegateCompact || current==continueAuto)
           note.Text+="\nRelay 按预留设置将完整历史发给官方或其他备用站点。\n官方消耗订阅额度，备用站点单独计费。";
+        if(current==continueAuto)note.Text+="\n此方式使用 HTTP，以便检查请求中是否有摘要。";
+        else if(current!=native)note.Text+="\n压缩使用 HTTP，普通对话仍可使用 WebSocket。";
       };
       options.AddHandler(RadioButton.CheckedEvent,new RoutedEventHandler((s,e)=>update()));
       if(old!=null)address.TextChanged+=(s,e)=>update();
@@ -207,6 +213,7 @@ namespace CodexRelay {
       if(token!="" && variable!="")return "环境变量和 API Key 只填一项。";
       string previous=String.IsNullOrEmpty(original.secret)?original.envKey??"":"";
       if(site.baseUrl==original.baseUrl && variable==previous && token=="") {
+        site.envKey=original.envKey;
         site.inline=original.inline;
         site.imported=original.imported;
         if(!site.imported && variable=="")site.secret=original.secret;
@@ -221,7 +228,7 @@ namespace CodexRelay {
       }
       return !site.inline && String.IsNullOrEmpty(site.secret) && variable==""?"请填写环境变量名或独立 API Key。":null;
     }
-    public Editor(Site old,List<Site> others,bool pinned=false):base(old==null?"添加备用站点":"编辑备用站点",550,true) {
+    public Editor(Site old,Settings cfg):base(old==null?"添加备用站点":"编辑备用站点",550,true) {
       bool add=old==null;
       var original=old??new Site();
       var id=Field(new TextBox{Text=original.id??"",IsReadOnly=!add});
@@ -246,16 +253,33 @@ namespace CodexRelay {
       Body.Children.Add(Gap(Row(enabled,Gap(exclude,28)),0,15));
       Body.Children.Add(Gap(Paragraph("不参与自动选择时，仍可固定此站点或在 Codex 选择该站模型。"),24,5));
       Body.Children.Add(Gap(Paragraph("请核对地址。该站单独计费，可能收到完整对话、代码和工具结果。"),24,4));
-      if(add)Body.Children.Add(Gap(Paragraph("保存后可在「连接」中测试 WebSocket，在「模型」中选择模型。"),24,4));
-      if(pinned)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
-      Body.Children.Add(Gap(Box(Compaction(old,url),White,12,12),0,14));
+      if(!add && cfg.mode==old.id)Body.Children.Add(Gap(Paragraph("当前固定使用此站点。停用或移除后将切换到「仅官方」。",Red),24,5));
+      var socket=new WebSocketOption(cfg,original);
+      var advanced=new StackPanel();
+      advanced.Children.Add(socket);
+      advanced.Children.Add(Gap(Separator(),0,9,0,11));
+      advanced.Children.Add(Compaction(old,url));
+      Body.Children.Add(Gap(Box(advanced,White,14,12),0,14));
+      if(!add) {
+        string initialVariable=env.Text;
+        Action checkProbe=()=>{
+          using(var password=key.SecurePassword)
+            socket.SetDraft(url.Text.Trim().TrimEnd('/')!=old.baseUrl,
+              enabled.IsChecked!=true || env.Text.Trim()!=initialVariable || password.Length!=0);
+        };
+        url.TextChanged+=(s,e)=>checkProbe();
+        env.TextChanged+=(s,e)=>checkProbe();
+        key.PasswordChanged+=(s,e)=>checkProbe();
+        enabled.Checked+=(s,e)=>checkProbe();
+        enabled.Unchecked+=(s,e)=>checkProbe();
+      }
       var save=Btn("保存站点",()=>{
         string name=id.Text.Trim(),endpoint=url.Text.Trim().TrimEnd('/'),variable=env.Text.Trim(),token=key.Password.Trim();
         if(!Site.ValidId(name)) {
           Warn("站点 ID 限 1–32 位英文字母、数字、下划线或短横线。请避开 auto、official、local、openai 和 chatgpt。");
           id.Focus();return;
         }
-        if(others.Any(p=>p!=old && String.Equals(p.id,name,StringComparison.OrdinalIgnoreCase))) {
+        if(add && cfg.providers.Any(p=>String.Equals(p.id,name,StringComparison.OrdinalIgnoreCase))) {
           Warn("站点 ID 已存在，请换一个名称。");id.Focus();return;
         }
         if(!Site.ValidEndpoint(endpoint)) {
@@ -266,7 +290,7 @@ namespace CodexRelay {
         if(error!=null){Warn(error);if(variable!="")env.Focus();else key.Focus();return;}
         if(add || site.baseUrl==original.baseUrl) {
           site.models=original.models;
-          site.webSocket=original.webSocket;
+          site.webSocket=socket.Preferred;
           site.compactEndpoint=standalone.IsChecked==true;
           site.compactTarget=continueAuto.IsChecked==true?"auto":delegateCompact.IsChecked==true?"compact":null;
         }

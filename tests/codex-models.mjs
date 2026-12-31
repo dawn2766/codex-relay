@@ -5,7 +5,7 @@ import {spawn} from 'node:child_process'
 import {once} from 'node:events'
 import {createInterface} from 'node:readline'
 import {Readable} from 'node:stream'
-import {copyFileSync,existsSync,mkdtempSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
+import {copyFileSync,existsSync,mkdtempSync,readFileSync,writeFileSync,realpathSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {basename,dirname,join} from 'node:path'
 import {fixtureEnv} from './codex-client.mjs'
@@ -204,8 +204,15 @@ try {
       if(id===2) {
         const before=listings.length
         assert.deepEqual(await refreshFromOtherClient(),list.map(m=>m.id))
-        assert.ok(listings.length>before)
-        if(!ws)assert.deepEqual([...new Set(listings)],['Codex Desktop','other-client'])
+        // In a shared home, model/list can read the fresh catalog before startup prefetch.
+        if(ws && listings.length===before) {
+          const cache=JSON.parse(readFileSync(join(dir,'models_cache.json'),'utf8'))
+          assert.ok(cache.etag)
+          assert.deepEqual(cache.models.map(m=>m.slug),list.map(m=>m.id))
+        } else if(!ws) {
+          assert.ok(listings.length>before)
+          assert.deepEqual([...new Set(listings)],['Codex Desktop','other-client'])
+        }
         rpc('model/list',5,{})
         continue
       }

@@ -47,6 +47,10 @@ namespace CodexRelay {
       using(var output=File.Create("assets/"+name+".png"))encoder.Save(output);
       window.Close();
     }
+    static T EditorOption<T>(Editor editor) where T:FrameworkElement {
+      return editor.Body.Children.OfType<Border>().Select(b=>b.Child).OfType<StackPanel>()
+        .SelectMany(group=>group.Children.OfType<T>()).Single();
+    }
     static void FillExample(DependencyObject panel) {
       foreach(var item in LogicalTreeHelper.GetChildren(panel)) {
         var child=item as DependencyObject;
@@ -84,7 +88,10 @@ namespace CodexRelay {
       var models=new SiteModels(cfg.providers[0],cfg);
       models.ShowModels(new[]{"gpt-6.3-astra","vendor/code-large","gpt-6.2-astra","gpt-6.2-sol","vendor/code-fast","vendor/code-mini"});
       Render(models,"models");
-      Render(new ConnectionDialog(cfg.providers[0],cfg),"connection");
+      var connection=new Editor(cfg.providers[0],cfg);
+      var row=(Grid)EditorOption<WebSocketOption>(connection).Children[0];
+      row.Children.OfType<Button>().Single().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+      Render(connection,"connection");
       var catalog=new Discovery{sites=cfg.providers.GetRange(0,2),omitted=1,official=true};
       var direct=new Dashboard(false);
       var stored=new Site{id="Orbit",baseUrl="https://orbit.example.com/v1",excludeFromAuto=true};
@@ -95,15 +102,15 @@ namespace CodexRelay {
       Render(direct,"direct");
       catalog.sites[1].excludeFromAuto=false;
       Render(new ImportDialog(catalog,new List<Site>()),"import");
-      Render(new Editor(null,cfg.providers),"editor");
-      var example=new Editor(null,new List<Site>());
+      Render(new Editor(null,cfg),"editor");
+      var example=new Editor(null,cfg);
       FillExample(example.Body);
       Render(example,"endpoint");
       stored.compactTarget="compact";
-      var edit=new Editor(stored,cfg.providers);
-      edit.Body.Children.OfType<Border>().Select(b=>b.Child).OfType<Expander>().Single().IsExpanded=true;
+      var edit=new Editor(stored,cfg);
+      EditorOption<Expander>(edit).IsExpanded=true;
       Render(edit,"edit-site");
-      Render(new ReserveDialog(cfg),"reserve");
+      Render(new InferenceDialog(cfg),"reserve");
       var version=new Version(Local.Version);
       Render(new UpdateDialog(cfg,new Release{
         tag_name="v"+version.ToString(2)+"."+(version.Build+1),

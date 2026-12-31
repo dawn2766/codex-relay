@@ -94,7 +94,7 @@ namespace CodexRelay {
       empty.IsHitTestVisible=false;
       results.Children.Add(empty);
       Body.Children.Add(Box(results,White,5,12));
-      if(!official)Body.Children.Add(Gap(Paragraph("要更改上下文压缩方式，请点击站点右侧的铅笔。"),1,8));
+      if(!official)Body.Children.Add(Gap(Paragraph("点击站点右侧的铅笔，可设置 WebSocket 和上下文压缩。"),1,8));
       Body.Children.Add(Gap(Paragraph("保存后，Codex 下次刷新列表时会显示所选模型。"),1,10));
       selectedOnly.Click+=(s,e)=>Filter();
       FormActions(Btn("保存模型",()=>DialogResult=true,Teal,White),selectedOnly);

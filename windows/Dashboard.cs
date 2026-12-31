@@ -23,7 +23,7 @@ namespace CodexRelay {
     readonly UniformGrid routes=new UniformGrid{Columns=3};
     readonly TextBlock updated=Txt("",12,"#C2D5DF"),status=Txt("",12,Teal,true),recent=Txt("",12,Gray);
     readonly TextBlock count=Txt("",12,Gray,true);
-    readonly Button follow,enable,quit,close,pin,refresh,officialConnection;
+    readonly Button follow,enable,quit,close,pin,refresh;
     readonly TextBlock refreshLabel=Txt("刷新",13,"#B5F8E9",true);
     readonly RotateTransform spin=new RotateTransform();
     readonly Viewbox success=Symbol("check",Signal,15);
@@ -159,9 +159,7 @@ namespace CodexRelay {
       var models=Btn("官方模型",()=>EditModels(null),"#1657E5C1");
       models.Content=Row(Symbol("models","#B5F8E9",16),Gap(officialLabel,5));
       models.ToolTip="选择在 Codex 中显示的官方模型";
-      officialConnection=Btn("连接",()=>EditConnection(null),"#1657E5C1","#B5F8E9","pulse");
-      System.Windows.Automation.AutomationProperties.SetName(officialConnection,"官方订阅连接设置");
-      foreach(var button in new[]{refresh,officialConnection,models}) {
+      foreach(var button in new[]{refresh,models}) {
         button.Height=30;
         button.BorderBrush=B("#4557E5C1");button.BorderThickness=new Thickness(1);
         button.Padding=button==refresh?new Thickness(0):new Thickness(8,0,8,0);
@@ -169,7 +167,7 @@ namespace CodexRelay {
       var heading=Row(Symbol("pulse",Signal,20),Gap(Txt("ChatGPT 订阅额度",15,White,true),8));
       var details=new DockPanel();
       details.Children.Add(Gap(heading,0,0,10));
-      var buttons=Row(Gap(refresh,10),Gap(officialConnection,8),Gap(models,8));
+      var buttons=Row(Gap(refresh,10),Gap(models,8));
       DockPanel.SetDock(buttons,Dock.Right);
       details.Children.Add(buttons);
       var timing=Pair(updated,Gap(success,4));
@@ -195,7 +193,8 @@ namespace CodexRelay {
       routes.Children.Add(pin);
       SetupPicker();
       routing.Children.Add(Gap(Box(routes,"#EFF3F7",4,11,"#EFF3F7"),0,12));
-      var reserve=Btn("预留与提醒",ChangeReserve,"Transparent",Teal,"gear");
+      var reserve=Btn("推理设置",ChangeInference,"Transparent",Teal,"gear");
+      reserve.ToolTip="预留额度、通知、官方 WebSocket 和 Codex IM";
       reserve.Padding=new Thickness(6,0,6,0);
       routing.Children.Add(Gap(Pair(reserveSummary,reserve),2,7));
       routing.Children.Add(Gap(modelNote,2,0,0,4));
@@ -424,7 +423,6 @@ namespace CodexRelay {
     void RenderRouting(Pause[] paused) {
       var q=state.quota;
       bool custom=cfg.HasModels();
-      officialConnection.ToolTip=ConnectionHint(cfg.officialWebSocket);
       officialLabel.Text=cfg.officialModels.Length==0?"官方模型":"官方模型 · "+cfg.officialModels.Length;
       routingTitle.Text=custom?"普通模型的推理方式":"推理方式";
       modelNote.Visibility=custom?Visibility.Visible:Visibility.Collapsed;
@@ -534,18 +532,14 @@ namespace CodexRelay {
         badge.ToolTip=pause!=null?"当前模型或接口暂时不可用。若所有候选站点均在冷却，将按优先级重试。":
           source=="关联已变"?"地址或密钥来源已变化，请从 Codex 重新导入。":p.inline?"由 Codex 用户配置提供":p.envKey;
         var edit=IconButton("edit","编辑 "+p.id,()=>Edit(p));
-        edit.ToolTip="编辑站点和上下文压缩设置";
+        edit.ToolTip="编辑站点、WebSocket 和上下文压缩设置";
         var models=Btn(p.models.Length==0?"模型":"模型 · "+p.models.Length,()=>EditModels(p),
           "Transparent",p.models.Length>0 && ok?Teal:Gray,"models");
         models.Width=88;
         models.Padding=new Thickness(0);
         models.ToolTip="选择在 Codex 中显示的站点模型";
-        var connection=Btn("连接",()=>EditConnection(p),"Transparent",p.webSocket && ok?Teal:Gray,"pulse");
-        connection.Padding=new Thickness(6,0,6,0);
-        connection.ToolTip=ConnectionHint(p.webSocket);
-        System.Windows.Automation.AutomationProperties.SetName(connection,p.id+" 连接设置");
         System.Windows.Automation.AutomationProperties.SetName(models,"配置 "+p.id+" 的模型，已选 "+p.models.Length+" 个");
-        var actions=Row(Gap(badge,0,0,4),connection,models,edit);
+        var actions=Row(Gap(badge,0,0,4),models,edit);
         if(p.excludeFromAuto && !p.disabled) {
           var manual=Pill("仅手动","#365DAB","#E7EEFC");
           manual.ToolTip="不参与自动选择。可固定此站点或选择该站模型。";
@@ -665,15 +659,21 @@ namespace CodexRelay {
       } else Save(c=>c.alwaysOn=!c.alwaysOn);
     }
     static string ShowReserve(int value){return value==0?"关闭":value+"%";}
-    void ChangeReserve() {
-      var dialog=new ReserveDialog(cfg);
+    void ChangeInference() {
+      var before=cfg;
+      var dialog=new InferenceDialog(before);
       Modal(this,dialog);
       if(dialog.DialogResult!=true)return;
-      if(dialog.FiveHour==cfg.fiveHourReserve && dialog.Week==cfg.weekReserve &&
-        dialog.Strict==cfg.strictReserve && dialog.Alerts==cfg.quotaAlerts && dialog.CodexIm==cfg.codexIm)return;
+      bool transport=dialog.OfficialWebSocket!=before.officialWebSocket;
+      if(!transport && dialog.FiveHour==before.fiveHourReserve && dialog.Week==before.weekReserve &&
+        dialog.Strict==before.strictReserve && dialog.Alerts==before.quotaAlerts && dialog.CodexIm==before.codexIm)return;
       Save(c=>{
-        c.fiveHourReserve=dialog.FiveHour;c.weekReserve=dialog.Week;
-        c.strictReserve=dialog.Strict;c.quotaAlerts=dialog.Alerts;c.codexIm=dialog.CodexIm;
+        if(transport)c.officialWebSocket=dialog.OfficialWebSocket;
+        if(dialog.FiveHour!=before.fiveHourReserve)c.fiveHourReserve=dialog.FiveHour;
+        if(dialog.Week!=before.weekReserve)c.weekReserve=dialog.Week;
+        if(dialog.Strict!=before.strictReserve)c.strictReserve=dialog.Strict;
+        if(dialog.Alerts!=before.quotaAlerts)c.quotaAlerts=dialog.Alerts;
+        if(dialog.CodexIm!=before.codexIm)c.codexIm=dialog.CodexIm;
       });
     }
     // This single writer serializes clicks. While a save is pending, replace
@@ -764,19 +764,6 @@ namespace CodexRelay {
       var ids=cfg.providers.Select(p=>p.id).ToArray();
       Save(c=>PriorityList.Reorder(c.providers,ids,from,to));
     }
-    static string ConnectionHint(bool enabled) {
-      return "连接设置与测试 · "+(enabled?"优先使用 WebSocket":"使用 HTTP");
-    }
-    void EditConnection(Site site) {
-      bool before=site==null?cfg.officialWebSocket:site.webSocket;
-      var dialog=new ConnectionDialog(site,cfg);
-      Modal(this,dialog);
-      if(dialog.DialogResult!=true || dialog.WebSocket==before)return;
-      Save(c=>{
-        if(site==null)c.officialWebSocket=dialog.WebSocket;
-        else c.providers.Single(site.Matches).webSocket=dialog.WebSocket;
-      });
-    }
     void EditModels(Site site) {
       var before=site==null?cfg.officialModels:site.models;
       var dialog=new SiteModels(site,cfg);
@@ -790,14 +777,33 @@ namespace CodexRelay {
       });
     }
     void Edit(Site site) {
-      var editor=new Editor(site,cfg.providers,site!=null && site.id==cfg.mode);
+      var editor=new Editor(site,cfg);
       Modal(this,editor);
       if(editor.DialogResult!=true)return;
+      var edited=editor.Result;
+      if(site!=null && edited!=null && Local.Serialize(site)==Local.Serialize(edited))return;
       Save(c=>{
-        int i=site==null?-1:c.providers.FindIndex(x=>x.id==site.id);
-        if(i>=0 && editor.Result==null)c.providers.RemoveAt(i);
-        else if(i>=0)c.providers[i]=editor.Result;
-        else if(editor.Result!=null)c.providers.Add(editor.Result);
+        if(site==null){c.providers.Add(edited);return;}
+        int index=c.providers.FindIndex(site.Matches);
+        if(index<0)throw new InvalidOperationException("站点已变更。");
+        if(edited==null){c.providers.RemoveAt(index);return;}
+        if(edited.baseUrl==site.baseUrl) {
+          // Keep changes from another window when this form only toggled WebSocket.
+          var current=c.providers[index];
+          edited.models=current.models;
+          if(edited.webSocket==site.webSocket)edited.webSocket=current.webSocket;
+          if(edited.Matches(site) && edited.secret==site.secret) {
+            edited.secret=current.secret;
+            edited.imported=current.imported;
+          }
+          if(edited.disabled==site.disabled)edited.disabled=current.disabled;
+          if(edited.excludeFromAuto==site.excludeFromAuto)edited.excludeFromAuto=current.excludeFromAuto;
+          if(edited.compactEndpoint==site.compactEndpoint && edited.compactTarget==site.compactTarget) {
+            edited.compactEndpoint=current.compactEndpoint;
+            edited.compactTarget=current.compactTarget;
+          }
+        }
+        c.providers[index]=edited;
       });
     }
     async void Import() {
