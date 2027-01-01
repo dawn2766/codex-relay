@@ -82,7 +82,7 @@ Switching models leaves the panel settings and other conversations unchanged. [S
 
 **HTTP streaming is the default.** To prefer WebSocket, open **Inference settings** (推理设置) for your subscription or click the pencil next to an endpoint. Check the WebSocket option and save. All models on that provider share the preference. Expand the optional test to check compatibility. **Latest inference** shows the actual upstream protocol. [Test results and fallback rules](docs/guide.en.md#websocket-and-http)
 
-**Compaction stays on the endpoint by default.** Click its pencil icon and expand **Context compaction** (上下文压缩). Choose the standalone endpoint if the provider requires it. If the provider cannot compact, delegate and return when it can read external summaries, or continue with automatic routing when it cannot. Delegation sends the full history to another provider and may consume subscription quota or incur charges. [Compare the four options](docs/guide.en.md#long-conversations-and-compaction)
+**Compaction stays on the endpoint by default.** Click its pencil and expand **上下文压缩**. If the endpoint cannot compact but can read external summaries, choose **仅委托压缩**. If it cannot read them either, choose **委托压缩和续聊**. Delegation sends the full history to another provider and may use subscription quota or incur charges. [Compare the four options](docs/guide.en.md#long-conversations-and-compaction)
 
 ## Automatic switching
 

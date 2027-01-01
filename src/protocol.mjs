@@ -29,20 +29,19 @@ export async function decode(bytes, encoding, limit = MAX_BODY) {
   return codec.decode(bytes, {maxOutputLength:limit})
 }
 
-// Only the one-response WebSocket adapter needs decoded SSE. Normal HTTP
-// forwards the original wire bytes, including content encoding.
+// Decode only inside the WebSocket adapter. A consumer that stops on the
+// terminal frame closes the decoder and its upstream through the pipeline.
+export function decodedStream(stream,encoding) {
+  if(!encoding || encoding==='identity')return stream
+  const decoder=codecs.get(encoding)?.stream()
+  if(!decoder)throw new Error('unknown_encoding')
+  pipeline(stream,decoder).catch(err=>decoder.destroy(err))
+  return decoder
+}
+
 export async function* responseEvents(stream,encoding) {
-  if(encoding && encoding!=='identity') {
-    const decoder=codecs.get(encoding)?.stream()
-    if(!decoder)throw new Error('unknown_encoding')
-    // An early terminal frame also closes the upstream iterator.
-    const done=pipeline(stream,decoder).catch(err=>decoder.destroy(err))
-    try {yield* responseEvents(decoder)}
-    finally {decoder.destroy();await done}
-    return
-  }
   let parts=[],size=0,lines=[]
-  for await(const chunk of stream) {
+  for await(const chunk of decodedStream(stream,encoding)) {
     for(let start=0;start<chunk.length;) {
       const end=chunk.indexOf(10,start)
       const part=chunk.subarray(start,end<0?chunk.length:end)

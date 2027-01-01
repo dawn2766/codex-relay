@@ -333,23 +333,34 @@ namespace CodexRelay {
       Named<TextBox>(add,"站点 ID").Text="north";
       Named<TextBox>(add,"HTTPS 根地址").Text="https://north.example.org/v1";
       Named<PasswordBox>(add,"独立 API Key").Password="picker-test";
-      const string group="上下文压缩",native="本站压缩（默认）",standalone="本站独立压缩接口",
-        via="委托压缩，回本站续聊",follow="委托压缩，后续自动选择";
+      const string group="上下文压缩",native="本站压缩（默认）",standalone="本站独立接口",
+        via="仅委托压缩",follow="委托压缩和续聊";
       Func<Expander,string,bool> selected=(area,label)=>
         Find<RadioButton>(area).Single(b=>b.IsChecked==true)==Named<RadioButton>(area,label) &&
         System.Windows.Automation.AutomationProperties.GetHelpText(area)==label;
+      Func<Expander,TextBlock> notice=area=>Find<TextBlock>(area).Single(t=>t.Text.Contains("完整历史"));
       var section=Named<Expander>(add,group);
+      var summary=Find<TextBlock>((DependencyObject)section.Header).Single(t=>t.Text==native);
       Check(!section.IsExpanded && selected(section,native) && Find<RadioButton>(section).Count()==4,
         "compaction starts with the native default and four mutually exclusive choices");
+      Check(summary.Visibility==Visibility.Visible && notice(section).Visibility==Visibility.Collapsed,
+        "a collapsed native setting shows the current choice without a delegation warning");
       section.IsExpanded=true;
+      Check(summary.Visibility==Visibility.Collapsed && Find<RadioButton>(section).All(b=>b.ToolTip!=null &&
+        !String.IsNullOrEmpty(System.Windows.Automation.AutomationProperties.GetHelpText(b))),
+        "expanded choices avoid a duplicate title and include accessible help");
       Named<RadioButton>(section,standalone).IsChecked=true;
       Check(selected(section,standalone) && Find<TextBlock>(section).Any(t=>t.Text.Contains("/responses/compact")) &&
-        !Find<TextBlock>(section).Any(t=>t.Text.Contains("完整历史")),
+        notice(section).Visibility==Visibility.Collapsed,
         "standalone compaction identifies the endpoint and keeps history on site");
       Named<RadioButton>(section,via).IsChecked=true;
-      Check(selected(section,via) && Find<TextBlock>(section).Any(t=>t.Text.Contains("完整历史") && t.Text.Contains("预留") &&
-          t.Text.Contains("计费") && t.Text.Contains("只有压缩") && t.TextWrapping==TextWrapping.Wrap),
+      var warning=notice(section);
+      Check(selected(section,via) && warning.Visibility==Visibility.Visible && warning.Text.Contains("计费") &&
+        warning.TextWrapping==TextWrapping.Wrap && warning.ToolTip.ToString().Contains("预留") &&
+        Find<TextBlock>(Named<RadioButton>(section,via)).Any(t=>t.Text.Contains("回本站续聊")),
         "compact-only delegation explains the return route, history sharing and billing");
+      section.IsExpanded=false;
+      Check(summary.Visibility==Visibility.Visible && summary.Text==via,"collapsing shows the pending compaction choice");
       var site=SaveSite(add);
       Check(site.webSocket && site.compactTarget=="compact" && !site.compactEndpoint &&
         Local.Parse<Site>(Local.Serialize(site.Worker())).compactTarget=="compact","new site delegates only compaction");
@@ -359,9 +370,10 @@ namespace CodexRelay {
       var edit=new Editor(site,cfg);
       section=Named<Expander>(edit,group);
       Check(selected(section,via),"reopen compact-only choice");
+      section.IsExpanded=true;
       Named<RadioButton>(section,follow).IsChecked=true;
-      Check(selected(section,follow) && site.compactTarget=="compact" &&
-        Find<TextBlock>(section).Any(t=>t.Text.Contains("带摘要的后续请求") && t.Text.Contains("计费")),
+      Check(selected(section,follow) && site.compactTarget=="compact" && notice(section).Visibility==Visibility.Visible &&
+        Find<TextBlock>(Named<RadioButton>(section,follow)).Any(t=>t.Text.Contains("带摘要") && t.Text.Contains("HTTP")),
         "automatic continuation explains subsequent routing before save");
       site=SaveSite(edit);
       sites[0]=site;
@@ -377,7 +389,9 @@ namespace CodexRelay {
         "editing a replacement address disallows inheriting delegation");
       url.Text=site.baseUrl;
       Check(section.IsEnabled && selected(section,follow),"restoring the same address restores its option");
+      section.IsExpanded=true;
       Named<RadioButton>(section,standalone).IsChecked=true;
+      Check(notice(section).Visibility==Visibility.Collapsed,"returning to on-site compaction clears the delegation warning");
       site=SaveSite(edit);
       sites[0]=site;
       Check(site.compactEndpoint && site.compactTarget==null,"standalone compaction clears cross-provider routing");

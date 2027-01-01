@@ -40,7 +40,7 @@ async function fixture(t,respond) {
     if(body)ws.send(JSON.stringify(body))
     return {ws,events,closed}
   }
-  return {relay,requests,submit}
+  return {relay,requests,submit,cfg,quota}
 }
 
 test('a real turn on a speculative handshake uses HTTP metadata and only its own site state',{timeout:5000},async t=>{
@@ -69,6 +69,77 @@ test('a real turn on a speculative handshake uses HTTP metadata and only its own
   const anonymous=await f.submit(user,JSON.stringify({model}))
   assert.equal(await anonymous.closed,1000)
   assert.equal(f.requests.at(-1).headers[state],undefined,'no turn ID means no known state')
+})
+
+test('an official 200 without Content-Type streams before EOF on a mixed route',{timeout:5000},async t=>{
+  const stream=new PassThrough()
+  const f=await fixture(t,()=>({status:200,headers:{'x-codex-primary-used-percent':'15'},stream}))
+  f.cfg.mode='auto'
+  const {ws,events,closed}=await f.submit()
+  const first=once(ws,'message')
+  stream.write('ev')
+  await new Promise(resolve=>setImmediate(resolve))
+  stream.write('ent: response.output_text.delta\r\n'+frame(delta))
+  await first
+  assert.deepEqual(events,[delta])
+  stream.write(frame(done))
+  assert.equal(await closed,1000)
+  assert.deepEqual(events,[delta,done])
+  assert.deepEqual(f.requests.map(r=>r.url),['https://chatgpt.com/backend-api/codex/responses'])
+  assert.equal(JSON.parse(f.requests[0].body).prompt_cache_key,user.prompt_cache_key)
+  stream.destroy()
+})
+
+test('an untyped first packet can end the turn without leaving the upstream open',{timeout:5000},async t=>{
+  for(const encoding of [undefined,'gzip']) {
+    const stream=new PassThrough()
+    t.after(()=>stream.destroy())
+    const f=await fixture(t,()=>({status:200,headers:{'content-encoding':encoding},stream}))
+    f.cfg.mode='official'
+    const {events,closed}=await f.submit()
+    stream.write(encoding?gzipSync(frame(done)):frame(done))
+    assert.equal(await closed,1000)
+    assert.deepEqual(events,[done])
+    assert.equal(stream.destroyed,true)
+  }
+})
+
+test('untyped Responses accept split fields and compressed streams but not JSON or error pages',{timeout:5000},async t=>{
+  const raw=Buffer.from(frame(delta)+frame(done))
+  for(const [parts,headers,valid] of [
+    [[raw.subarray(0,1),raw.subarray(1)],{},true],
+    [[gzipSync(': ping\n\n'+raw)],{'content-encoding':'gzip'},true],
+    [[Buffer.from('<html>not a response</html>')],{},false],
+    [[Buffer.from('{"status":"completed","output":[]}')],{},false],
+    [[raw],{'content-type':'application/json'},false],
+    [[],{},false]
+  ]) {
+    const f=await fixture(t,()=>({status:200,headers,stream:Readable.from(parts)}))
+    f.cfg.mode='official'
+    const {events,closed}=await f.submit()
+    assert.equal(await closed,1000)
+    if(valid)assert.deepEqual(events,[delta,done])
+    else {
+      assert.deepEqual(events.map(e=>e.type),['error'])
+      assert.equal(events[0].status,400)
+    }
+    assert.equal(f.requests.length,1)
+  }
+})
+
+test('an untyped official opening only fails over on an explicit unused quota refusal',{timeout:5000},async t=>{
+  const error={code:'usage_limit_reached',resets_in_seconds:1800}
+  const failure={type:'response.failed',response:{status:'failed',error}}
+  for(const [raw,reroute] of [[frame(failure),true],[JSON.stringify({error}),true],[frame(delta)+frame(failure),false]]) {
+    const f=await fixture(t,req=>new URL(req.url).hostname==='chatgpt.com'?
+      {status:200,headers:{},stream:Readable.from([Buffer.from(raw)])}:reply(Readable.from([Buffer.from(frame(done))])))
+    f.cfg.mode='auto'
+    const {events,closed}=await f.submit()
+    assert.equal(await closed,1000)
+    assert.deepEqual(events,reroute?[done]:[delta,failure])
+    assert.deepEqual(f.requests.map(r=>new URL(r.url).hostname),reroute?['chatgpt.com','first.test']:['chatgpt.com'])
+    assert.ok(f.quota.decision('account',model))
+  }
 })
 
 test('split gzip SSE preserves multiline data, UTF-8 and events larger than the quota observer limit',{timeout:5000},async t=>{

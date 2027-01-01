@@ -140,55 +140,54 @@ namespace CodexRelay {
   }
   class Editor : Ui {
     public Site Result;
-    readonly RadioButton standalone=CompactionOption("本站独立压缩接口","本站要求使用 /responses/compact"),
-      delegateCompact=CompactionOption("委托压缩，回本站续聊","本站不能压缩，但能读取外站摘要"),
-      continueAuto=CompactionOption("委托压缩，后续自动选择","本站不能压缩，也无法读取外站摘要");
+    readonly RadioButton standalone=CompactionOption("本站独立接口","/responses/compact",
+        "本站要求单独调用压缩接口时使用。压缩走 HTTP，续聊仍可用 WebSocket。"),
+      delegateCompact=CompactionOption("仅委托压缩","回本站续聊，需能读取外站摘要",
+        "固定本站或选用本站模型时，只有压缩交给其他渠道。续聊仍可用 WebSocket。"),
+      continueAuto=CompactionOption("委托压缩和续聊","带摘要的请求自动换站（仅 HTTP）",
+        "本站无法读取外站摘要时使用。即使固定本站，带摘要的请求也会交给其他渠道。");
 
-    static RadioButton CompactionOption(string title,string hint) {
+    static RadioButton CompactionOption(string title,string hint,string help) {
       var label=Txt(title,13,Ink,true);
-      label.Width=164;
+      label.Width=128;
       var detail=Txt(hint,12,Gray);
       detail.TextWrapping=TextWrapping.Wrap;
       var row=new DockPanel();
       row.Children.Add(label);
       row.Children.Add(detail);
-      var option=new RadioButton{Content=row,VerticalContentAlignment=VerticalAlignment.Center,
+      var option=new RadioButton{Content=row,ToolTip=help,VerticalContentAlignment=VerticalAlignment.Center,
         HorizontalContentAlignment=HorizontalAlignment.Stretch,Padding=new Thickness(6,0,0,0),Cursor=System.Windows.Input.Cursors.Hand};
       System.Windows.Automation.AutomationProperties.SetName(option,title);
-      System.Windows.Automation.AutomationProperties.SetHelpText(option,hint);
+      System.Windows.Automation.AutomationProperties.SetHelpText(option,hint+"。"+help);
       return option;
     }
     Expander Compaction(Site old,TextBox address) {
-      var native=CompactionOption("本站压缩（默认）","本站支持 Codex 原生压缩");
+      var native=CompactionOption("本站压缩（默认）","Codex 原生方式","不确定时保留默认设置。");
       var choices=new[]{native,standalone,delegateCompact,continueAuto};
       var selected=old==null?native:old.compactEndpoint?standalone:
         old.compactTarget=="compact"?delegateCompact:old.compactTarget=="auto"?continueAuto:native;
       selected.IsChecked=true;
       var summary=Txt("",13,Teal);
       var options=new StackPanel();
-      foreach(var choice in choices)options.Children.Add(Gap(choice,0,0,0,10));
-      var note=Paragraph("");
-      note.TextTrimming=TextTrimming.None;
-      options.Children.Add(Separator());
-      options.Children.Add(Gap(note,0,8));
-      var section=new Expander{Header=Row(Txt("上下文压缩",14,Ink,true),Gap(summary,12)),Content=Gap(options,3,14),
-        HorizontalContentAlignment=HorizontalAlignment.Stretch};
+      foreach(var choice in choices)options.Children.Add(Gap(choice,0,10));
+      var notice=Paragraph("完整历史将发给官方或其他站点，消耗订阅额度或另行计费。");
+      notice.TextTrimming=TextTrimming.None;
+      notice.ToolTip="按预留设置优先使用官方，再按顺序选择可用站点。";
+      options.Children.Add(Gap(notice,0,10));
+      var header=Row(Txt("上下文压缩",14,Ink,true),Gap(summary,12));
+      header.ToolTip="本站所有模型共用，压缩时机由 Codex 决定。";
+      var section=new Expander{Header=header,Content=Gap(options,3,4),HorizontalContentAlignment=HorizontalAlignment.Stretch};
       System.Windows.Automation.AutomationProperties.SetName(section,"上下文压缩");
+      section.Expanded+=(s,e)=>summary.Visibility=Visibility.Collapsed;
+      section.Collapsed+=(s,e)=>summary.Visibility=Visibility.Visible;
       Action update=()=>{
         bool replaced=old!=null && address.Text.Trim().TrimEnd('/')!=old.baseUrl;
         section.IsEnabled=!replaced;
         if(replaced)section.IsExpanded=false;
         var current=choices.First(c=>c.IsChecked==true);
-        summary.Text=replaced?"新地址默认由本站压缩，保存后可修改":
-          System.Windows.Automation.AutomationProperties.GetName(current);
+        summary.Text=replaced?"新地址默认由本站压缩":System.Windows.Automation.AutomationProperties.GetName(current);
         System.Windows.Automation.AutomationProperties.SetHelpText(section,summary.Text);
-        note.Text="本站所有模型共用。"+(current==continueAuto?"即使指定本站，带摘要的后续请求也由其他渠道处理。":
-          current==delegateCompact?"固定本站或指定本站模型时，只有压缩交给其他渠道。":
-          "固定本站或指定本站模型时，压缩和续聊都由本站处理。");
-        if(current==delegateCompact || current==continueAuto)
-          note.Text+="\nRelay 按预留设置将完整历史发给官方或其他备用站点。\n官方消耗订阅额度，备用站点单独计费。";
-        if(current==continueAuto)note.Text+="\n此方式使用 HTTP，以便检查请求中是否有摘要。";
-        else if(current!=native)note.Text+="\n压缩使用 HTTP，普通对话仍可使用 WebSocket。";
+        notice.Visibility=current==delegateCompact || current==continueAuto?Visibility.Visible:Visibility.Collapsed;
       };
       options.AddHandler(RadioButton.CheckedEvent,new RoutedEventHandler((s,e)=>update()));
       if(old!=null)address.TextChanged+=(s,e)=>update();

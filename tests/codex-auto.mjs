@@ -81,7 +81,13 @@ async function send(req) {
   const bytes=Buffer.isBuffer(req.body)?req.body:await readBody(req.body)
   const data=JSON.parse(await decode(bytes,req.headers['content-encoding']))
   const events=answer(hostname,data,'http')
-  return reply('text/event-stream',events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''))
+  const remote=reply('text/event-stream',events.map(e=>'event: '+e.type+'\ndata: '+JSON.stringify(e)+'\n\n').join(''))
+  if(hostname===official) {
+    assert.equal(req.fromSocket,true)
+    assert.equal(data.stream,true)
+    delete remote.headers['content-type']
+  }
+  return remote
 }
 const relay=createRelay({prefix,quota,settings:()=>cfg,connect,send,authorize:async id=>quota.verified(id)})
 emulateDesktop(relay)
@@ -124,6 +130,22 @@ try {
   }
   console.log('OK  automatic WS refusal, ordered failover, manual-only edits, reserve, recovery and HTTP history')
   console.log('OK  native retry on the same provider retains messages, tool result and cache key')
+  // New chat, then return to the subscription after a WebSocket turn.
+  cfg.officialWebSocket=false
+  cfg.providers[1].excludeFromAuto=false
+  calls.length=0
+  const mixed=await runClient(endpoint,3,(n,id)=>{
+    thread=id
+    turn=n+9
+    balance(n===2?99:10)
+  },{...options,tool})
+  assert.deepEqual(mixed.map(r=>r.status),['completed','completed','completed'])
+  assert.deepEqual(calls.map(c=>[c.protocol,c.host]),[['http',official],['http',official],['ws','other.test'],['http',official]])
+  assert.ok(calls.every(c=>c.data.prompt_cache_key===thread && !c.data.previous_response_id))
+  const history=calls.at(-1).data.input
+  assert.equal(history.filter(i=>i.type==='function_call_output' && i.output==='result-auto').length,1)
+  assert.ok(JSON.stringify(history).includes('answer-11'))
+  console.log('OK  new chat and switch back to untyped official SSE with tool history and cache key')
 } finally {
   relay.closeTunnels()
   relay.close()

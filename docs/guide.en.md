@@ -137,7 +137,7 @@ A successful handshake confirms the connection. A successful warmup also shows t
 
 **Temporary HTTP fallback** — Relay attempts WebSocket only when Codex requests an upgrade. As long as an available provider has WebSocket enabled, a recognized desktop session can return to WebSocket after a turn on an HTTP endpoint. After a failed handshake, Relay skips WebSocket attempts for that provider for 60 seconds. The same routing rules apply over HTTP. If an endpoint accepts the handshake but cannot process Responses messages, turn off WebSocket for that endpoint.
 
-The local and upstream connections can use different protocols. Relay accepts one complete request locally, streams upstream HTTP events back to Codex and closes the local socket. Codex reconnects with full history. Once back on a WebSocket endpoint, it can resume incremental requests. **Latest inference** shows the upstream protocol.
+The local and upstream connections can use different protocols. Relay accepts one complete request locally, streams upstream HTTP events back to Codex and closes the local socket. For HTTP 200 responses with no `Content-Type`, Relay checks the first bytes for an event stream without resending the request. Codex reconnects with full history. Once back on a WebSocket endpoint, it can resume incremental requests. **Latest inference** shows the upstream protocol.
 
 **Warmup and billing** — Some providers generate and bill a response even when Codex requests a warmup. Relay blocks automatic warmup requests to third-party endpoints. Codex may need to reconnect for the first message. The subscription retains native warmup. Manually testing a third-party model can still incur a charge.
 
@@ -154,9 +154,9 @@ For a fixed endpoint or a model that explicitly selects the endpoint, choose one
 | Setting | Who compacts | Who answers next | When to choose it |
 | --- | --- | --- | --- |
 | **本站压缩（默认）** | The selected endpoint using the native Codex request | The selected endpoint | Start here if native compaction works or you are unsure |
-| **本站独立压缩接口** | The same endpoint using `/responses/compact` | The selected endpoint | The provider requires the separate API |
-| **委托压缩，回本站续聊** | Another provider chosen automatically | The original endpoint, starting with the next inference | The endpoint can read summaries from other providers but cannot compact |
-| **委托压缩，后续自动选择** | Another provider chosen automatically | Automatic routing for requests carrying a summary | The endpoint can neither compact nor read other providers’ summaries |
+| **本站独立接口** | The same endpoint using `/responses/compact` | The selected endpoint | The provider requires the separate API |
+| **仅委托压缩** | Another provider chosen automatically | The original endpoint, starting with the next inference | The endpoint can read summaries from other providers but cannot compact |
+| **委托压缩和续聊** | Another provider chosen automatically | Automatic routing to another provider for requests carrying a summary (HTTP only) | The endpoint can neither compact nor read other providers’ summaries |
 
 **Delegation shares the full history for compaction with another provider.** Relay keeps the model ID and uses subscription quota above the reserve, then eligible paid endpoints in priority order, skipping those that also delegate compaction. Charges can apply. If there is no eligible provider, Relay protects the reserve, keeps the compaction item and reports an error. Remote references cannot move automatically.
 

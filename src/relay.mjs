@@ -6,7 +6,7 @@ import {Availability} from './availability.mjs'
 import {ModelCatalog} from './catalog.mjs'
 import {bridgeResponses,bridgeHttp} from './responses-ws.mjs'
 import {History,reasoningRefusal,compactRequest,compactResponse,checkCompaction,isCompact} from './history.mjs'
-import {OFFICIAL,MAX_BODY,readBody,decode,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
+import {OFFICIAL,MAX_BODY,readBody,decode,decodedStream,parseJSON,isAlias,validModel,aliasHint,rewriteAliasHints,chatAuth,
   officialHeaders,relayHeaders,relayBody,publicHeaders,hasOutput,openingEvent,switchableTurn,classify,
   canReplay,observeFrames,clearEncoding} from './protocol.mjs'
 
@@ -72,13 +72,37 @@ function providerError(res,remote,status,message) {
 }
 
 async function* resume(head,it,pending) {
-  yield* head
-  if(pending) {
-    const chunk=await pending
-    if(chunk.done)return
-    yield chunk.value
+  // The caller can stop on a terminal event already present in the prefix.
+  try {
+    yield* head
+    if(pending) {
+      const chunk=await pending
+      if(chunk.done)return
+      yield chunk.value
+    }
+    yield* it
+  } finally {await it.return?.()}
+}
+
+// Official Responses can omit Content-Type. Look only at the first SSE
+// field before the quota and history observers decide how to read the body.
+// Keep every chunk, including a field split across packets.
+async function detectEventStream(remote) {
+  const {headers}=remote
+  const stream=decodedStream(remote.stream,headers['content-encoding'])
+  if(stream!==remote.stream)clearEncoding(headers)
+  const it=stream[Symbol.asyncIterator](),head=[]
+  let prefix=''
+  while(prefix.length<32) {
+    const {done,value}=await it.next()
+    if(done)break
+    head.push(value)
+    prefix+=value.toString('latin1',0,32-prefix.length)
+    if(prefix.includes(':') || /^\s*[\[<{]/.test(prefix))break
   }
-  yield* it
+  remote.source=stream
+  remote.stream=resume(head,it)
+  if(/^[\r\n]*(?:event|data|id|retry)?:/.test(prefix))headers['content-type']='text/event-stream'
 }
 
 // Inspect bounded replies only. Keep the wire bytes for transparent forwarding
@@ -94,7 +118,7 @@ async function smallReply(remote,limit=LIMIT) {
     if(done)break
     head.push(value)
     size+=value.length
-    if(size>limit){remote.source=remote.stream;remote.stream=resume(head,it);return}
+    if(size>limit){remote.source??=remote.stream;remote.stream=resume(head,it);return}
   }
   remote.bytes=Buffer.concat(head,size)
   try {
@@ -228,7 +252,11 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       else delete request.headers[TURN_STATE]
     }
     const remote=await send(request)
-    if(remote.status===200)remember(turn,site,remote.headers[TURN_STATE])
+    if(remote.status===200) {
+      remember(turn,site,remote.headers[TURN_STATE])
+      if(request.fromSocket && request.headers.accept==='text/event-stream' && !remote.headers['content-type'])
+        await detectEventStream(remote)
+    }
     return remote
   }
 
@@ -497,7 +525,7 @@ export function createRelay({prefix,quota,settings,send,connect,report=()=>{},ac
       return localError(res,400,'Automatic switching requires full input without remote references. Select the original provider in Relay.')
     }
     if(refusal?.closeOpening)await refusal.closeOpening()
-    else if(refusal)refusal.stream.destroy()
+    else if(refusal)(refusal.source??refusal.stream).destroy()
     if(signal.aborted)return
     if(!await authorize(account)) {
       report('local','account',0)
